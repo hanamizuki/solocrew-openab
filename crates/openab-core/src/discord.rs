@@ -169,13 +169,6 @@ impl ChatAdapter for DiscordAdapter {
         !other_bot_present
     }
 
-    /// Discord shows a native typing status while the agent works, so the wait
-    /// phase needs no placeholder message: the stream creates its message on
-    /// the first tool line or text.
-    fn lazy_stream_message(&self) -> bool {
-        true
-    }
-
     /// Native Discord typing status (`POST /channels/{id}/typing`), refreshed
     /// every `DISCORD_TYPING_REFRESH` until the guard is dropped at turn end.
     /// Best-effort: a failed or slow request never ends the indicator for the
@@ -3339,14 +3332,13 @@ mod tests {
     // --- native typing indicator + lazy stream message ---
 
     /// GIVEN: a Discord adapter
-    /// THEN:  it streams lazily (no "…" placeholder) and starts a typing
-    ///        indicator for a resolvable channel, preferring the thread id.
-    ///        The guard is dropped without yielding, so the spawned task never
-    ///        runs and no request leaves the test.
+    /// THEN:  it starts a typing indicator for a resolvable channel, preferring
+    ///        the thread id, and none for an unresolvable one. The guard is
+    ///        dropped without yielding, so the spawned task never runs and no
+    ///        request leaves the test.
     #[tokio::test]
-    async fn typing_indicator_and_lazy_stream_flags() {
+    async fn typing_indicator_starts_for_resolvable_channel() {
         let adapter = super::DiscordAdapter::new(Arc::new(super::Http::new("")));
-        assert!(adapter.lazy_stream_message());
 
         let bad = ChannelRef {
             platform: "discord".into(),

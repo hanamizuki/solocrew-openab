@@ -270,6 +270,8 @@ OpenAB uses **edit-streaming** on Discord — the reply is sent as one message a
 
 While the agent is working and there is nothing to show yet, the bot displays Discord's **native typing indicator** (`POST /channels/{id}/typing`, re-sent every 8 seconds because the status lasts about 10 seconds). The reply message is created on the **first content** that arrives — a tool line or text — so there is no "…" placeholder sitting in the channel during the wait. Discord hides the typing indicator for a moment after the bot posts that message, then the message itself keeps updating.
 
+This follows the shared `ChatAdapter` rule: an adapter that provides a native typing indicator (`start_typing`) streams without a placeholder; adapters without one keep the "…" placeholder so the wait phase still has a signal.
+
 Streaming is decided **per-thread**, not globally:
 
 | Thread state | Streaming |

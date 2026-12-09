@@ -495,14 +495,6 @@ pub trait ChatAdapter: Send + Sync + 'static {
     fn start_typing(&self, _channel: &ChannelRef) -> Option<TypingGuard> {
         None
     }
-
-    /// Whether post+edit streaming creates its message lazily — on the first
-    /// content that arrives — instead of sending the "…" placeholder up front.
-    /// Platforms with a native typing indicator use this so the wait phase
-    /// shows "typing" rather than a placeholder message. Default: false.
-    fn lazy_stream_message(&self) -> bool {
-        false
-    }
 }
 
 // --- AdapterRouter ---
@@ -819,7 +811,11 @@ impl AdapterRouter {
                     // typing) for this turn. Created here, not before the pool
                     // lock, so a queued message only shows it once its own turn
                     // starts. Dropped when the turn ends or is cancelled.
-                    let _typing = adapter.start_typing(&thread_channel);
+                    let typing = adapter.start_typing(&thread_channel);
+                    // Common rule for every adapter: a platform that can show a
+                    // native typing indicator gets no "…" placeholder — the
+                    // stream creates its message on the first content instead.
+                    let lazy_stream = typing.is_some();
 
                     let (mut rx, request_id) = conn.session_prompt(content_blocks).await?;
                     // This prompt cancelled the previous turn's tail (see
@@ -865,7 +861,7 @@ impl AdapterRouter {
                     // the first content for lazy streaming.
                     let (buf_tx, placeholder_slot, edit_handle) = if streaming && !native {
                         let slot: LazyMessageSlot = Arc::new(std::sync::Mutex::new(None));
-                        if adapter.lazy_stream_message() {
+                        if lazy_stream {
                             // Lazy: no placeholder. The wait phase shows the
                             // platform's typing indicator; the turn loop creates
                             // the message on the first tool line or text.
@@ -907,7 +903,6 @@ impl AdapterRouter {
                     };
                     // Lazy streams create their message from the turn loop (see
                     // `publish_stream_update`); one failed attempt is final.
-                    let lazy_stream = placeholder_slot.is_some() && adapter.lazy_stream_message();
                     let mut lazy_create_failed = false;
 
                     // (#732) Liveness-aware recv loop. Filters stale id-bearing
@@ -2350,9 +2345,8 @@ mod tests {
     }
 
     #[test]
-    fn typing_and_lazy_stream_default_to_off() {
+    fn typing_defaults_to_off() {
         let adapter = RecordingAdapter::new(&Arc::new(std::sync::Mutex::new(Vec::new())));
-        assert!(!adapter.lazy_stream_message());
         assert!(adapter.start_typing(&test_channel()).is_none());
     }
 
