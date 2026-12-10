@@ -24,8 +24,10 @@ tag="solocrew@$release"
   die "expected <version>-<n> with <n> a positive integer, got $release"
 version=${BASH_REMATCH[1]}
 cd "$(dirname "$0")/.."
-[ -z "$(git status --porcelain)" ] || die "the working tree has changes"
-git fetch --quiet origin
+# Assignments, so a failing git stops the script instead of reading as "no changes".
+status=$(git status --porcelain)
+[ -z "$status" ] || die "the working tree has changes"
+git fetch --quiet origin dogfood
 head=$(git rev-parse HEAD)
 [ "$head" = "$(git rev-parse origin/dogfood)" ] || die "HEAD is not origin/dogfood"
 # The same line upstream's release workflow rewrites.
@@ -44,6 +46,10 @@ remote_tag=$(git ls-remote --tags origin "refs/tags/$tag")
 # (CARGO_ENCODED_RUSTFLAGS also overrides any local RUSTFLAGS).
 CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
   cargo build --release --locked --target "$target" --target-dir target
+# The build read the checkout: refuse if it moved or changed meanwhile.
+status=$(git status --porcelain)
+[ "$(git rev-parse HEAD)" = "$head" ] && [ -z "$status" ] ||
+  die "the checkout changed during the build"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

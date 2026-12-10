@@ -50,23 +50,28 @@ and `<n>` counts the builds on that version, from 1. Never move or reuse a tag.
 A new upstream version starts again at 1.
 
 The script stops unless the working tree is clean, `HEAD` is the commit
-`origin/dogfood` points to (it fetches `origin` first), `<version>` is the one
-in `Cargo.toml`, and the tag exists neither locally nor on `origin`. It then
-runs `cargo build --release --locked --target aarch64-apple-darwin` into
+`dogfood` points to on `origin` (it fetches that branch first), `<version>` is
+the one in `Cargo.toml`, and the tag exists neither locally nor on `origin`. It
+then runs `cargo build --release --locked --target aarch64-apple-darwin` into
 `target/`, with the default features, as upstream builds its binaries, and
 with the paths of downloaded crates mapped from `CARGO_HOME` to `/cargo`. It
-packages `openab-<version>-<n>-macos-arm64.tar.gz` with `openab`, its debug
-symbols stripped, and `LICENSE` at its root, runs the packaged
-`openab --version`, and prints the archive's SHA-256 and name, which the
-SoloCrew app pins. Without `--dry-run`, it pushes the tag on the commit it
-built, which fails if the tag appeared in the meantime, then publishes the
-archive and its `SHA256SUMS` as a prerelease on that tag. If publishing fails
-after the tag is pushed, release again as the next `<n>` (tags are never moved
-or reused). Every run packages the archive again, so pin the SHA-256 the
-publishing run prints, not a dry run's.
+stops if the checkout changed during the build. It packages
+`openab-<version>-<n>-macos-arm64.tar.gz` with `openab`, its debug symbols
+stripped, and `LICENSE` at its root, runs the packaged `openab --version`, and
+prints the archive's SHA-256 and name, which the SoloCrew app pins. Without
+`--dry-run`, it pushes the tag on the commit it built, then publishes the
+archive and its `SHA256SUMS` as a prerelease on that tag. The tag push fails
+if the tag appeared on another commit in the meantime (a tag already on the
+built commit is simply reused, and the release still points at that commit).
+If publishing fails after the tag is pushed, release again as the next `<n>`
+(tags are never moved or reused). Every run packages the archive again, so pin
+the SHA-256 the publishing run prints, not a dry run's.
 
-Run it on an Apple silicon Mac with Rust, and with `gh` signed in to an account
-that can publish releases here. Intel Macs get no build for now: add
+Run it on an Apple silicon Mac with Rust, in a checkout of this repository
+whose `origin` is this repository (it checks `dogfood` and the tag on `origin`
+and pushes the tag there, while the release goes to
+`hanamizuki/solocrew-openab`), and with `gh` signed in to an account that can
+publish releases here. Intel Macs get no build for now: add
 `x86_64-apple-darwin` to the script when one needs it.
 
 ## What the fork changes
