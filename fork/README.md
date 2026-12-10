@@ -25,13 +25,19 @@ built on.
 
 ```sh
 git remote add upstream https://github.com/openabdev/openab.git   # once
-git fetch upstream --tags
+git fetch --no-tags upstream main tag openab-<version>   # only main and this release's tag; upstream recreates some other tags
 git switch -c sync/<version> origin/dogfood
 git merge openab-<version>             # resolve conflicts, if any
 cargo update --workspace               # upstream's version bump can leave Cargo.lock behind; release.sh builds --locked, so commit any change
-git push -u origin sync/<version>      # then open a pull request into dogfood
+git push -u origin sync/<version>      # then open a pull request into dogfood; merge it with a merge commit
 git push origin upstream/main:main     # main follows upstream; a fast-forward
 ```
+
+Merge the sync pull request with a merge commit, never a squash or a rebase:
+the release tag has to become part of `dogfood`'s history, or
+`git merge-base origin/dogfood upstream/main` keeps returning the old release
+and the next sync takes the same changes again. After the merge,
+`git merge-base --is-ancestor openab-<version> origin/dogfood` succeeds.
 
 ## Releases
 
