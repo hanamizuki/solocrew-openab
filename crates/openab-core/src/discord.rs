@@ -2918,16 +2918,18 @@ async fn new_session_thread_history(
     // A forum post's opening message shares the post's id: no thread existed before it.
     let in_existing_thread = in_existing_thread && msg.id.get() != msg.channel_id.get();
     // The session key the dispatcher uses for a Discord thread.
-    let has_session = pool
-        .has_active_session(&format!("discord:{}", msg.channel_id))
-        .await;
-    if !wants_thread_history(limit, in_existing_thread, has_session) {
+    let has_session = async {
+        pool.has_active_session(&format!("discord:{}", msg.channel_id))
+            .await
+    };
+    if !wants_thread_history(limit, in_existing_thread, has_session).await {
         return None;
     }
-    // ponytail: the pool only lists the session once the first message's dispatch has
-    // spawned the agent and opened it (seconds), so a message arriving in that window
-    // carries the history too: up to 32 KB of duplicate context, never lost context.
-    // Deciding on `ensure_session`'s `created_now` in dispatch would close the gap.
+    // NOTE: the pool lists the session only once the first message's dispatch has opened
+    // it (seconds), so a message arriving in that window carries the history too (up to
+    // 32 KB of duplicate context, never lost context), and a saved session that fails to
+    // resume starts without the history, as with the key off. Deciding in dispatch on a
+    // pool outcome that tells a blank session from a resumed one would close both gaps.
     let read = msg
         .channel_id
         .messages(http, GetMessages::new().before(msg.id).limit(limit))
@@ -2938,9 +2940,15 @@ async fn new_session_thread_history(
 /// Whether a message gets the thread history block: the key is on, the message was
 /// posted in a thread or forum post that existed before it (not a channel message that
 /// OpenAB creates a thread for or answers in place, and not a DM), and the bot has no
-/// session there yet: none active, suspended or persisted.
-fn wants_thread_history(limit: u8, in_existing_thread: bool, has_session: bool) -> bool {
-    limit > 0 && in_existing_thread && !has_session
+/// session there yet: none active, suspended or persisted. `has_session` is only awaited
+/// when the key is on and the message is in an existing thread, so the default path never
+/// touches the session pool.
+async fn wants_thread_history(
+    limit: u8,
+    in_existing_thread: bool,
+    has_session: impl std::future::Future<Output = bool>,
+) -> bool {
+    limit > 0 && in_existing_thread && !has_session.await
 }
 
 /// Build the history block from a read of earlier thread messages (newest first, as
@@ -4029,8 +4037,8 @@ mod tests {
         assert!(out.contains(&note), "{note} missing");
     }
 
-    #[test]
-    fn thread_history_only_for_a_new_session_in_an_existing_thread() {
+    #[tokio::test]
+    async fn thread_history_only_for_a_new_session_in_an_existing_thread() {
         // (case, limit, in_existing_thread, has_session, expected)
         let cases = [
             ("new session, existing thread", 20, true, false, true),
@@ -4042,10 +4050,21 @@ mod tests {
             ("key 0 (off)", 0, true, false, false),
         ];
         for (case, limit, in_existing_thread, has_session, expected) in cases {
+            let asked = std::cell::Cell::new(false);
+            let lookup = async {
+                asked.set(true);
+                has_session
+            };
             assert_eq!(
-                wants_thread_history(limit, in_existing_thread, has_session),
+                wants_thread_history(limit, in_existing_thread, lookup).await,
                 expected,
                 "{case}"
+            );
+            // With the key off or no earlier thread, the session pool is never asked.
+            assert_eq!(
+                asked.get(),
+                limit > 0 && in_existing_thread,
+                "{case}: lookup"
             );
         }
     }
