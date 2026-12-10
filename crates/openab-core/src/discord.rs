@@ -147,11 +147,16 @@ pub async fn build_client<H: EventHandler + 'static>(
         .await?;
     if let Some((server, gateway)) = expected {
         let ws_url = client.ws_url.lock().await.clone();
+        // Compared as URLs: Serenity connects to `Url::parse("{ws_url}?v=10")`,
+        // so `wss://host` and `wss://host/` are one gateway. `gateway` already
+        // parsed, so a `ws_url` that doesn't parse is refused.
         anyhow::ensure!(
-            ws_url == gateway,
-            "discord.base_url: the client would connect to the gateway {ws_url}, not to {gateway} \
-             named by {server} (did GET /api/v10/gateway fail?); refusing to start so the bot \
-             token is not sent there"
+            reqwest::Url::parse(&ws_url).ok() == reqwest::Url::parse(&gateway).ok(),
+            "discord.base_url: the client would connect to a different gateway ({}) than the one \
+             {server} named ({}) (did GET /api/v10/gateway fail?); refusing to start so the bot \
+             token is not sent there",
+            url_origin(&ws_url),
+            url_origin(&gateway)
         );
         info!(
             server = %server,
@@ -184,19 +189,21 @@ async fn server_gateway(http: &Http, server: &str) -> anyhow::Result<String> {
     let parsed = reqwest::Url::parse(&url).map_err(|e| {
         anyhow::anyhow!("discord.base_url: {server} named an invalid gateway URL: {e}")
     })?;
+    // Errors name the gateway by its origin: its URL could carry a credential.
+    let origin = url_origin(&url);
     anyhow::ensure!(
         !parsed.host_str().is_some_and(is_discord_host),
-        "discord.base_url: {server} named Discord's gateway ({url}); refusing to start so the \
+        "discord.base_url: {server} named Discord's gateway ({origin}); refusing to start so the \
          bot token is not sent to Discord"
     );
     anyhow::ensure!(
         parsed.scheme() == "wss" || (parsed.scheme() == "ws" && is_loopback_host(&parsed)),
-        "discord.base_url: {server} named a gateway that is not wss:// ({url}); refusing to \
+        "discord.base_url: {server} named a gateway that is not wss:// ({origin}); refusing to \
          start so the bot token is not sent unencrypted"
     );
     anyhow::ensure!(
         parsed.query().is_none() && parsed.fragment().is_none(),
-        "discord.base_url: {server} named a gateway URL with a query or fragment ({url}); the \
+        "discord.base_url: {server} named a gateway URL with a query or fragment ({origin}); the \
          client appends ?v=10 to it, so v=10 would not reach the server; refusing to start"
     );
     Ok(url)
@@ -3565,15 +3572,15 @@ mod tests {
                 ),
                 (|_, _| ("429 Too Many Requests", "{}".into()), "HTTP 429"),
                 (
-                    |_, _| ("200 OK", bot_gateway("wss://gateway.discord.gg")),
+                    |_, _| ("200 OK", bot_gateway("wss://bot:secret@gateway.discord.gg")),
                     "Discord's gateway",
                 ),
                 (
-                    |_, _| ("200 OK", bot_gateway("ws://chat.example.com/gateway")),
+                    |_, _| ("200 OK", bot_gateway("ws://bot:secret@chat.example.com")),
                     "not wss://",
                 ),
                 (
-                    |_, _| ("200 OK", bot_gateway("ws://127.0.0.1/gateway?v=10")),
+                    |_, _| ("200 OK", bot_gateway("ws://127.0.0.1/gateway?token=secret")),
                     "query or fragment",
                 ),
             ];
@@ -3586,6 +3593,8 @@ mod tests {
                 let err = format!("{err:#}");
                 assert!(err.contains("discord.base_url"), "{reason}: {err}");
                 assert!(err.contains(reason), "{reason}: {err}");
+                // The gateway is named by its origin, without the credential.
+                assert!(!err.contains("secret"), "{reason}: {err}");
                 // Refused on the server's own answer, so the client (and its
                 // GET /gateway) was never built, let alone connected.
                 let heads = heads.lock().unwrap();
@@ -3612,9 +3621,25 @@ mod tests {
                 .expect("must refuse");
             let err = format!("{err:#}");
             assert!(
-                err.contains("would connect to the gateway wss://gateway.discord.gg"),
+                err.contains("would connect to a different gateway (wss://gateway.discord.gg)"),
                 "{err}"
             );
+            assert!(!err.contains(&own_gateway(&origin)), "{err}");
+        }
+
+        #[tokio::test]
+        async fn equivalent_gateway_urls_pass() {
+            // Serenity parses the URL before connecting, so these are one gateway.
+            let (origin, _) = stub(|path, own| {
+                let gateway = own.replacen("http", "ws", 1);
+                match path {
+                    "/api/v10/gateway/bot" => ("200 OK", bot_gateway(&gateway)),
+                    "/api/v10/gateway" => ("200 OK", format!(r#"{{"url":"{gateway}/"}}"#)),
+                    _ => ("404 Not Found", "{}".into()),
+                }
+            })
+            .await;
+            build(&config_for(&origin)).await.unwrap();
         }
 
         #[tokio::test]
