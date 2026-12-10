@@ -25,9 +25,13 @@ tag="solocrew@$release"
 version=${BASH_REMATCH[1]}
 cd "$(dirname "$0")/.."
 # Assignments, so a failing git stops the script instead of reading as "no changes".
-status=$(git status --porcelain)
+status=$(git status --porcelain --untracked-files=normal)
 [ -z "$status" ] || die "the working tree has changes"
-git fetch --quiet origin dogfood
+# The .gitignore's config.toml rule also hides .cargo/config.toml, which can
+# change what cargo builds.
+local_cargo=$(git ls-files --others -- .cargo)
+[ -z "$local_cargo" ] || die "local files in .cargo/ would change the build: $local_cargo"
+git fetch --quiet origin +refs/heads/dogfood:refs/remotes/origin/dogfood
 head=$(git rev-parse HEAD)
 [ "$head" = "$(git rev-parse origin/dogfood)" ] || die "HEAD is not origin/dogfood"
 # The same line upstream's release workflow rewrites.
@@ -47,7 +51,7 @@ remote_tag=$(git ls-remote --tags origin "refs/tags/$tag")
 CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
   cargo build --release --locked --target "$target" --target-dir target
 # The build read the checkout: refuse if it moved or changed meanwhile.
-status=$(git status --porcelain)
+status=$(git status --porcelain --untracked-files=normal)
 [ "$(git rev-parse HEAD)" = "$head" ] && [ -z "$status" ] ||
   die "the checkout changed during the build"
 
@@ -72,8 +76,8 @@ if $dry_run; then
   echo "dry run: nothing published"
   exit 0
 fi
-# Pushing the tag first fails if it appeared during the build, so the release
-# can only point at the commit that was built.
+# Pushing the tag first fails if it appeared on another commit during the
+# build, so the release can only point at the commit that was built.
 git push --quiet origin "$head:refs/tags/$tag"
 gh release create "$tag" -R hanamizuki/solocrew-openab --verify-tag --prerelease --title "$tag" \
   --notes "macOS arm64 build of dogfood at $(git rev-parse --short "$head")" \
