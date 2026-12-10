@@ -1,0 +1,72 @@
+# Fork notes (hanamizuki/solocrew-openab)
+
+This fork of [openabdev/openab](https://github.com/openabdev/openab) is the
+OpenAB that SoloCrew runs: upstream's code, the patches
+[listed below](#what-the-fork-changes), and a macOS build of `openab`, which
+upstream doesn't publish.
+
+## Branches
+
+| Branch | What it is |
+|---|---|
+| `main` | Exactly upstream's `main`, never a fork change. Fast-forwarded whenever we sync with upstream (`git push origin upstream/main:main`). |
+| `dogfood` | The default branch: the upstream release we run and all our changes. The macOS builds SoloCrew runs are made from here ([below](#releases)), and every pull request targets it. |
+| `fork/<topic>` | A change of our own, branched from `dogfood`, its commits titled `fork: …`. |
+| `feat/<topic>`, `fix/<topic>` | An upstream candidate: a change useful to every OpenAB user. Branched from the upstream commit `dogfood` is on (`git merge-base origin/dogfood upstream/main`), holding only that change, written the way upstream writes code (conventional commits, upstream's docs), and its pull request says it is an upstream candidate. Merged into `dogfood` with a merge commit and the branch kept; proposing it upstream is a separate decision for each change, and the branch is then rebased onto upstream's latest `main`. When it conflicts with `dogfood`, a `fork/merge-<topic>` branch from `dogfood` merges it and resolves the conflict, so the candidate stays clean. |
+| `sync/<version>` | Taking an upstream release: from `dogfood`, merge the release tag (`openab-<version>`) and open a pull request into `dogfood` ([below](#take-a-new-upstream-release)). |
+
+Files only the fork has live in `fork/`.
+
+Until the next `sync/<version>`, `dogfood` is based on upstream's `main` at
+`12beb4b6`, after the 0.10.1 release: the commit the typing patch below was
+built on.
+
+### Take a new upstream release
+
+```sh
+git remote add upstream https://github.com/openabdev/openab.git   # once
+git fetch upstream --tags
+git switch -c sync/<version> origin/dogfood
+git merge openab-<version>             # resolve conflicts, if any
+git push -u origin sync/<version>      # then open a pull request into dogfood
+git push origin upstream/main:main     # main follows upstream; a fast-forward
+```
+
+## Releases
+
+Upstream publishes `openab` for Linux and Windows only, and the SoloCrew app
+downloads it onto each Mac that runs an agent, so this fork publishes a macOS
+build:
+
+```sh
+fork/release.sh --dry-run <version>-<n>   # build, package and check; publish nothing
+fork/release.sh <version>-<n>             # the same, then publish the release
+```
+
+A release and its tag are named `solocrew@<version>-<n>`. `<version>` is the
+`version` in the root `Cargo.toml`, the upstream release `dogfood` is based on,
+and `<n>` counts the builds on that version, from 1. Never move or reuse a tag.
+A new upstream version starts again at 1.
+
+The script stops unless the working tree is clean, `HEAD` is the commit
+`origin/dogfood` points to (it fetches `origin` first), `<version>` is the one
+in `Cargo.toml`, and the tag exists neither locally nor on `origin`. It then
+runs `cargo build --release --locked --target aarch64-apple-darwin` with the
+default features, as upstream builds its binaries, packages
+`openab-<version>-<n>-macos-arm64.tar.gz` with `openab` and `LICENSE` at its
+root, runs the packaged `openab --version`, and prints the archive's name and
+SHA-256, which the SoloCrew app pins. Without `--dry-run`, it publishes the
+archive and its `SHA256SUMS` as a prerelease of this fork, on the commit it
+built.
+
+Run it on an Apple silicon Mac with Rust, and with `gh` signed in to an account
+that can publish releases here. Intel Macs get no build for now: add
+`x86_64-apple-darwin` to the script when one needs it.
+
+## What the fork changes
+
+Each patch `dogfood` carries, apart from this folder:
+
+| Branch | Kind | Change | Config keys |
+|---|---|---|---|
+| `feat/discord-typing-lazy-stream` | Upstream candidate | Discord and Telegram show their native typing indicator while the agent works, and the reply message appears with its first content instead of a "…" placeholder. | None |
