@@ -499,8 +499,9 @@ fn default_echo_transcript() -> bool {
 #[derive(Debug, Deserialize)]
 pub struct DiscordConfig {
     pub bot_token: String,
-    /// Origin of a Discord-compatible server to use instead of discord.com,
-    /// e.g. `https://chat.example.com`: REST requests go to
+    /// Base URL of a Discord-compatible server to use instead of discord.com
+    /// (the part of its REST URL before `/api/v10`), e.g.
+    /// `https://chat.example.com`: REST requests go to
     /// `<base_url>/api/v10/...` and the gateway must come from that server.
     /// Validated and stored without a trailing `/` (see
     /// `normalize_discord_base_url`). Unset = discord.com.
@@ -2280,8 +2281,8 @@ async fn load_config_from_url(url: &str) -> anyhow::Result<Config> {
     parse_config(&raw, url)
 }
 
-/// Validate `[discord] base_url` and return it without a trailing `/`, the
-/// form Serenity's `HttpBuilder::proxy` expects.
+/// Validate `[discord] base_url` and return it without the trailing `/` that
+/// `Url` adds, as the canonical stored value.
 ///
 /// The bot token goes with every request to this server, so only `https://`
 /// is accepted, or `http://` to a loopback host. Credentials, a query or a
@@ -2314,15 +2315,10 @@ fn normalize_discord_base_url(raw: &str) -> anyhow::Result<String> {
     Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
-/// `localhost` or a loopback IP address (`url` has already normalized forms
-/// such as `127.1`; IPv6 hosts come bracketed, e.g. `[::1]`).
+/// The hosts plaintext `http://`/`ws://` may go to (`url` already normalizes
+/// forms such as `127.1` and `[0::1]`).
 pub(crate) fn is_loopback_host(url: &reqwest::Url) -> bool {
-    let host = url.host_str().unwrap_or_default();
-    host == "localhost"
-        || host
-            .trim_matches(|c| c == '[' || c == ']')
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
 /// `discord.gg`, `discord.com`, `discordapp.com` or a subdomain of one (a
@@ -2429,9 +2425,12 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
     // and max_batch_tokens > 0 (otherwise the consumer's token-cap check forces every
     // batch to size 1 — functionally per-message via a confusing path).
     if let Some(ref mut d) = config.discord {
-        if let Some(raw) = d.base_url.take() {
-            d.base_url = Some(normalize_discord_base_url(&raw)?);
-        }
+        // Refuse an unsafe base_url and store it in canonical form.
+        d.base_url = d
+            .base_url
+            .as_deref()
+            .map(normalize_discord_base_url)
+            .transpose()?;
         anyhow::ensure!(
             d.max_buffered_messages > 0,
             "discord.max_buffered_messages must be > 0"

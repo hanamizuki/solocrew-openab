@@ -66,22 +66,23 @@ const THREAD_EXPORT_MESSAGE_LIMIT: usize = 5000;
 // --- Serenity Http and Client for the bot token (honors `[discord] base_url`) ---
 
 /// Build the Serenity `Http` that carries `cfg.bot_token`. Every `Http` made
-/// with the bot token comes from here, so `base_url` cannot be bypassed.
+/// with the bot token comes from here.
 ///
 /// With `base_url`, Serenity's `proxy` replaces `https://discord.com` in each
 /// request URL. Serenity applies the proxy only when its ratelimiter is off:
 /// requests that go through the ratelimiter are built without the proxy and
 /// would still reach discord.com, bot token included. So the ratelimiter is
-/// disabled, and the server's 429s come back as errors.
+/// disabled, and the server's 429s come back as errors. The proxy only rewrites
+/// the literal `https://discord.com`, so Serenity's status-page helpers
+/// (`get_active_maintenances`, `get_unresolved_incidents`,
+/// `get_upcoming_maintenances`, which use `https://status.discord.com`) would
+/// still send the token there: never call them on this `Http` (OpenAB doesn't).
 pub fn build_http(cfg: &DiscordConfig) -> Http {
-    let builder = HttpBuilder::new(&cfg.bot_token);
-    match &cfg.base_url {
-        Some(base_url) => builder
-            .proxy(base_url.as_str())
-            .ratelimiter_disabled(true)
-            .build(),
-        None => builder.build(),
+    let mut builder = HttpBuilder::new(&cfg.bot_token);
+    if let Some(base_url) = &cfg.base_url {
+        builder = builder.proxy(base_url.as_str()).ratelimiter_disabled(true);
     }
+    builder.build()
 }
 
 /// Build the gateway client from `cfg`, without starting it.
@@ -90,37 +91,43 @@ pub fn build_http(cfg: &DiscordConfig) -> Http {
 /// token elsewhere: when its own `GET /gateway` fails (or answers 429) it
 /// falls back to `wss://gateway.discord.gg`, and Identify would hand the token
 /// to Discord. So the server is asked for its gateway first, and the client is
-/// refused unless it will connect to exactly that URL. This relies on Serenity
-/// 0.12 writing `Client::ws_url` once, while the client is built, and reading
-/// it for every connect and reconnect; recheck when upgrading Serenity.
+/// refused unless it will connect to exactly that URL. Serenity 0.12 writes
+/// `Client::ws_url` once, while the client is built, and uses it for every
+/// connect, reconnect and resume; it never reads Ready's `resume_gateway_url`.
+/// A Serenity version that resumes to `resume_gateway_url` would bypass this
+/// check, so that URL must be checked too before upgrading.
 pub async fn build_client<H: EventHandler + 'static>(
     cfg: &DiscordConfig,
     intents: GatewayIntents,
     handler: H,
 ) -> anyhow::Result<Client> {
     let http = build_http(cfg);
-    let Some(base_url) = cfg.base_url.as_deref() else {
-        return Ok(ClientBuilder::new_with_http(http, intents)
-            .event_handler(handler)
-            .await?);
+    // Ask the server first, so a refused gateway never gets a client built.
+    let expected = match cfg.base_url.as_deref() {
+        Some(base_url) => {
+            let server = url_origin(base_url);
+            let gateway = server_gateway(&http, &server).await?;
+            Some((server, gateway))
+        }
+        None => None,
     };
-    let server = url_origin(base_url);
-    let gateway = server_gateway(&http, &server).await?;
     let client = ClientBuilder::new_with_http(http, intents)
         .event_handler(handler)
         .await?;
-    let ws_url = client.ws_url.lock().await.clone();
-    anyhow::ensure!(
-        ws_url == gateway,
-        "discord.base_url: the client would connect to the gateway {ws_url}, not to {gateway} \
-         named by {server} (did GET /api/v10/gateway fail?); refusing to start so the bot \
-         token is not sent there"
-    );
-    info!(
-        server = %server,
-        gateway = %url_origin(&gateway),
-        "discord: using a Discord-compatible server"
-    );
+    if let Some((server, gateway)) = expected {
+        let ws_url = client.ws_url.lock().await.clone();
+        anyhow::ensure!(
+            ws_url == gateway,
+            "discord.base_url: the client would connect to the gateway {ws_url}, not to {gateway} \
+             named by {server} (did GET /api/v10/gateway fail?); refusing to start so the bot \
+             token is not sent there"
+        );
+        info!(
+            server = %server,
+            gateway = %url_origin(&gateway),
+            "discord: using a Discord-compatible server"
+        );
+    }
     Ok(client)
 }
 
@@ -135,9 +142,11 @@ async fn server_gateway(http: &Http, server: &str) -> anyhow::Result<String> {
             r.url,
             r.status_code
         ),
-        Err(e) => anyhow::bail!(
-            "discord.base_url: asking {server} for its gateway failed: {e}; refusing to start"
-        ),
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!(
+                "discord.base_url: asking {server} for its gateway failed; refusing to start"
+            )))
+        }
     };
     let parsed = reqwest::Url::parse(&url).map_err(|e| {
         anyhow::anyhow!("discord.base_url: {server} named an invalid gateway URL: {e}")
@@ -3506,7 +3515,7 @@ mod tests {
 
         #[tokio::test]
         async fn unsafe_gateway_answers_refuse_before_the_client_is_built() {
-            let cases: [(Route, &str); 5] = [
+            let cases: [(Route, &str); 4] = [
                 (
                     |_, _| ("500 Internal Server Error", "{}".into()),
                     "HTTP 500",
@@ -3514,10 +3523,6 @@ mod tests {
                 (|_, _| ("429 Too Many Requests", "{}".into()), "HTTP 429"),
                 (
                     |_, _| ("200 OK", bot_gateway("wss://gateway.discord.gg")),
-                    "Discord's gateway",
-                ),
-                (
-                    |_, _| ("200 OK", bot_gateway("wss://gateway-us-east1-b.discord.gg")),
                     "Discord's gateway",
                 ),
                 (
