@@ -1564,6 +1564,28 @@ mod tests {
         assert!(pool.reset_session("persisted").await.is_ok());
     }
 
+    /// A resumable session id counts as a session, so a thread keeps it across an idle eviction
+    /// or a restart; Discord's `thread_history_messages` relies on this to give history only to
+    /// a session that is really new.
+    #[tokio::test]
+    async fn has_active_session_counts_suspended_and_persisted_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool_with_workspaces(dir.path(), &[]).await;
+        {
+            let mut state = pool.state.write().await;
+            state
+                .suspended
+                .insert("suspended".to_string(), "session-1".to_string());
+            state
+                .persisted
+                .insert("persisted".to_string(), "session-2".to_string());
+        }
+
+        assert!(pool.has_active_session("suspended").await);
+        assert!(pool.has_active_session("persisted").await);
+        assert!(!pool.has_active_session("new").await);
+    }
+
     /// A thread the pool holds nothing for has nothing to reset, and the `/reset` handlers rely
     /// on the error to say so.
     #[tokio::test]
