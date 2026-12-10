@@ -556,10 +556,13 @@ impl EventHandler for Handler {
         };
 
         // A home channel or thread is never ambient, even under an ambient
-        // channel. DMs are not home channels: they already skip the mention
-        // gate, and can't have threads.
-        let in_home =
-            !is_dm && in_home_channel(channel_id, structural_parent_id, &self.home_channels);
+        // channel. Only guild messages can be in one (DMs already skip the
+        // mention gate, and can't have threads). This checks the gateway's
+        // `guild_id`, set on guild messages only, not the channel lookup
+        // above, so a failed lookup can't turn a listed DM channel into a
+        // home channel that bypasses `allow_dm`.
+        let in_home = msg.guild_id.is_some()
+            && in_home_channel(channel_id, structural_parent_id, &self.home_channels);
 
         // Check if message is in an ambient context (resolved early so bot
         // messages destined for ambient can bypass discord-level bot gating).
