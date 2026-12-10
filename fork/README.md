@@ -28,6 +28,7 @@ git remote add upstream https://github.com/openabdev/openab.git   # once
 git fetch upstream --tags
 git switch -c sync/<version> origin/dogfood
 git merge openab-<version>             # resolve conflicts, if any
+cargo update --workspace               # upstream's version bump can leave Cargo.lock behind; release.sh builds --locked, so commit any change
 git push -u origin sync/<version>      # then open a pull request into dogfood
 git push origin upstream/main:main     # main follows upstream; a fast-forward
 ```
@@ -44,21 +45,25 @@ fork/release.sh <version>-<n>             # the same, then publish the release
 ```
 
 A release and its tag are named `solocrew@<version>-<n>`. `<version>` is the
-`version` in the root `Cargo.toml`, the upstream release `dogfood` is based on,
+`version` in the root `Cargo.toml`, the latest upstream release in `dogfood`,
 and `<n>` counts the builds on that version, from 1. Never move or reuse a tag.
 A new upstream version starts again at 1.
 
 The script stops unless the working tree is clean, `HEAD` is the commit
 `origin/dogfood` points to (it fetches `origin` first), `<version>` is the one
 in `Cargo.toml`, and the tag exists neither locally nor on `origin`. It then
-runs `cargo build --release --locked --target aarch64-apple-darwin` with the
-default features, as upstream builds its binaries, packages
-`openab-<version>-<n>-macos-arm64.tar.gz` with `openab`, its debug symbols
-stripped, and `LICENSE` at its root, runs the packaged `openab --version`, and
-prints the archive's name and SHA-256, which the SoloCrew app pins. Without
-`--dry-run`, it publishes the archive and its `SHA256SUMS` as a prerelease of
-this fork, on the commit it built. Every run packages the archive again, so pin
-the SHA-256 the publishing run prints, not a dry run's.
+runs `cargo build --release --locked --target aarch64-apple-darwin` into
+`target/`, with the default features, as upstream builds its binaries, and
+with the paths of downloaded crates mapped from `CARGO_HOME` to `/cargo`. It
+packages `openab-<version>-<n>-macos-arm64.tar.gz` with `openab`, its debug
+symbols stripped, and `LICENSE` at its root, runs the packaged
+`openab --version`, and prints the archive's SHA-256 and name, which the
+SoloCrew app pins. Without `--dry-run`, it pushes the tag on the commit it
+built, which fails if the tag appeared in the meantime, then publishes the
+archive and its `SHA256SUMS` as a prerelease on that tag. If publishing fails
+after the tag is pushed, release again as the next `<n>` (tags are never moved
+or reused). Every run packages the archive again, so pin the SHA-256 the
+publishing run prints, not a dry run's.
 
 Run it on an Apple silicon Mac with Rust, and with `gh` signed in to an account
 that can publish releases here. Intel Macs get no build for now: add
