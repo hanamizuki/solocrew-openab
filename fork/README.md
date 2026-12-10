@@ -83,3 +83,5 @@ Each patch `dogfood` carries, apart from this folder:
 | Branch | Kind | Change | Config keys |
 |---|---|---|---|
 | `feat/discord-typing-lazy-stream` | Upstream candidate | Discord and Telegram show their native typing indicator while the agent works, and the reply message appears with its first content instead of a "…" placeholder. | None |
+| `feat/discord-home-channels` | Upstream candidate | In a home channel, allowed users are answered without a mention, in the channel, its threads and its forum posts. A message in the channel itself is answered in a new thread, or in the channel as one conversation. | `[discord] home_channels`, `home_reply` |
+| `feat/discord-thread-history` | Upstream candidate, merged through `fork/merge-thread-history` | A new session in a thread or forum post starts with up to that many earlier messages of the thread. Off by default. | `[discord] thread_history_messages` |
