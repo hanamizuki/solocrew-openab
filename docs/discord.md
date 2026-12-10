@@ -422,7 +422,7 @@ The server must serve:
 
 Before connecting, OpenAB asks the server for its gateway and refuses to start if that request fails, if the gateway is on a Discord host (`discord.gg`, `discord.com`, `discordapp.com` or a subdomain), if it is plaintext `ws://` to a host other than loopback, or if the gateway the client would actually use is a different one. The last check matters because the Discord library falls back to Discord's own gateway when its gateway lookup fails, and the bot token would be sent there. The startup log names the server and gateway origins, never the token.
 
-With `base_url` set, the built-in rate limiter is off, because requests that go through it ignore `base_url`. A `429` from the server fails that one request, and it is not retried: that message, edit or reaction is not delivered.
+With `base_url` set, the built-in rate limiter is off, because requests that go through it ignore `base_url`. A `429` from the server fails that one request, and it is not retried: that message, edit or reaction is not delivered. OpenAB also does not follow redirects from the server, gives each request 60 seconds, and connects to a loopback server directly rather than through a proxy from `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`.
 
 ---
 

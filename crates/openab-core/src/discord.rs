@@ -80,9 +80,40 @@ const THREAD_EXPORT_MESSAGE_LIMIT: usize = 5000;
 pub fn build_http(cfg: &DiscordConfig) -> Http {
     let mut builder = HttpBuilder::new(&cfg.bot_token);
     if let Some(base_url) = &cfg.base_url {
-        builder = builder.proxy(base_url.as_str()).ratelimiter_disabled(true);
+        builder = builder
+            .client(base_url_client(base_url))
+            .proxy(base_url.as_str())
+            .ratelimiter_disabled(true);
     }
     builder.build()
+}
+
+/// How long one request to a `base_url` server may take, end to end.
+// ponytail: one deadline for every request to the server, uploads included;
+// raise it if large uploads on slow links need longer.
+const BASE_URL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The reqwest client for a `base_url` server, on rustls like Serenity's
+/// default client. It follows no redirects, so a request can't end up
+/// anywhere but `base_url`. Each request has a deadline, so a server that
+/// stops answering can't hang startup or a reply. A loopback server is
+/// reached directly, never through a system proxy (`HTTP_PROXY`,
+/// `HTTPS_PROXY`, `ALL_PROXY`): the proxy would carry its plaintext, bot
+/// token included, off this machine.
+fn base_url_client(base_url: &str) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(BASE_URL_REQUEST_TIMEOUT);
+    if reqwest::Url::parse(base_url).is_ok_and(|u| is_loopback_host(&u)) {
+        // ponytail: untested; a test would need a process-wide HTTP_PROXY,
+        // which races with the other tests that build reqwest clients.
+        builder = builder.no_proxy();
+    }
+    // Like Serenity's default client: this fails only if TLS can't start.
+    builder
+        .build()
+        .expect("discord.base_url: building the HTTP client failed")
 }
 
 /// Build the gateway client from `cfg`, without starting it.
@@ -3421,17 +3452,7 @@ mod tests {
             let (seen, own) = (heads.clone(), origin.clone());
             tokio::spawn(async move {
                 while let Ok((mut sock, _)) = listener.accept().await {
-                    // ponytail: Serenity only sends bodiless GETs here, so a
-                    // request ends with its head.
-                    let mut head = Vec::new();
-                    let mut buf = [0u8; 1024];
-                    while !head.ends_with(b"\r\n\r\n") {
-                        match sock.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => head.extend_from_slice(&buf[..n]),
-                        }
-                    }
-                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let head = read_head(&mut sock).await;
                     let path = head.split(' ').nth(1).unwrap_or_default().to_string();
                     seen.lock().unwrap().push(head);
                     let (status, body) = route(&path, &own);
@@ -3444,6 +3465,21 @@ mod tests {
                 }
             });
             (origin, heads)
+        }
+
+        /// Read one request head from `sock`.
+        async fn read_head(sock: &mut tokio::net::TcpStream) -> String {
+            // ponytail: Serenity only sends bodiless GETs here, so a request
+            // ends with its head.
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.ends_with(b"\r\n\r\n") {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            String::from_utf8_lossy(&head).into_owned()
         }
 
         fn config(toml: &str) -> DiscordConfig {
@@ -3586,6 +3622,66 @@ mod tests {
                 let auth = format!("authorization: bot {TOKEN}");
                 assert!(head.to_ascii_lowercase().contains(&auth), "{head}");
             }
+        }
+
+        #[tokio::test]
+        async fn redirects_are_not_followed() {
+            // B records what reaches it; A answers every request with a 307 to B.
+            let (b, b_heads) = stub(|_, _| ("404 Not Found", "{}".into())).await;
+            let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", a.local_addr().unwrap());
+            let redirect = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: {b}/api/v10/users/@me\r\n\
+                 content-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = a.accept().await {
+                    read_head(&mut sock).await;
+                    let _ = sock.write_all(redirect.as_bytes()).await;
+                }
+            });
+            let http = build_http(&config_for(&origin));
+            assert!(http.ratelimiter.is_none() && http.proxy.is_some());
+
+            let reply = tokio::time::timeout(Duration::from_secs(10), http.get_current_user())
+                .await
+                .expect("request hung");
+            let Err(SerenityError::Http(HttpError::UnsuccessfulRequest(r))) = &reply else {
+                panic!("the 307 must come back as an error: {reply:?}");
+            };
+            assert_eq!(r.status_code, 307);
+            assert!(
+                b_heads.lock().unwrap().is_empty(),
+                "the redirect was followed"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_silent_server_cannot_hang_startup() {
+            // Accepts the connection and never answers.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let _conn = listener.accept().await;
+                std::future::pending::<()>().await;
+            });
+            // What `build()` does, minus its 10s wrapper: with the clock paused,
+            // Tokio jumps to the next timer, and 10s would beat the deadline.
+            let cfg = config_for(&origin);
+            let http = build_http(&cfg);
+            assert!(http.ratelimiter.is_none() && http.proxy.is_some());
+
+            let build = build_client(&cfg, GatewayIntents::empty(), NoEvents);
+            let err = tokio::time::timeout(BASE_URL_REQUEST_TIMEOUT * 2, build)
+                .await
+                .expect("build_client hung")
+                .err()
+                .expect("must refuse");
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("discord.base_url") && err.contains("timed out"),
+                "{err}"
+            );
         }
     }
 
