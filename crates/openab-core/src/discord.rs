@@ -300,6 +300,9 @@ pub struct Handler {
     pub multibot_cache: crate::multibot_cache::MultibotCache,
     /// TTL for participation cache entries (from pool.session_ttl_hours).
     pub session_ttl: std::time::Duration,
+    /// Earlier thread messages given to a new session in an existing thread
+    /// (`thread_history_messages`; 0 = off).
+    pub thread_history_messages: u8,
     /// Configurable soft limit on bot turns per thread (reset by human message).
     pub max_bot_turns: u32,
     /// Per-thread bot turn tracker. Both counters reset on human msg.
@@ -922,8 +925,30 @@ impl EventHandler for Handler {
 
         let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
 
-        // No text and no attachments → skip
-        if prompt.is_empty() && msg.attachments.is_empty() {
+        // A message that starts a new session in a thread or forum post that existed
+        // before it also gets the thread's earlier messages, in front of its own content.
+        let thread_history = new_session_thread_history(
+            &ctx.http,
+            self.router.pool(),
+            &msg,
+            self.thread_history_messages,
+            is_structural_thread,
+            // The message a thread was started from lives in the parent channel: show it
+            // when the bot reads that channel too (allowed, or ambient).
+            self.allow_all_channels
+                || in_ambient_context
+                || structural_parent_id.is_some_and(|p| self.allowed_channels.contains(&p)),
+        )
+        .await;
+
+        // No text and no attachments → skip, unless the text was only a mention of the
+        // bot, in a thread whose earlier messages give the turn its content. (System
+        // messages that name the bot, such as it being added to or removed from a thread,
+        // have no text.)
+        if prompt.is_empty()
+            && msg.attachments.is_empty()
+            && !(is_mentioned && !msg.content.is_empty() && thread_history.is_some())
+        {
             return;
         }
 
@@ -1100,6 +1125,12 @@ impl EventHandler for Handler {
                     }
                 }
             }
+        }
+
+        // In front of everything else, including a voice transcript, which the loop above
+        // inserts at index 0.
+        if let Some(block) = thread_history {
+            extra_blocks.insert(0, block);
         }
 
         tracing::debug!(
@@ -2963,6 +2994,130 @@ fn format_export_message(msg: &Message) -> String {
     out
 }
 
+/// Upper bound for the block built by `thread_history_block`.
+const THREAD_HISTORY_MAX_BYTES: usize = 32 * 1024;
+
+/// The earlier messages of the thread `msg` was posted in, as one text block, when the
+/// message is about to start a new session there (`[discord] thread_history_messages`).
+/// `starter_allowed`: the thread's parent channel is allowed too, or ambient, so the
+/// channel message the thread was started from may be shown (see `thread_history_block`).
+async fn new_session_thread_history(
+    http: &Http,
+    pool: &crate::acp::SessionPool,
+    msg: &Message,
+    limit: u8,
+    in_existing_thread: bool,
+    starter_allowed: bool,
+) -> Option<ContentBlock> {
+    // A forum post's opening message shares the post's id: no thread existed before it.
+    let in_existing_thread = in_existing_thread && msg.id.get() != msg.channel_id.get();
+    // The session key the dispatcher uses for a Discord thread.
+    let has_session = async {
+        pool.has_active_session(&format!("discord:{}", msg.channel_id))
+            .await
+    };
+    if !wants_thread_history(limit, in_existing_thread, has_session).await {
+        return None;
+    }
+    // NOTE: the pool lists the session only once the first message's dispatch has opened
+    // it (seconds), so a message arriving in that window carries the history too (up to
+    // 32 KB of duplicate context, never lost context), and a saved session that fails to
+    // resume starts without the history, as with the key off. Deciding in dispatch on a
+    // pool outcome that tells a blank session from a resumed one would close both gaps.
+    // Like attachment downloads, the read runs before the message reaches the dispatcher,
+    // so back-to-back messages in a thread without a session can reach it in either order.
+    let read = msg
+        .channel_id
+        .messages(http, GetMessages::new().before(msg.id).limit(limit))
+        .await;
+    thread_history_block(msg.channel_id, read, starter_allowed)
+}
+
+/// Whether a message gets the thread history block: the key is on, the message was
+/// posted in a thread or forum post that existed before it (not a channel message that
+/// OpenAB creates a thread for or answers in place, and not a DM), and the bot has no
+/// session there yet: none active, suspended or persisted. `has_session` is only awaited
+/// when the key is on and the message is in an existing thread, so the default path never
+/// touches the session pool.
+async fn wants_thread_history(
+    limit: u8,
+    in_existing_thread: bool,
+    has_session: impl std::future::Future<Output = bool>,
+) -> bool {
+    limit > 0 && in_existing_thread && !has_session.await
+}
+
+/// Build the history block from a read of earlier thread messages (newest first, as
+/// Discord returns them). The channel message the thread was started from is shown only
+/// when `starter_allowed`, so a thread allowed on its own does not bring in a message
+/// from its parent channel. `None` when there are none, or when the read failed: that
+/// is logged, and the caller dispatches the message without the block.
+fn thread_history_block(
+    channel_id: ChannelId,
+    read: serenity::Result<Vec<Message>>,
+    starter_allowed: bool,
+) -> Option<ContentBlock> {
+    let messages = read
+        .inspect_err(|e| warn!(channel_id = %channel_id, error = %e, "failed to read thread history, dispatching without it"))
+        .ok()?;
+    let entries: Vec<String> = messages
+        .iter()
+        .rev()
+        .filter_map(|m| match m.kind {
+            MessageType::Regular
+            | MessageType::InlineReply
+            | MessageType::ChatInputCommand
+            | MessageType::ContextMenuCommand => Some(m),
+            // A thread started from a channel message opens with an empty stub; Discord
+            // resolves the message it points at, so show that one if its channel is allowed.
+            MessageType::ThreadStarterMessage => {
+                m.referenced_message.as_deref().filter(|_| starter_allowed)
+            }
+            // Joins, renames, pins and other notices carry no conversation.
+            _ => None,
+        })
+        .map(format_export_message)
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    let text = assemble_thread_history(&entries, THREAD_HISTORY_MAX_BYTES);
+    debug!(channel_id = %channel_id, messages = entries.len(), bytes = text.len(), "adding thread history for a new session");
+    Some(ContentBlock::Text { text })
+}
+
+/// The history block: a header, then the newest `entries` (given oldest first) that fit
+/// in `max_bytes`, after a note saying how many older ones were left out, then a closing
+/// line so the agent can tell where the history ends and the new message begins.
+fn assemble_thread_history(entries: &[String], max_bytes: usize) -> String {
+    const HEADER: &str = "Earlier messages in this thread (oldest first):\n\n";
+    const FOOTER: &str = "(end of earlier messages)\n";
+    let left_out = |n: usize| format!("({n} older message(s) left out to fit the size limit)\n\n");
+
+    let frame = HEADER.len() + FOOTER.len();
+    let (kept, note) = if frame + entries.iter().map(String::len).sum::<usize>() <= max_bytes {
+        (entries.len(), String::new())
+    } else {
+        // Reserve room for the longest possible note, then walk back from the newest entry.
+        let room = max_bytes.saturating_sub(frame + left_out(entries.len()).len());
+        let mut used = 0;
+        let mut kept = 0;
+        for entry in entries.iter().rev() {
+            if used + entry.len() > room {
+                break;
+            }
+            used += entry.len();
+            kept += 1;
+        }
+        (kept, left_out(entries.len() - kept))
+    };
+
+    format!(
+        "{HEADER}{note}{}{FOOTER}",
+        entries[entries.len() - kept..].concat()
+    )
+}
+
 fn export_filename(channel_id: ChannelId, channel_name: &str) -> String {
     let safe_name = sanitize_filename_component(channel_name);
     format!("discord-thread-{safe_name}-{channel_id}.txt")
@@ -3980,6 +4135,173 @@ mod tests {
         assert_eq!(written, 2);
         assert!(truncated);
         assert!(out.contains("[Export truncated"));
+    }
+
+    // --- thread history for a new session ---
+
+    /// A message as `GET /channels/{id}/messages` returns it; `id` also orders them.
+    fn history_message(id: u64, author: &str, bot: bool, content: &str) -> Message {
+        let mut msg = Message::default();
+        msg.id = MessageId::new(id);
+        msg.author.id = UserId::new(1000 + id);
+        msg.author.name = author.to_string();
+        msg.author.bot = bot;
+        msg.content = content.to_string();
+        msg.timestamp =
+            serenity::model::Timestamp::from_unix_timestamp(1_700_000_000 + id as i64).unwrap();
+        msg
+    }
+
+    fn history_text(read: serenity::Result<Vec<Message>>, starter_allowed: bool) -> String {
+        match thread_history_block(ChannelId::new(1), read, starter_allowed) {
+            Some(ContentBlock::Text { text }) => text,
+            other => panic!("expected a text block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn thread_history_lists_messages_oldest_first_like_the_export() {
+        let mut file_only = history_message(1, "alice", false, "");
+        file_only.attachments = vec![serde_json::from_value(serde_json::json!({
+            "id": "9",
+            "filename": "notes.txt",
+            "size": 12,
+            "url": "https://cdn.example.com/notes.txt",
+            "proxy_url": "https://media.example.com/notes.txt",
+            "content_type": "text/plain"
+        }))
+        .unwrap()];
+        // Discord returns newest first.
+        let text = history_text(
+            Ok(vec![
+                history_message(3, "helper", true, "on it"),
+                history_message(2, "bob", false, "any ideas?"),
+                file_only,
+            ]),
+            true,
+        );
+
+        assert!(text.starts_with("Earlier messages in this thread (oldest first):\n\n"));
+        let alice = text.find("alice (1001)").unwrap();
+        let bob = text.find("bob (1002)").unwrap();
+        let helper = text.find("helper [bot] (1003)").unwrap();
+        assert!(alice < bob && bob < helper, "not oldest first:\n{text}");
+        assert!(text.contains("alice (1001)\n(no text)\n"));
+        assert!(text.contains(
+            "[attachment] notes.txt (12 bytes, text/plain): https://cdn.example.com/notes.txt\n"
+        ));
+        assert!(text.contains("bob (1002)\nany ideas?\n"));
+        assert!(text.ends_with("on it\n\n(end of earlier messages)\n"));
+        assert!(!text.contains("left out"));
+    }
+
+    #[test]
+    fn thread_history_shows_the_message_a_thread_was_started_from() {
+        let mut stub = history_message(1, "alice", false, "");
+        stub.kind = MessageType::ThreadStarterMessage;
+        stub.referenced_message = Some(Box::new(history_message(
+            1,
+            "alice",
+            false,
+            "should we ship on friday?",
+        )));
+        // A reply also carries `referenced_message`, but stays itself.
+        let mut reply = history_message(3, "carol", false, "agreed");
+        reply.kind = MessageType::InlineReply;
+        reply.referenced_message = Some(Box::new(history_message(2, "bob", false, "no")));
+        let read = vec![reply, history_message(2, "bob", false, "no"), stub];
+        let text = history_text(Ok(read.clone()), true);
+
+        assert!(text.contains("alice (1001)\nshould we ship on friday?\n"));
+        assert!(text.contains("carol (1003)\nagreed\n"));
+        assert_eq!(text.matches("bob (1002)").count(), 1);
+        assert!(!text.contains("(no text)"));
+
+        // The parent channel is not allowed: the starter is left out, the thread's own
+        // messages stay.
+        let text = history_text(Ok(read), false);
+        assert!(!text.contains("alice") && !text.contains("friday"));
+        assert!(text.contains("bob (1002)\nno\n"));
+        assert!(text.contains("carol (1003)\nagreed\n"));
+    }
+
+    #[test]
+    fn thread_history_leaves_out_notices_and_unresolved_starters() {
+        let mut renamed = history_message(2, "renamer", false, "");
+        renamed.kind = MessageType::GroupNameUpdate;
+        let mut stub = history_message(1, "alice", false, "");
+        stub.kind = MessageType::ThreadStarterMessage;
+        let text = history_text(
+            Ok(vec![
+                history_message(3, "bob", false, "hello"),
+                renamed.clone(),
+                stub.clone(),
+            ]),
+            true,
+        );
+
+        assert!(text.contains("bob (1003)\nhello\n"));
+        assert!(!text.contains("renamer") && !text.contains("alice"));
+        // Nothing left to show: no block at all.
+        assert!(thread_history_block(ChannelId::new(1), Ok(vec![renamed, stub]), true).is_none());
+    }
+
+    #[test]
+    fn thread_history_read_error_or_empty_thread_gives_no_block() {
+        // A failed read is logged and yields no block; the caller dispatches the message as-is.
+        let failed = Err(serenity::Error::Other("Missing Access"));
+        assert!(thread_history_block(ChannelId::new(1), failed, true).is_none());
+        assert!(thread_history_block(ChannelId::new(1), Ok(Vec::new()), true).is_none());
+    }
+
+    #[test]
+    fn thread_history_cut_keeps_the_newest_messages_and_counts_the_rest() {
+        // 100 messages of ~1 KB each: far over the 32 KB cap.
+        let entries: Vec<String> = (0..100)
+            .map(|i| format!("message {i:03}\n{}\n\n", "x".repeat(1000)))
+            .collect();
+        let out = assemble_thread_history(&entries, THREAD_HISTORY_MAX_BYTES);
+
+        assert!(out.len() <= THREAD_HISTORY_MAX_BYTES);
+        let kept = entries.iter().filter(|e| out.contains(e.as_str())).count();
+        assert!(kept > 0 && kept < entries.len());
+        // The kept ones are the newest, in order, at the end of the block.
+        let newest = entries[entries.len() - kept..].concat();
+        assert!(out.ends_with(&format!("{newest}(end of earlier messages)\n")));
+        let note = format!("({} older message(s) left out", entries.len() - kept);
+        assert!(out.contains(&note), "{note} missing");
+    }
+
+    #[tokio::test]
+    async fn thread_history_only_for_a_new_session_in_an_existing_thread() {
+        // (case, limit, in_existing_thread, has_session, expected)
+        let cases = [
+            ("new session, existing thread", 20, true, false, true),
+            // Both arrive as "not an existing thread": OpenAB creates that thread from the
+            // triggering message, which stays in the parent channel, and a DM is never a thread.
+            ("thread created for it, or DM", 20, false, false, false),
+            // Active, suspended or persisted (`SessionPool::has_active_session`).
+            ("existing session", 20, true, true, false),
+            ("key 0 (off)", 0, true, false, false),
+        ];
+        for (case, limit, in_existing_thread, has_session, expected) in cases {
+            let asked = std::cell::Cell::new(false);
+            let lookup = async {
+                asked.set(true);
+                has_session
+            };
+            assert_eq!(
+                wants_thread_history(limit, in_existing_thread, lookup).await,
+                expected,
+                "{case}"
+            );
+            // With the key off or no earlier thread, the session pool is never asked.
+            assert_eq!(
+                asked.get(),
+                limit > 0 && in_existing_thread,
+                "{case}: lookup"
+            );
+        }
     }
 
     // --- snowflake conversion ---

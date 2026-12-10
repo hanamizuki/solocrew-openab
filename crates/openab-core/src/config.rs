@@ -545,6 +545,12 @@ pub struct DiscordConfig {
     /// Default: false (opt-in). `allowed_users` still applies in DMs.
     #[serde(default)]
     pub allow_dm: bool,
+    /// How many earlier messages a new session gets when the bot is pulled into a
+    /// thread or forum post it has no session for: they go, oldest first and cut to
+    /// 32 KB, in front of the triggering message. Default: 0 (off); at most 100.
+    /// Per-message mode only.
+    #[serde(default)]
+    pub thread_history_messages: u8,
     /// Message dispatch mode. Default: per-message (v0.8.2-beta.1 behaviour).
     #[serde(default)]
     pub message_processing_mode: MessageProcessingMode,
@@ -2424,6 +2430,17 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
             d.max_batch_tokens > 0,
             "discord.max_batch_tokens must be > 0"
         );
+        // One page of Discord's message list (1-100). Batched modes would put the history
+        // in every message buffered before the new session starts, so they don't take it.
+        anyhow::ensure!(
+            d.thread_history_messages <= 100,
+            "discord.thread_history_messages must be at most 100"
+        );
+        anyhow::ensure!(
+            d.thread_history_messages == 0
+                || d.message_processing_mode == MessageProcessingMode::Message,
+            "discord.thread_history_messages requires message_processing_mode = \"per-message\""
+        );
     }
     if let Some(ref s) = config.slack {
         anyhow::ensure!(
@@ -3941,6 +3958,44 @@ command = "echo"
             "{DISCORD_STUB}home_channels = [\"111\"]\n[ambient.discord]\nchannels = [\"222\"]\n"
         );
         assert!(parse_config_str(&disjoint, "test").is_ok());
+    }
+
+    #[test]
+    fn thread_history_messages_defaults_to_off() {
+        let cfg = parse_config(MINIMAL_TOML, "test").unwrap();
+        assert_eq!(cfg.discord.unwrap().thread_history_messages, 0);
+    }
+
+    #[test]
+    fn thread_history_messages_accepts_100_and_refuses_101() {
+        let toml = r#"
+[discord]
+bot_token = "t"
+thread_history_messages = 100
+
+[agent]
+command = "echo"
+"#;
+        let cfg = parse_config(toml, "test").unwrap();
+        assert_eq!(cfg.discord.unwrap().thread_history_messages, 100);
+
+        let err = parse_config(&toml.replace("= 100", "= 101"), "test").unwrap_err();
+        assert!(format!("{err:#}").contains("thread_history_messages must be at most 100"));
+    }
+
+    #[test]
+    fn thread_history_messages_refused_in_batched_modes() {
+        for mode in ["per-thread", "per-lane"] {
+            let toml = format!(
+                "[discord]\nbot_token = \"t\"\nthread_history_messages = 20\n\
+                 message_processing_mode = \"{mode}\"\n\n[agent]\ncommand = \"echo\"\n"
+            );
+            let err = parse_config(&toml, "test").unwrap_err();
+            assert!(
+                format!("{err:#}").contains("requires message_processing_mode"),
+                "{mode}: {err:#}"
+            );
+        }
     }
 
     #[test]

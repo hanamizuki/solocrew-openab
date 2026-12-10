@@ -215,6 +215,22 @@ When you @mention the bot in a channel, it creates a **thread** from your messag
 
 Each thread gets its own agent session. Sessions are cleaned up after `session_ttl_hours` (default: 24h).
 
+### Thread history for new sessions
+
+A new session starts with only the message that triggered it, so a bot @mentioned in a thread or forum post it has no session for answers without the conversation it was pulled into. To give it that conversation:
+
+```toml
+[discord]
+thread_history_messages = 50   # 0 (default) = off, at most 100
+```
+
+OpenAB then reads up to that many messages posted before the triggering one and puts them, oldest first, in one text block in front of it, laid out like `/export-thread` (author, `[bot]` marker, author ID, timestamp, text, attachment links). Joins, renames, pins and other notices are left out. A forum post's opening message is included when it is within the limit. So is the channel message a thread was started from, but only when that channel is allowed too (`allow_all_channels`, or the parent channel in `allowed_channels`) or is an ambient channel. The block is cut to 32 KB, dropping the oldest messages first. Mentioning the bot on its own is then enough: the earlier messages are the turn's content.
+
+- Only a new session gets the block. A thread that already has a session (active or resumable), a thread the bot creates for a message, and DMs get none. After `/reset` the thread has no session, so its next message gets the block again.
+- If reading fails, the message is sent without the block and a warning is logged. Without the **Read Message History** permission Discord returns no messages, so there is no block.
+- The block holds everything posted in the thread, including messages from users outside `allowed_users` and from other bots. Turn it on only where that is acceptable context for the agent.
+- Only the default `per-message` dispatch mode supports it: with `per-thread` or `per-lane`, OpenAB refuses the config.
+
 ---
 
 ## Home Channels
