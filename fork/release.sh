@@ -53,10 +53,14 @@ bin_dir="${CARGO_TARGET_DIR:-target}/$target/release"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 archive="openab-$release-macos-arm64.tar.gz"
+# rustc strips debug info with the toolchain's rust-objcopy and only warns when
+# that can't run (a toolchain used without rustup's proxies can't load its
+# libLLVM). The debug map left behind names this Mac's build folders.
+strip -S -o "$tmp/openab" "$bin_dir/openab"
 # Just the two files at the root: no AppleDouble entries, no extended
 # attributes, and root ownership without this Mac's user names.
 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --numeric-owner \
-  -czf "$tmp/$archive" -C "$bin_dir" openab -C "$PWD" LICENSE
+  -czf "$tmp/$archive" -C "$tmp" openab -C "$PWD" LICENSE
 mkdir "$tmp/check"
 tar -xzf "$tmp/$archive" -C "$tmp/check"
 "$tmp/check/openab" --version

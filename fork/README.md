@@ -53,11 +53,11 @@ The script stops unless the working tree is clean, `HEAD` is the commit
 in `Cargo.toml`, and the tag exists neither locally nor on `origin`. It then
 runs `cargo build --release --locked --target aarch64-apple-darwin` with the
 default features, as upstream builds its binaries, packages
-`openab-<version>-<n>-macos-arm64.tar.gz` with `openab` and `LICENSE` at its
-root, runs the packaged `openab --version`, and prints the archive's name and
-SHA-256, which the SoloCrew app pins. Without `--dry-run`, it publishes the
-archive and its `SHA256SUMS` as a prerelease of this fork, on the commit it
-built.
+`openab-<version>-<n>-macos-arm64.tar.gz` with `openab`, its debug symbols
+stripped, and `LICENSE` at its root, runs the packaged `openab --version`, and
+prints the archive's name and SHA-256, which the SoloCrew app pins. Without
+`--dry-run`, it publishes the archive and its `SHA256SUMS` as a prerelease of
+this fork, on the commit it built.
 
 Run it on an Apple silicon Mac with Rust, and with `gh` signed in to an account
 that can publish releases here. Intel Macs get no build for now: add
