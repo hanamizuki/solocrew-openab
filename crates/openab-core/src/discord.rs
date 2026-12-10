@@ -164,7 +164,9 @@ pub async fn build_client<H: EventHandler + 'static>(
 
 /// Ask the server for its gateway (`GET /api/v10/gateway/bot`, which also
 /// checks the bot token) and refuse one the token must not be sent to: a
-/// Discord host, or plaintext `ws://` to a host other than loopback.
+/// Discord host, or plaintext `ws://` to a host other than loopback. A URL
+/// with a query or fragment is refused too: Serenity connects to
+/// `{url}?v=10`, so the server would not get `v=10` from it.
 async fn server_gateway(http: &Http, server: &str) -> anyhow::Result<String> {
     let url = match http.get_bot_gateway().await {
         Ok(gateway) => gateway.url,
@@ -191,6 +193,11 @@ async fn server_gateway(http: &Http, server: &str) -> anyhow::Result<String> {
         parsed.scheme() == "wss" || (parsed.scheme() == "ws" && is_loopback_host(&parsed)),
         "discord.base_url: {server} named a gateway that is not wss:// ({url}); refusing to \
          start so the bot token is not sent unencrypted"
+    );
+    anyhow::ensure!(
+        parsed.query().is_none() && parsed.fragment().is_none(),
+        "discord.base_url: {server} named a gateway URL with a query or fragment ({url}); the \
+         client appends ?v=10 to it, so v=10 would not reach the server; refusing to start"
     );
     Ok(url)
 }
@@ -3551,7 +3558,7 @@ mod tests {
 
         #[tokio::test]
         async fn unsafe_gateway_answers_refuse_before_the_client_is_built() {
-            let cases: [(Route, &str); 4] = [
+            let cases: [(Route, &str); 5] = [
                 (
                     |_, _| ("500 Internal Server Error", "{}".into()),
                     "HTTP 500",
@@ -3564,6 +3571,10 @@ mod tests {
                 (
                     |_, _| ("200 OK", bot_gateway("ws://chat.example.com/gateway")),
                     "not wss://",
+                ),
+                (
+                    |_, _| ("200 OK", bot_gateway("ws://127.0.0.1/gateway?v=10")),
+                    "query or fragment",
                 ),
             ];
             for (route, reason) in cases {
