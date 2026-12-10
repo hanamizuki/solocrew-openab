@@ -1029,6 +1029,9 @@ impl EventHandler for Handler {
             &msg,
             self.thread_history_messages,
             is_structural_thread,
+            // The message a thread was started from lives in the parent channel.
+            self.allow_all_channels
+                || structural_parent_id.is_some_and(|p| self.allowed_channels.contains(&p)),
         )
         .await
         {
@@ -2908,12 +2911,15 @@ const THREAD_HISTORY_MAX_BYTES: usize = 32 * 1024;
 
 /// The earlier messages of the thread `msg` was posted in, as one text block, when the
 /// message is about to start a new session there (`[discord] thread_history_messages`).
+/// `starter_allowed`: the thread's parent channel is allowed too, so the channel message
+/// the thread was started from may be shown (see `thread_history_block`).
 async fn new_session_thread_history(
     http: &Http,
     pool: &crate::acp::SessionPool,
     msg: &Message,
     limit: u8,
     in_existing_thread: bool,
+    starter_allowed: bool,
 ) -> Option<ContentBlock> {
     // A forum post's opening message shares the post's id: no thread existed before it.
     let in_existing_thread = in_existing_thread && msg.id.get() != msg.channel_id.get();
@@ -2930,11 +2936,13 @@ async fn new_session_thread_history(
     // 32 KB of duplicate context, never lost context), and a saved session that fails to
     // resume starts without the history, as with the key off. Deciding in dispatch on a
     // pool outcome that tells a blank session from a resumed one would close both gaps.
+    // Like attachment downloads, the read runs before the message reaches the dispatcher,
+    // so back-to-back messages in a thread without a session can reach it in either order.
     let read = msg
         .channel_id
         .messages(http, GetMessages::new().before(msg.id).limit(limit))
         .await;
-    thread_history_block(msg.channel_id, read)
+    thread_history_block(msg.channel_id, read, starter_allowed)
 }
 
 /// Whether a message gets the thread history block: the key is on, the message was
@@ -2952,11 +2960,14 @@ async fn wants_thread_history(
 }
 
 /// Build the history block from a read of earlier thread messages (newest first, as
-/// Discord returns them). `None` when there are none, or when the read failed: that is
-/// logged, and the caller dispatches the message without the block.
+/// Discord returns them). The channel message the thread was started from is shown only
+/// when `starter_allowed`, so a thread allowed on its own does not bring in a message
+/// from its parent channel. `None` when there are none, or when the read failed: that
+/// is logged, and the caller dispatches the message without the block.
 fn thread_history_block(
     channel_id: ChannelId,
     read: serenity::Result<Vec<Message>>,
+    starter_allowed: bool,
 ) -> Option<ContentBlock> {
     let messages = read
         .inspect_err(|e| warn!(channel_id = %channel_id, error = %e, "failed to read thread history, dispatching without it"))
@@ -2970,8 +2981,10 @@ fn thread_history_block(
             | MessageType::ChatInputCommand
             | MessageType::ContextMenuCommand => Some(m),
             // A thread started from a channel message opens with an empty stub; Discord
-            // resolves the message it points at, so show that one.
-            MessageType::ThreadStarterMessage => m.referenced_message.as_deref(),
+            // resolves the message it points at, so show that one if its channel is allowed.
+            MessageType::ThreadStarterMessage => {
+                m.referenced_message.as_deref().filter(|_| starter_allowed)
+            }
             // Joins, renames, pins and other notices carry no conversation.
             _ => None,
         })
@@ -3927,8 +3940,8 @@ mod tests {
         msg
     }
 
-    fn history_text(read: serenity::Result<Vec<Message>>) -> String {
-        match thread_history_block(ChannelId::new(1), read) {
+    fn history_text(read: serenity::Result<Vec<Message>>, starter_allowed: bool) -> String {
+        match thread_history_block(ChannelId::new(1), read, starter_allowed) {
             Some(ContentBlock::Text { text }) => text,
             other => panic!("expected a text block, got {other:?}"),
         }
@@ -3947,11 +3960,14 @@ mod tests {
         }))
         .unwrap()];
         // Discord returns newest first.
-        let text = history_text(Ok(vec![
-            history_message(3, "helper", true, "on it"),
-            history_message(2, "bob", false, "any ideas?"),
-            file_only,
-        ]));
+        let text = history_text(
+            Ok(vec![
+                history_message(3, "helper", true, "on it"),
+                history_message(2, "bob", false, "any ideas?"),
+                file_only,
+            ]),
+            true,
+        );
 
         assert!(text.starts_with("Earlier messages in this thread (oldest first):\n\n"));
         let alice = text.find("alice (1001)").unwrap();
@@ -3981,16 +3997,20 @@ mod tests {
         let mut reply = history_message(3, "carol", false, "agreed");
         reply.kind = MessageType::InlineReply;
         reply.referenced_message = Some(Box::new(history_message(2, "bob", false, "no")));
-        let text = history_text(Ok(vec![
-            reply,
-            history_message(2, "bob", false, "no"),
-            stub,
-        ]));
+        let read = vec![reply, history_message(2, "bob", false, "no"), stub];
+        let text = history_text(Ok(read.clone()), true);
 
         assert!(text.contains("alice (1001)\nshould we ship on friday?\n"));
         assert!(text.contains("carol (1003)\nagreed\n"));
         assert_eq!(text.matches("bob (1002)").count(), 1);
         assert!(!text.contains("(no text)"));
+
+        // The parent channel is not allowed: the starter is left out, the thread's own
+        // messages stay.
+        let text = history_text(Ok(read), false);
+        assert!(!text.contains("alice") && !text.contains("friday"));
+        assert!(text.contains("bob (1002)\nno\n"));
+        assert!(text.contains("carol (1003)\nagreed\n"));
     }
 
     #[test]
@@ -3999,24 +4019,27 @@ mod tests {
         renamed.kind = MessageType::GroupNameUpdate;
         let mut stub = history_message(1, "alice", false, "");
         stub.kind = MessageType::ThreadStarterMessage;
-        let text = history_text(Ok(vec![
-            history_message(3, "bob", false, "hello"),
-            renamed.clone(),
-            stub.clone(),
-        ]));
+        let text = history_text(
+            Ok(vec![
+                history_message(3, "bob", false, "hello"),
+                renamed.clone(),
+                stub.clone(),
+            ]),
+            true,
+        );
 
         assert!(text.contains("bob (1003)\nhello\n"));
         assert!(!text.contains("renamer") && !text.contains("alice"));
         // Nothing left to show: no block at all.
-        assert!(thread_history_block(ChannelId::new(1), Ok(vec![renamed, stub])).is_none());
+        assert!(thread_history_block(ChannelId::new(1), Ok(vec![renamed, stub]), true).is_none());
     }
 
     #[test]
     fn thread_history_read_error_or_empty_thread_gives_no_block() {
         // A failed read is logged and yields no block; the caller dispatches the message as-is.
         let failed = Err(serenity::Error::Other("Missing Access"));
-        assert!(thread_history_block(ChannelId::new(1), failed).is_none());
-        assert!(thread_history_block(ChannelId::new(1), Ok(Vec::new())).is_none());
+        assert!(thread_history_block(ChannelId::new(1), failed, true).is_none());
+        assert!(thread_history_block(ChannelId::new(1), Ok(Vec::new()), true).is_none());
     }
 
     #[test]
