@@ -26,9 +26,11 @@ built on.
 ```sh
 git remote add upstream https://github.com/openabdev/openab.git   # once
 git fetch --no-tags upstream main tag openab-<version>   # only main and this release's tag; upstream recreates some other tags
+git fetch origin dogfood
 git switch -c sync/<version> origin/dogfood
 git merge openab-<version>             # resolve conflicts, if any
-cargo update --workspace               # upstream's version bump can leave Cargo.lock behind; release.sh builds --locked, so commit any change
+cargo update --workspace               # upstream's version bump can leave Cargo.lock behind
+git diff --quiet -- Cargo.lock || git commit -m "fork: update Cargo.lock for openab <version>" -- Cargo.lock   # release.sh builds --locked
 git push -u origin sync/<version>      # then open a pull request into dogfood; merge it with a merge commit
 git push origin upstream/main:main     # main follows upstream; a fast-forward
 ```
