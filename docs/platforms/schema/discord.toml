@@ -201,8 +201,8 @@ pr      = ""
 [[openab_features]]
 feature = "mention_gating"
 status  = "implemented"
-note    = "AllowUsers modes: Mentions (always require @), Involved (skip @ if bot owns/participated in thread), MultibotMentions (require @ when other bots present). DMs treated as an implicit mention."
-source  = ["crates/openab-core/src/discord.rs"]
+note    = "AllowUsers modes: Mentions (always require @), Involved (skip @ if bot owns/participated in thread), MultibotMentions (require @ when other bots present). DMs treated as an implicit mention, and so are human messages in home_channels (their threads and forum posts included), where allowed_users alone decides."
+source  = ["crates/openab-core/src/discord.rs", "crates/openab-core/src/discord.rs#home_route"]
 pr      = ""
 
 [[openab_features]]
