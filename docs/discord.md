@@ -71,6 +71,8 @@ allowed_users = ["987654321"]         # user ID allowlist (empty = all)
 allow_bot_messages = "off"            # off | mentions | all
 allow_user_messages = "multibot-mentions"      # multibot-mentions | involved | mentions
 trusted_bot_ids = []                  # bot user IDs allowed through (empty = any)
+home_channels = []                    # channels answered without @mention (see Home Channels)
+home_reply = "thread"                 # thread | channel
 ```
 
 ### `allowed_channels` / `allowed_users`
@@ -180,6 +182,7 @@ The bot responds to:
 1. **Direct @mention** (`@BotUser`) — always works
 2. **Role mention** (`@RoleName`) — only if the role ID is in `allowed_role_ids`
 3. **Thread reply** — depends on `allow_user_messages` mode (no @mention needed in `involved` mode)
+4. **Any message in a home channel** — from allowed users (see [Home Channels](#home-channels))
 
 ```
 ✅ @AgentBroker hello           ← user mention, bot responds
@@ -211,6 +214,39 @@ When you @mention the bot in a channel, it creates a **thread** from your messag
 - **`mentions` mode:** @mention required for every message, even in threads
 
 Each thread gets its own agent session. Sessions are cleaned up after `session_ttl_hours` (default: 24h).
+
+---
+
+## Home Channels
+
+A bot can have channels of its own, where it answers without being @mentioned, the way it does in DMs:
+
+```toml
+[discord]
+allowed_users = ["987654321"]           # who the bot answers
+home_channels = ["123456789012345678"]  # default: none
+home_reply = "thread"                   # "thread" (default) or "channel"
+```
+
+In a home channel, in its threads and, for a forum, in its posts:
+
+- A message from an allowed user (`allowed_users` / `allow_all_users`) is answered whether or not it @mentions the bot. `allow_user_messages` doesn't apply there, so other bots having posted in a thread don't make the user mention the bot either.
+- A message from anyone else is ignored, without the 🚫 reaction, since it wasn't addressed to the bot. One that @mentions the bot gets 🚫, as anywhere else. With `allowed_users` empty and `allow_all_users` unset, every user is answered, so list the users the bot should talk to.
+- Bot messages follow `allow_bot_messages`, `trusted_bot_ids` and `max_bot_turns`, as anywhere else.
+- Discord's own notices there (a thread created or renamed, a pin) are ignored.
+
+`home_reply` decides where a message posted in the home channel itself is answered. Messages in its threads and forum posts are always answered there.
+
+| `home_reply` | Answer | Session |
+|---|---|---|
+| `"thread"` (default) | In a new thread from the message, as an @mention elsewhere is | One per thread |
+| `"channel"` | In the channel itself, no thread | One for the whole channel, as in a DM |
+
+With `"channel"`, a `[[title:...]]` directive on the first message of a session titles the channel itself, if the bot may rename it.
+
+Home channels are allowed like `allowed_channels` (threads and forum posts by their parent), but they don't count toward the `allow_all_channels` auto-detection: with no `allowed_channels`, the bot still answers @mentions in every channel. Set `allow_all_channels = false` to keep it to its home channels.
+
+A channel can't be both a home channel and an [ambient](#ambient-mode) channel; such a config is refused at startup. A thread listed in `home_channels` under an ambient channel is a home thread, not an ambient one. If several bots list the same home channel, each of them answers every message there.
 
 ---
 

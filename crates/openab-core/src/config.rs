@@ -509,6 +509,14 @@ pub struct DiscordConfig {
     pub allowed_channels: Vec<String>,
     #[serde(default)]
     pub allowed_users: Vec<String>,
+    /// Channel IDs where the bot answers allowed users without an @mention, as
+    /// in a DM. Allowed like `allowed_channels` (with their threads and forum
+    /// posts), but not counted by the `allow_all_channels` auto-detection.
+    #[serde(default)]
+    pub home_channels: Vec<String>,
+    /// Where a message posted directly in a home channel is answered.
+    #[serde(default)]
+    pub home_reply: HomeReply,
     #[serde(default)]
     pub allow_bot_messages: AllowBots,
     /// When non-empty, only bot messages from these IDs pass the bot gate.
@@ -587,6 +595,20 @@ impl<'de> Deserialize<'de> for AllowUsers {
             )),
         }
     }
+}
+
+/// Where the bot answers a message posted directly in one of its
+/// `home_channels` (messages in their threads and forum posts are always
+/// answered in that thread or post).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HomeReply {
+    /// In a new thread from the message, as a mention elsewhere is answered.
+    #[default]
+    Thread,
+    /// In the channel itself, which is then one conversation (one session
+    /// keyed by the channel), as a DM is.
+    Channel,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2365,6 +2387,31 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
         "pool.workflow_tail_quiet_secs must be > 0 when pool.workflow_tail_max_secs > 0"
     );
 
+    // A home channel answers every message from an allowed user; ambient mode
+    // answers only when it has something to add. A channel can't be both, and
+    // this holds even while ambient is disabled, so enabling it later can't
+    // silently change what a home channel does. IDs are compared as the
+    // numbers both lists are parsed into at runtime, so "0222" matches "222".
+    if let Some(ref d) = config.discord {
+        let ambient: Vec<u64> = config
+            .ambient
+            .discord
+            .channels
+            .iter()
+            .filter_map(|id| id.parse().ok())
+            .collect();
+        if let Some(id) = d
+            .home_channels
+            .iter()
+            .find(|id| id.parse().is_ok_and(|id| ambient.contains(&id)))
+        {
+            anyhow::bail!(
+                "channel {id} is listed in both discord.home_channels and \
+                 ambient.discord.channels; a channel can be one or the other"
+            );
+        }
+    }
+
     // Validate max_buffered_messages > 0 (tokio::sync::mpsc::channel panics on 0)
     // and max_batch_tokens > 0 (otherwise the consumer's token-cap check forces every
     // batch to size 1 — functionally per-message via a confusing path).
@@ -3850,6 +3897,50 @@ message_processing_mode = "bogus"
 command = "echo"
 "#;
         assert!(parse_config(toml, "test").is_err());
+    }
+
+    #[test]
+    fn discord_home_channels_default_to_none_with_thread_reply() {
+        let cfg = parse_config_str(DISCORD_STUB, "test").unwrap();
+        let d = cfg.discord.unwrap();
+        assert!(d.home_channels.is_empty());
+        assert_eq!(d.home_reply, HomeReply::Thread);
+    }
+
+    #[test]
+    fn discord_home_reply_accepts_thread_and_channel_only() {
+        let parse = |value: &str| {
+            parse_config_str(&format!("{DISCORD_STUB}home_reply = \"{value}\"\n"), "test")
+                .map(|c| c.discord.unwrap().home_reply)
+        };
+        assert_eq!(parse("thread").unwrap(), HomeReply::Thread);
+        assert_eq!(parse("channel").unwrap(), HomeReply::Channel);
+        for bad in ["Channel", "dm", ""] {
+            assert!(parse(bad).is_err(), "home_reply = {bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn discord_home_channel_also_in_ambient_is_refused() {
+        let both = format!(
+            "{DISCORD_STUB}home_channels = [\"111\", \"222\"]\n\
+             [ambient.discord]\nchannels = [\"222\"]\n"
+        );
+        let err = parse_config_str(&both, "test").unwrap_err().to_string();
+        assert!(
+            err.contains("222") && err.contains("home_channels"),
+            "got: {err}"
+        );
+        // The same ID spelled differently is still the same channel.
+        let respelled = format!(
+            "{DISCORD_STUB}home_channels = [\"0222\"]\n[ambient.discord]\nchannels = [\"222\"]\n"
+        );
+        assert!(parse_config_str(&respelled, "test").is_err());
+        // Positive control: disjoint lists parse.
+        let disjoint = format!(
+            "{DISCORD_STUB}home_channels = [\"111\"]\n[ambient.discord]\nchannels = [\"222\"]\n"
+        );
+        assert!(parse_config_str(&disjoint, "test").is_ok());
     }
 
     #[test]

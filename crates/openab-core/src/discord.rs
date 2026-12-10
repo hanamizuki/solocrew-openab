@@ -4,7 +4,7 @@ use crate::adapter::{
     AdapterRouter, ChannelRef, ChatAdapter, MessageRef, SenderContext, TypingGuard,
 };
 use crate::bot_turns::{BotTurnTracker, TurnAction, TurnSeverity, BOT_TURN_LIMIT_WARNING_PREFIX};
-use crate::config::{AllowBots, AllowUsers, SttConfig};
+use crate::config::{AllowBots, AllowUsers, HomeReply, SttConfig};
 use crate::dispatch::DispatchTarget;
 use crate::format;
 use crate::media;
@@ -275,6 +275,12 @@ pub struct Handler {
     pub allow_all_users: bool,
     pub allowed_channels: HashSet<u64>,
     pub allowed_users: HashSet<u64>,
+    /// Channels where allowed users don't need to @mention the bot
+    /// (`[discord] home_channels`). Also in `allowed_channels`, so their
+    /// threads and forum posts are allowed by parent like any allowed channel.
+    pub home_channels: HashSet<u64>,
+    /// Where a message posted in a home channel itself is answered.
+    pub home_reply: HomeReply,
     pub stt_config: SttConfig,
     pub adapter: OnceLock<Arc<dyn ChatAdapter>>,
     /// Optional filestore for uploading file attachments.
@@ -592,11 +598,26 @@ impl EventHandler for Handler {
             }
         };
 
+        // A home channel or thread is never ambient, even under an ambient
+        // channel. Only guild messages can be in one (DMs already skip the
+        // mention gate, and can't have threads). This checks the gateway's
+        // `guild_id`, set on guild messages only, not the channel lookup
+        // above, so a failed lookup can't turn a listed DM channel into a
+        // home channel that bypasses `allow_dm`.
+        let in_home = msg.guild_id.is_some()
+            && in_home_channel(channel_id, structural_parent_id, &self.home_channels);
+
         // Check if message is in an ambient context (resolved early so bot
         // messages destined for ambient can bypass discord-level bot gating).
-        let in_ambient_context = self.ambient.as_ref().is_some_and(|ambient| {
-            ambient.should_buffer(channel_id, is_structural_thread, bot_owns_thread, structural_parent_id)
-        });
+        let in_ambient_context = !in_home
+            && self.ambient.as_ref().is_some_and(|ambient| {
+                ambient.should_buffer(
+                    channel_id,
+                    is_structural_thread,
+                    bot_owns_thread,
+                    structural_parent_id,
+                )
+            });
 
         // --- Ambient early-route for bot messages ---
         // Bot messages in an ambient context that do NOT @mention this bot are
@@ -816,14 +837,31 @@ impl EventHandler for Handler {
             }
         }
 
+        let user_allowed = !is_denied_user(
+            msg.author.bot,
+            self.allow_all_users,
+            &self.allowed_users,
+            msg.author.id.get(),
+        );
+        let home = home_route(
+            in_home,
+            msg.kind,
+            msg.author.bot,
+            is_mentioned,
+            user_allowed,
+            in_thread,
+            self.home_reply,
+        );
+
         // User message gating (mirrors Slack's AllowUsers logic).
         // Mentions: always require @mention, even in bot's own threads.
         // Involved (default): skip @mention if the bot owns the thread
         //   (Option A) OR has previously posted in it (Option B).
         // MultibotMentions: same as Involved, but if other bots are also
         //   in the thread, require @mention to avoid all bots responding.
-        // DMs are treated as implicit @mention (mirrors Slack behavior).
-        if !is_mentioned && !is_dm {
+        // DMs are treated as implicit @mention (mirrors Slack behavior),
+        // and so are human messages in home channels (`home` above).
+        if home.is_none() && !is_mentioned && !is_dm {
             match self.allow_user_messages {
                 AllowUsers::Mentions => return,
                 AllowUsers::Involved => {
@@ -867,16 +905,19 @@ impl EventHandler for Handler {
             }
         }
 
-        if is_denied_user(
-            msg.author.bot,
-            self.allow_all_users,
-            &self.allowed_users,
-            msg.author.id.get(),
-        ) {
-            tracing::info!(user_id = %msg.author.id, "denied user, ignoring");
-            let msg_ref = discord_msg_ref(&msg);
-            let _ = adapter.add_reaction(&msg_ref, "🚫").await;
-            return;
+        let route = home.unwrap_or_else(|| default_route(user_allowed, in_thread, is_dm));
+        match route {
+            Route::Ignore => {
+                tracing::debug!(user_id = %msg.author.id, kind = ?msg.kind, "home channel message not addressed to the bot, ignoring");
+                return;
+            }
+            Route::Deny => {
+                tracing::info!(user_id = %msg.author.id, "denied user, ignoring");
+                let msg_ref = discord_msg_ref(&msg);
+                let _ = adapter.add_reaction(&msg_ref, "🚫").await;
+                return;
+            }
+            Route::InPlace | Route::NewThread => {}
         }
 
         let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
@@ -1068,15 +1109,8 @@ impl EventHandler for Handler {
             "processing"
         );
 
-        let thread_channel = if in_thread || is_dm {
-            // DMs use the DM channel directly (no threads in DMs).
-            ChannelRef {
-                platform: "discord".into(),
-                channel_id: msg.channel_id.get().to_string(),
-                thread_id: None,
-                parent_id: thread_parent_id.clone(),
-                origin_event_id: None,
-            }
+        let thread_channel = if route == Route::InPlace {
+            in_place_channel(msg.channel_id, thread_parent_id.clone())
         } else {
             match get_or_create_thread(&ctx, &adapter, &msg, &prompt).await {
                 Ok(ch) => ch,
@@ -3169,6 +3203,98 @@ fn is_denied_user(
     !is_bot && !allow_all_users && !allowed_users.contains(&user_id)
 }
 
+/// Whether a message is posted in one of the bot's home channels: the channel
+/// itself, a thread under one, or a post in a home forum. `thread_parent_id` is
+/// set only for threads, so a channel inside a listed category doesn't count
+/// (the same rule as `detect_thread`). A thread or post can be listed itself.
+fn in_home_channel(
+    channel_id: u64,
+    thread_parent_id: Option<u64>,
+    home_channels: &HashSet<u64>,
+) -> bool {
+    home_channels.contains(&channel_id)
+        || thread_parent_id.is_some_and(|p| home_channels.contains(&p))
+}
+
+/// What `EventHandler::message` does with a message that passed the channel
+/// and bot gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// Drop it silently: it wasn't addressed to the bot.
+    Ignore,
+    /// React 🚫 and drop it: addressed to the bot by a user not allowed.
+    Deny,
+    /// Answer where it was posted (see `in_place_channel`).
+    InPlace,
+    /// Answer in a new thread created from the message.
+    NewThread,
+}
+
+/// Home channel decision. A human message in a home channel is handled as if
+/// it mentioned the bot: `allow_user_messages` isn't consulted, so other bots
+/// having posted in the thread don't make the user mention it either, while
+/// `allowed_users` still decides who is answered. A user who isn't allowed and
+/// didn't mention the bot wasn't talking to it, so the message is ignored
+/// without the 🚫 reaction. A notice Discord posts on a user's behalf (a thread
+/// created or renamed, a pin) isn't addressed to the bot either, and a rename's
+/// content is the new name: a human message other than a plain message or a
+/// reply is ignored, even one that mentions the bot.
+///
+/// Returns `None` where the usual rules apply unchanged: outside home
+/// channels, and for a bot message that doesn't mention this bot (it still has
+/// to pass `allow_user_messages`, which only admits it in a thread, where it
+/// is answered in place).
+fn home_route(
+    in_home: bool,
+    kind: MessageType,
+    is_bot: bool,
+    is_mentioned: bool,
+    user_allowed: bool,
+    in_thread: bool,
+    home_reply: HomeReply,
+) -> Option<Route> {
+    if !in_home || (is_bot && !is_mentioned) {
+        return None;
+    }
+    if !is_bot && !matches!(kind, MessageType::Regular | MessageType::InlineReply) {
+        return Some(Route::Ignore);
+    }
+    Some(match (user_allowed, is_mentioned) {
+        (false, true) => Route::Deny,
+        (false, false) => Route::Ignore,
+        _ if in_thread || home_reply == HomeReply::Channel => Route::InPlace,
+        _ => Route::NewThread,
+    })
+}
+
+/// Where any other message that passed the `allow_user_messages` gate goes:
+/// 🚫 for a user outside `allowed_users`, an answer in place in a thread or a
+/// DM (DMs can't have threads), otherwise in a new thread.
+fn default_route(user_allowed: bool, in_thread: bool, is_dm: bool) -> Route {
+    if !user_allowed {
+        Route::Deny
+    } else if in_thread || is_dm {
+        Route::InPlace
+    } else {
+        Route::NewThread
+    }
+}
+
+/// The channel a message answered in place belongs to: the message's own
+/// channel, which (with no `thread_id`) also keys its session. For a thread or
+/// forum post that is the thread; for a DM, or a home channel with
+/// `home_reply = "channel"`, it is the channel itself, so the whole channel is
+/// one conversation.
+fn in_place_channel(msg_channel_id: ChannelId, thread_parent_id: Option<String>) -> ChannelRef {
+    ChannelRef {
+        platform: "discord".into(),
+        channel_id: msg_channel_id.get().to_string(),
+        thread_id: None,
+        parent_id: thread_parent_id,
+        origin_event_id: None,
+    }
+}
+
 /// Returns `true` if a bot message should bypass the `allow_bot_messages` mode check.
 /// A trusted bot that @mentions this bot is treated the same as a human @mention —
 /// it can pull the bot into a thread regardless of the `allow_bot_messages` setting.
@@ -4381,6 +4507,139 @@ mod tests {
         // mode-admitted bots would be denied when allow_all_users=false.
         assert!(!l3_gate_applies(true)); // bot → gate skipped
         assert!(l3_gate_applies(false)); // human → gate applies
+    }
+
+    // --- Home channel tests ---
+    // A human message in a home channel, a thread under one or a post in a
+    // home forum is handled as if it mentioned the bot (see `home_route`).
+
+    const HOME: u64 = 300;
+    const HOME_THREAD: u64 = 301;
+
+    #[test]
+    fn in_home_channel_covers_the_channel_its_threads_and_forum_posts() {
+        let homes = HashSet::from([HOME]);
+        let is_home = |channel, parent| in_home_channel(channel, parent, &homes);
+        assert!(is_home(HOME, None));
+        // A thread under the home channel, or a post in a home forum.
+        assert!(is_home(HOME_THREAD, Some(HOME)));
+        assert!(!is_home(PARENT_CH, None));
+        assert!(!is_home(HOME_THREAD, Some(PARENT_CH)));
+        // A thread listed itself, whatever its parent.
+        let listed = HashSet::from([HOME_THREAD]);
+        assert!(in_home_channel(HOME_THREAD, Some(PARENT_CH), &listed));
+    }
+
+    #[test]
+    fn home_route_table() {
+        use HomeReply::{Channel, Thread};
+        use MessageType::{GroupNameUpdate as Renamed, InlineReply as Reply};
+        use MessageType::{Regular, ThreadCreated as Created};
+        use Route::{Deny, Ignore, InPlace, NewThread};
+        // (kind, is_bot, is_mentioned, user_allowed, in_thread, home_reply) → expected,
+        // for a message in a home channel (`in_home = true`).
+        let cases = [
+            // An allowed user's plain message or reply in the home channel
+            // itself: in a new thread, or in the channel as one conversation.
+            (Regular, false, false, true, false, Thread, Some(NewThread)),
+            (Regular, false, false, true, false, Channel, Some(InPlace)),
+            (Reply, false, false, true, false, Thread, Some(NewThread)),
+            // In a thread or forum post under it, even one where another bot
+            // has posted (allow_user_messages isn't consulted): in place.
+            (Regular, false, false, true, true, Thread, Some(InPlace)),
+            (Regular, false, false, true, true, Channel, Some(InPlace)),
+            // An allowed user who mentions the bot: the same, so a mention in a
+            // "channel" home channel doesn't start a thread.
+            (Regular, false, true, true, false, Thread, Some(NewThread)),
+            (Regular, false, true, true, false, Channel, Some(InPlace)),
+            // A user who isn't allowed: ignored without 🚫 unless they mention
+            // the bot.
+            (Regular, false, false, false, false, Thread, Some(Ignore)),
+            (Regular, false, false, false, true, Channel, Some(Ignore)),
+            (Regular, false, true, false, false, Thread, Some(Deny)),
+            (Regular, false, true, false, true, Channel, Some(Deny)),
+            // Discord's notice of a user's action (a thread created in the
+            // channel, a thread renamed), even one that mentions the bot:
+            // ignored, without 🚫.
+            (Created, false, false, true, false, Thread, Some(Ignore)),
+            (Renamed, false, false, true, true, Thread, Some(Ignore)),
+            (Renamed, false, true, true, true, Channel, Some(Ignore)),
+            (Renamed, false, true, false, true, Thread, Some(Ignore)),
+            // A bot that doesn't mention this bot, notices included: the usual
+            // gates decide.
+            (Regular, true, false, true, false, Channel, None),
+            (Regular, true, false, true, true, Thread, None),
+            (Created, true, false, true, false, Thread, None),
+            // A bot that mentions it: answered where an allowed user would be.
+            (Regular, true, true, true, false, Thread, Some(NewThread)),
+            (Regular, true, true, true, false, Channel, Some(InPlace)),
+        ];
+        for (kind, bot, mentioned, allowed, in_thread, reply, expected) in cases {
+            assert_eq!(
+                home_route(true, kind, bot, mentioned, allowed, in_thread, reply),
+                expected,
+                "kind={kind:?} is_bot={bot} is_mentioned={mentioned} \
+                 user_allowed={allowed} in_thread={in_thread} home_reply={reply:?}"
+            );
+        }
+    }
+
+    /// Outside home channels `home_route` never decides, whatever the inputs:
+    /// the usual allow_user_messages gate, 🚫 and thread rules apply unchanged.
+    #[test]
+    fn home_route_leaves_other_channels_unchanged() {
+        use MessageType::{GroupNameUpdate, Regular, ThreadCreated};
+        for bits in 0..16u8 {
+            let [bot, mentioned, allowed, in_thread] = [0, 1, 2, 3].map(|b| bits & (1 << b) != 0);
+            for kind in [Regular, ThreadCreated, GroupNameUpdate] {
+                for reply in [HomeReply::Thread, HomeReply::Channel] {
+                    assert_eq!(
+                        home_route(false, kind, bot, mentioned, allowed, in_thread, reply),
+                        None
+                    );
+                }
+            }
+        }
+    }
+
+    /// With `home_reply = "channel"` the answer goes to the home channel
+    /// itself, with no thread, so the session is keyed by the channel, as in
+    /// a DM.
+    #[test]
+    fn home_channel_reply_is_keyed_by_the_channel() {
+        use HomeReply::Channel;
+        use MessageType::Regular;
+        let route = home_route(true, Regular, false, false, true, false, Channel);
+        assert_eq!(route, Some(Route::InPlace));
+        let ch = in_place_channel(ChannelId::new(HOME), None);
+        assert_eq!(ch.channel_id, HOME.to_string());
+        assert_eq!(ch.thread_id, None);
+        assert_eq!(ch.parent_id, None);
+    }
+
+    /// Outside home channels (and in DMs), a message that passed the
+    /// allow_user_messages gate: 🚫 for a user who isn't allowed, wherever
+    /// they write; otherwise an answer in place in a thread or DM, and in a
+    /// new thread from a channel message.
+    #[test]
+    fn default_route_table() {
+        use Route::{Deny, InPlace, NewThread};
+        // (user_allowed, in_thread, is_dm) → expected
+        let cases = [
+            (false, true, false, Deny),
+            (false, false, true, Deny),
+            (false, false, false, Deny),
+            (true, true, false, InPlace),
+            (true, false, true, InPlace),
+            (true, false, false, NewThread),
+        ];
+        for (user_allowed, in_thread, is_dm, expected) in cases {
+            assert_eq!(
+                default_route(user_allowed, in_thread, is_dm),
+                expected,
+                "user_allowed={user_allowed} in_thread={in_thread} is_dm={is_dm}"
+            );
+        }
     }
 
     // --- Trusted bot mention bypass tests ---
