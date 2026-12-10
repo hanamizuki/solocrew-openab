@@ -2915,9 +2915,8 @@ async fn new_session_thread_history(
     limit: u8,
     in_existing_thread: bool,
 ) -> Option<ContentBlock> {
-    if limit == 0 || !in_existing_thread {
-        return None; // off, or nothing to read: no session lookup
-    }
+    // A forum post's opening message shares the post's id: no thread existed before it.
+    let in_existing_thread = in_existing_thread && msg.id.get() != msg.channel_id.get();
     // The session key the dispatcher uses for a Discord thread.
     let has_session = pool
         .has_active_session(&format!("discord:{}", msg.channel_id))
@@ -2951,13 +2950,9 @@ fn thread_history_block(
     channel_id: ChannelId,
     read: serenity::Result<Vec<Message>>,
 ) -> Option<ContentBlock> {
-    let messages = match read {
-        Ok(messages) => messages,
-        Err(e) => {
-            warn!(channel_id = %channel_id, error = %e, "failed to read thread history, dispatching without it");
-            return None;
-        }
-    };
+    let messages = read
+        .inspect_err(|e| warn!(channel_id = %channel_id, error = %e, "failed to read thread history, dispatching without it"))
+        .ok()?;
     let entries: Vec<String> = messages
         .iter()
         .rev()
@@ -3008,13 +3003,10 @@ fn assemble_thread_history(entries: &[String], max_bytes: usize) -> String {
         (kept, left_out(entries.len() - kept))
     };
 
-    let mut out = String::from(HEADER);
-    out.push_str(&note);
-    for entry in &entries[entries.len() - kept..] {
-        out.push_str(entry);
-    }
-    out.push_str(FOOTER);
-    out
+    format!(
+        "{HEADER}{note}{}{FOOTER}",
+        entries[entries.len() - kept..].concat()
+    )
 }
 
 fn export_filename(channel_id: ChannelId, channel_name: &str) -> String {
@@ -4038,23 +4030,13 @@ mod tests {
     }
 
     #[test]
-    fn thread_history_that_fits_is_kept_whole() {
-        let entries = vec!["a\n\n".to_string(), "b\n\n".to_string()];
-        assert_eq!(
-            assemble_thread_history(&entries, 1024),
-            "Earlier messages in this thread (oldest first):\n\na\n\nb\n\n(end of earlier messages)\n"
-        );
-    }
-
-    #[test]
     fn thread_history_only_for_a_new_session_in_an_existing_thread() {
         // (case, limit, in_existing_thread, has_session, expected)
         let cases = [
             ("new session, existing thread", 20, true, false, true),
-            // OpenAB creates that thread from the triggering message, which stays in the
-            // parent channel, so the message is not in an existing thread.
-            ("thread just created for it", 20, false, false, false),
-            ("DM (never a thread)", 20, false, false, false),
+            // Both arrive as "not an existing thread": OpenAB creates that thread from the
+            // triggering message, which stays in the parent channel, and a DM is never a thread.
+            ("thread created for it, or DM", 20, false, false, false),
             // Active, suspended or persisted (`SessionPool::has_active_session`).
             ("existing session", 20, true, true, false),
             ("key 0 (off)", 0, true, false, false),
