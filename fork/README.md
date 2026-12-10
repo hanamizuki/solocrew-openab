@@ -57,7 +57,8 @@ default features, as upstream builds its binaries, packages
 stripped, and `LICENSE` at its root, runs the packaged `openab --version`, and
 prints the archive's name and SHA-256, which the SoloCrew app pins. Without
 `--dry-run`, it publishes the archive and its `SHA256SUMS` as a prerelease of
-this fork, on the commit it built.
+this fork, on the commit it built. Every run packages the archive again, so pin
+the SHA-256 the publishing run prints, not a dry run's.
 
 Run it on an Apple silicon Mac with Rust, and with `gh` signed in to an account
 that can publish releases here. Intel Macs get no build for now: add
