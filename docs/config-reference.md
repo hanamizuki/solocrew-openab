@@ -73,6 +73,7 @@ Discord adapter. Requires a Discord bot token.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `bot_token` | string | *required* | Discord bot token. Use `${DISCORD_BOT_TOKEN}` for env var. |
+| `base_url` | string | — | Origin of a [Discord-compatible server](discord.md#discord-compatible-servers) to use instead of discord.com, e.g. `"https://chat.example.com"`; REST requests go to `<base_url>/api/v10/...`. Must be `https://` (`http://` only to `localhost`, `127.0.0.1` or `[::1]`), with no credentials, query or fragment; a trailing `/` is dropped. OpenAB refuses to start unless the gateway comes from that server. Unset = discord.com. |
 | `allow_all_channels` | bool \| omit | auto-detect | `true` = all channels; `false` = only `allowed_channels`. Omitted = inferred from list (non-empty → false, empty → true). |
 | `allowed_channels` | string[] | `[]` | Channel IDs to allow. Only checked when `allow_all_channels` resolves to false. |
 | `allow_all_users` | bool \| omit | auto-detect | `true` = any user; `false` = only `allowed_users`. Omitted = inferred from list. |

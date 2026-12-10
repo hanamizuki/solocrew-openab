@@ -2,6 +2,8 @@
 
 [discord]
 bot_token = "${DISCORD_BOT_TOKEN}"
+# base_url = "https://chat.example.com"  # a Discord-compatible server instead of discord.com
+#                                        # (https://, or http:// to localhost); see docs/discord.md
 # allow_all_channels = true            # true = allow all channels; false = only allowed_channels
 #                                      # omitted = auto-detect from list (non-empty → false, empty → true)
 allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-detected as false

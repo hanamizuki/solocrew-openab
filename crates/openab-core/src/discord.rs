@@ -2,7 +2,9 @@ use crate::acp::protocol::{ConfigOption, UsageReport};
 use crate::acp::ContentBlock;
 use crate::adapter::{AdapterRouter, ChannelRef, ChatAdapter, MessageRef, SenderContext};
 use crate::bot_turns::{BotTurnTracker, TurnAction, TurnSeverity, BOT_TURN_LIMIT_WARNING_PREFIX};
-use crate::config::{AllowBots, AllowUsers, SttConfig};
+use crate::config::{
+    is_discord_host, is_loopback_host, AllowBots, AllowUsers, DiscordConfig, SttConfig,
+};
 use crate::dispatch::DispatchTarget;
 use crate::format;
 use crate::media;
@@ -15,7 +17,8 @@ use serenity::builder::{
     CreateInteractionResponseMessage, CreateSelectMenu, CreateSelectMenuKind,
     CreateSelectMenuOption, CreateThread, EditChannel, EditMessage, GetMessages,
 };
-use serenity::http::Http;
+use serenity::client::ClientBuilder;
+use serenity::http::{Http, HttpBuilder};
 use serenity::model::application::ButtonStyle;
 use serenity::model::application::{Command, CommandOptionType, ComponentInteractionDataKind, Interaction};
 use serenity::model::channel::{AutoArchiveDuration, Message, MessageType, Reaction, ReactionType};
@@ -59,6 +62,105 @@ fn truncate_for_discord(s: &str, max: usize) -> String {
 
 /// Avoid unbounded Discord history exports from very large threads.
 const THREAD_EXPORT_MESSAGE_LIMIT: usize = 5000;
+
+// --- Serenity Http and Client for the bot token (honors `[discord] base_url`) ---
+
+/// Build the Serenity `Http` that carries `cfg.bot_token`. Every `Http` made
+/// with the bot token comes from here, so `base_url` cannot be bypassed.
+///
+/// With `base_url`, Serenity's `proxy` replaces `https://discord.com` in each
+/// request URL. Serenity applies the proxy only when its ratelimiter is off:
+/// requests that go through the ratelimiter are built without the proxy and
+/// would still reach discord.com, bot token included. So the ratelimiter is
+/// disabled, and the server's 429s come back as errors.
+pub fn build_http(cfg: &DiscordConfig) -> Http {
+    let builder = HttpBuilder::new(&cfg.bot_token);
+    match &cfg.base_url {
+        Some(base_url) => builder
+            .proxy(base_url.as_str())
+            .ratelimiter_disabled(true)
+            .build(),
+        None => builder.build(),
+    }
+}
+
+/// Build the gateway client from `cfg`, without starting it.
+///
+/// With `base_url`, the gateway is where Serenity could still send the bot
+/// token elsewhere: when its own `GET /gateway` fails (or answers 429) it
+/// falls back to `wss://gateway.discord.gg`, and Identify would hand the token
+/// to Discord. So the server is asked for its gateway first, and the client is
+/// refused unless it will connect to exactly that URL. This relies on Serenity
+/// 0.12 writing `Client::ws_url` once, while the client is built, and reading
+/// it for every connect and reconnect; recheck when upgrading Serenity.
+pub async fn build_client<H: EventHandler + 'static>(
+    cfg: &DiscordConfig,
+    intents: GatewayIntents,
+    handler: H,
+) -> anyhow::Result<Client> {
+    let http = build_http(cfg);
+    let Some(base_url) = cfg.base_url.as_deref() else {
+        return Ok(ClientBuilder::new_with_http(http, intents)
+            .event_handler(handler)
+            .await?);
+    };
+    let server = url_origin(base_url);
+    let gateway = server_gateway(&http, &server).await?;
+    let client = ClientBuilder::new_with_http(http, intents)
+        .event_handler(handler)
+        .await?;
+    let ws_url = client.ws_url.lock().await.clone();
+    anyhow::ensure!(
+        ws_url == gateway,
+        "discord.base_url: the client would connect to the gateway {ws_url}, not to {gateway} \
+         named by {server} (did GET /api/v10/gateway fail?); refusing to start so the bot \
+         token is not sent there"
+    );
+    info!(
+        server = %server,
+        gateway = %url_origin(&gateway),
+        "discord: using a Discord-compatible server"
+    );
+    Ok(client)
+}
+
+/// Ask the server for its gateway (`GET /api/v10/gateway/bot`, which also
+/// checks the bot token) and refuse one the token must not be sent to: a
+/// Discord host, or plaintext `ws://` to a host other than loopback.
+async fn server_gateway(http: &Http, server: &str) -> anyhow::Result<String> {
+    let url = match http.get_bot_gateway().await {
+        Ok(gateway) => gateway.url,
+        Err(SerenityError::Http(HttpError::UnsuccessfulRequest(r))) => anyhow::bail!(
+            "discord.base_url: GET {} answered HTTP {}; refusing to start",
+            r.url,
+            r.status_code
+        ),
+        Err(e) => anyhow::bail!(
+            "discord.base_url: asking {server} for its gateway failed: {e}; refusing to start"
+        ),
+    };
+    let parsed = reqwest::Url::parse(&url).map_err(|e| {
+        anyhow::anyhow!("discord.base_url: {server} named an invalid gateway URL: {e}")
+    })?;
+    anyhow::ensure!(
+        !parsed.host_str().is_some_and(is_discord_host),
+        "discord.base_url: {server} named Discord's gateway ({url}); refusing to start so the \
+         bot token is not sent to Discord"
+    );
+    anyhow::ensure!(
+        parsed.scheme() == "wss" || (parsed.scheme() == "ws" && is_loopback_host(&parsed)),
+        "discord.base_url: {server} named a gateway that is not wss:// ({url}); refusing to \
+         start so the bot token is not sent unencrypted"
+    );
+    Ok(url)
+}
+
+/// The origin of a URL (scheme, host and port), for logs.
+fn url_origin(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default()
+}
 
 // --- DiscordAdapter: implements ChatAdapter for Discord via serenity ---
 
@@ -3285,6 +3387,202 @@ mod tests {
     use super::*;
     use crate::acp::protocol::ConfigOptionValue;
     use crate::bot_turns::{TurnResult, HARD_BOT_TURN_LIMIT, BOT_TURN_LIMIT_WARNING_PREFIX};
+
+    // --- [discord] base_url: Http and gateway guard against a local stub server ---
+
+    mod base_url {
+        //! A stub Discord-compatible server on 127.0.0.1 stands in for the
+        //! real one; nothing here touches the network.
+        use super::*;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const TOKEN: &str = "fake-test-token";
+
+        /// How the stub answers a request path, given the stub's own origin:
+        /// an HTTP status line and a JSON body.
+        type Route = fn(&str, &str) -> (&'static str, String);
+
+        /// Start the stub. Returns its origin (`http://127.0.0.1:<port>`) and
+        /// the head of every request it receives.
+        async fn stub(route: Route) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (seen, own) = (heads.clone(), origin.clone());
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    // ponytail: Serenity only sends bodiless GETs here, so a
+                    // request ends with its head.
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+                    seen.lock().unwrap().push(head);
+                    let (status, body) = route(&path, &own);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(response.as_bytes()).await;
+                }
+            });
+            (origin, heads)
+        }
+
+        fn config(toml: &str) -> DiscordConfig {
+            crate::config::parse_config_str(toml, "test")
+                .unwrap()
+                .discord
+                .unwrap()
+        }
+
+        fn config_for(base_url: &str) -> DiscordConfig {
+            config(&format!(
+                "[discord]\nbot_token = \"{TOKEN}\"\nbase_url = \"{base_url}\"\n"
+            ))
+        }
+
+        /// A complete `GET /gateway/bot` answer: Serenity needs every field.
+        fn bot_gateway(url: &str) -> String {
+            format!(
+                r#"{{"url":"{url}","shards":1,"session_start_limit":{{"total":1000,"remaining":999,"reset_after":0,"max_concurrency":1}}}}"#
+            )
+        }
+
+        /// The stub's own gateway URL.
+        fn own_gateway(origin: &str) -> String {
+            format!("{}/gateway", origin.replacen("http", "ws", 1))
+        }
+
+        struct NoEvents;
+        impl EventHandler for NoEvents {}
+
+        async fn build(cfg: &DiscordConfig) -> anyhow::Result<Client> {
+            // Fail before any request if the Http would bypass the proxy, so
+            // a regression can't make these tests contact discord.com.
+            let http = build_http(cfg);
+            assert!(http.ratelimiter.is_none() && http.proxy.is_some());
+            let build = build_client(cfg, GatewayIntents::empty(), NoEvents);
+            tokio::time::timeout(Duration::from_secs(10), build)
+                .await
+                .expect("build_client hung")
+        }
+
+        #[tokio::test]
+        async fn rest_calls_reach_base_url_with_the_token_and_nothing_else() {
+            // Without base_url nothing changes: no proxy, Serenity's ratelimiter on.
+            let http = build_http(&config("[discord]\nbot_token = \"x\"\n"));
+            assert!(http.proxy.is_none() && http.ratelimiter.is_some());
+
+            let (origin, heads) = stub(|_, _| ("404 Not Found", "{}".into())).await;
+            let http = build_http(&config_for(&origin));
+            // Checked before any request: with the ratelimiter on, Serenity would
+            // skip the proxy and send the request, token included, to discord.com.
+            assert!(http.ratelimiter.is_none());
+            assert_eq!(http.proxy.as_deref(), Some(origin.as_str()));
+
+            let reply = tokio::time::timeout(Duration::from_secs(10), http.get_current_user())
+                .await
+                .expect("request hung");
+            assert!(reply.is_err(), "the stub answers 404");
+            let heads = heads.lock().unwrap();
+            assert_eq!(heads.len(), 1, "{heads:?}");
+            let head = heads[0].to_ascii_lowercase();
+            assert!(
+                head.starts_with("get /api/v10/users/@me http/1.1\r\n"),
+                "{head}"
+            );
+            let auth = format!("\r\nauthorization: bot {TOKEN}\r\n");
+            assert!(head.contains(&auth), "{head}");
+        }
+
+        #[tokio::test]
+        async fn unsafe_gateway_answers_refuse_before_the_client_is_built() {
+            let cases: [(Route, &str); 5] = [
+                (
+                    |_, _| ("500 Internal Server Error", "{}".into()),
+                    "HTTP 500",
+                ),
+                (|_, _| ("429 Too Many Requests", "{}".into()), "HTTP 429"),
+                (
+                    |_, _| ("200 OK", bot_gateway("wss://gateway.discord.gg")),
+                    "Discord's gateway",
+                ),
+                (
+                    |_, _| ("200 OK", bot_gateway("wss://gateway-us-east1-b.discord.gg")),
+                    "Discord's gateway",
+                ),
+                (
+                    |_, _| ("200 OK", bot_gateway("ws://chat.example.com/gateway")),
+                    "not wss://",
+                ),
+            ];
+            for (route, reason) in cases {
+                let (origin, heads) = stub(route).await;
+                let err = build(&config_for(&origin))
+                    .await
+                    .err()
+                    .expect("must refuse");
+                let err = format!("{err:#}");
+                assert!(err.contains("discord.base_url"), "{reason}: {err}");
+                assert!(err.contains(reason), "{reason}: {err}");
+                // Refused on the server's own answer, so the client (and its
+                // GET /gateway) was never built, let alone connected.
+                let heads = heads.lock().unwrap();
+                assert_eq!(heads.len(), 1, "{heads:?}");
+                assert!(
+                    heads[0].starts_with("GET /api/v10/gateway/bot "),
+                    "{heads:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn serenity_falling_back_to_discords_gateway_is_refused() {
+            // The server names its gateway, but Serenity's own GET /gateway
+            // fails, so the client would connect to wss://gateway.discord.gg.
+            let (origin, _) = stub(|path, own| match path {
+                "/api/v10/gateway/bot" => ("200 OK", bot_gateway(&own_gateway(own))),
+                _ => ("500 Internal Server Error", "{}".into()),
+            })
+            .await;
+            let err = build(&config_for(&origin))
+                .await
+                .err()
+                .expect("must refuse");
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("would connect to the gateway wss://gateway.discord.gg"),
+                "{err}"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_servers_own_gateway_passes() {
+            let (origin, heads) = stub(|path, own| match path {
+                "/api/v10/gateway/bot" => ("200 OK", bot_gateway(&own_gateway(own))),
+                "/api/v10/gateway" => ("200 OK", format!(r#"{{"url":"{}"}}"#, own_gateway(own))),
+                _ => ("404 Not Found", "{}".into()),
+            })
+            .await;
+            let client = build(&config_for(&origin)).await.unwrap();
+            assert_eq!(*client.ws_url.lock().await, own_gateway(&origin));
+            let heads = heads.lock().unwrap();
+            assert_eq!(heads.len(), 2, "{heads:?}");
+            for head in heads.iter() {
+                let auth = format!("authorization: bot {TOKEN}");
+                assert!(head.to_ascii_lowercase().contains(&auth), "{head}");
+            }
+        }
+    }
 
     // --- truncate_for_discord (select menu option 100-char cap) ---
 

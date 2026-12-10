@@ -402,6 +402,30 @@ helm install openab openab/openab \
 
 ---
 
+## Discord-compatible servers
+
+OpenAB can run against a self-hosted server that speaks Discord's API instead of discord.com. Point `base_url` at the server's origin and use a bot token issued by that server:
+
+```toml
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+base_url = "https://chat.example.com"   # REST goes to https://chat.example.com/api/v10/...
+```
+
+The bot token goes with every request, so `base_url` must be `https://`; plain `http://` is accepted only for a loopback host (`localhost`, `127.0.0.1`, `[::1]`). Credentials, a query, a fragment or a Discord host are refused, and a trailing `/` is dropped. `${ENV}` expansion works as for other keys, but an empty value (an unset variable, say) is an error, not a fallback to discord.com.
+
+The server must serve:
+
+- the REST API under `/api/v10/...` (OpenAB adds `/api/v10`; `base_url` is the part before it),
+- `GET /api/v10/gateway/bot` and `GET /api/v10/gateway`, both naming the same gateway URL,
+- a gateway at that URL that speaks Discord's gateway protocol version 10 (the client connects with `?v=10`).
+
+Before connecting, OpenAB asks the server for its gateway and refuses to start if that request fails, if the gateway is on a Discord host (`discord.gg`, `discord.com`, `discordapp.com` or a subdomain), if it is plaintext `ws://` to a host other than loopback, or if the gateway the client would actually use is a different one. The last check matters because the Discord library falls back to Discord's own gateway when its gateway lookup fails, and the bot token would be sent there. The startup log names the server and gateway origins, never the token.
+
+With `base_url` set, the built-in rate limiter is off, because requests that go through it ignore `base_url`: the server's `429` answers come back as errors instead of being waited out.
+
+---
+
 ## Troubleshooting
 
 ### Bot doesn't respond

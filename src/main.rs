@@ -905,7 +905,7 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "discord")]
     let shared_discord_adapter: Option<Arc<dyn adapter::ChatAdapter>> =
         cfg.discord.as_ref().map(|dc| {
-            let http = Arc::new(serenity::http::Http::new(&dc.bot_token));
+            let http = Arc::new(discord::build_http(dc));
             Arc::new(discord::DiscordAdapter::new(http)) as Arc<dyn adapter::ChatAdapter>
         });
     #[cfg(not(feature = "discord"))]
@@ -1732,9 +1732,9 @@ async fn main() -> anyhow::Result<()> {
             | GatewayIntents::DIRECT_MESSAGES
             | GatewayIntents::GUILD_MESSAGE_REACTIONS;
 
-        let mut client = Client::builder(&discord_cfg.bot_token, intents)
-            .event_handler(handler)
-            .await?;
+        // With `[discord] base_url`, this refuses a client whose gateway is not
+        // the configured server's, before anything connects.
+        let mut client = discord::build_client(&discord_cfg, intents, handler).await?;
 
         let shard_manager = client.shard_manager.clone();
         tokio::spawn(async move {
