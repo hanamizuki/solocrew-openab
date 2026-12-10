@@ -98,7 +98,7 @@ cargo check --target x86_64-pc-windows-gnu
 
 - Select menu: max 25 options (truncate with count, don't crash)
 - Message content: max 2000 chars (use `format.rs` splitting)
-- Rate limits: respect serenity's built-in ratelimiter
+- Rate limits: respect serenity's built-in ratelimiter, except with `[discord] base_url`, where it must stay off (`discord::build_http`): Serenity builds ratelimited requests without the proxy, so they would reach discord.com with the bot token
 
 ## Helm Chart Checklist
 
