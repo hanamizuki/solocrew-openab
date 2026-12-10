@@ -149,8 +149,8 @@ pub async fn build_client<H: EventHandler + 'static>(
         let ws_url = client.ws_url.lock().await.clone();
         // Compared as the URLs Serenity opens: `wss://host` and `wss://host/` are
         // one gateway, but a trailing space is not trimmed once `?v=10` follows
-        // it, so `wss://host/x ` is another. If neither parses, Serenity can't
-        // connect at all.
+        // it, so `wss://host/x ` is another. `gateway` is known to open (see
+        // `server_gateway`), so a `ws_url` Serenity can't open never matches it.
         anyhow::ensure!(
             gateway_connect_url(&ws_url) == gateway_connect_url(&gateway),
             "discord.base_url: the client would connect to a different gateway ({}) than the one \
@@ -172,7 +172,8 @@ pub async fn build_client<H: EventHandler + 'static>(
 /// checks the bot token) and refuse one the token must not be sent to: a
 /// Discord host, or plaintext `ws://` to a host other than loopback. A URL
 /// with a query or fragment is refused too: Serenity connects to
-/// `{url}?v=10`, so the server would not get `v=10` from it.
+/// `{url}?v=10`, so the server would not get `v=10` from it. So is a URL that
+/// stops parsing once `?v=10` is appended: Serenity could never connect to it.
 async fn server_gateway(http: &Http, server: &str) -> anyhow::Result<String> {
     let url = match http.get_bot_gateway().await {
         Ok(gateway) => gateway.url,
@@ -206,6 +207,11 @@ async fn server_gateway(http: &Http, server: &str) -> anyhow::Result<String> {
         parsed.query().is_none() && parsed.fragment().is_none(),
         "discord.base_url: {server} named a gateway URL with a query or fragment ({origin}); the \
          client appends ?v=10 to it, so v=10 would not reach the server; refusing to start"
+    );
+    anyhow::ensure!(
+        gateway_connect_url(&url).is_some(),
+        "discord.base_url: {server} named a gateway URL the client could not open ({origin}); \
+         with ?v=10 appended it is not a valid URL; refusing to start"
     );
     Ok(url)
 }
@@ -3572,7 +3578,7 @@ mod tests {
 
         #[tokio::test]
         async fn unsafe_gateway_answers_refuse_before_the_client_is_built() {
-            let cases: [(Route, &str); 5] = [
+            let cases: [(Route, &str); 6] = [
                 (
                     |_, _| ("500 Internal Server Error", "{}".into()),
                     "HTTP 500",
@@ -3589,6 +3595,12 @@ mod tests {
                 (
                     |_, _| ("200 OK", bot_gateway("ws://127.0.0.1/gateway?token=secret")),
                     "query or fragment",
+                ),
+                // Parses alone (the trailing space is trimmed), but with `?v=10`
+                // appended the space lands in the port. Never connected to.
+                (
+                    |_, _| ("200 OK", bot_gateway("ws://127.0.0.1:1 ")),
+                    "could not open",
                 ),
             ];
             for (route, reason) in cases {
