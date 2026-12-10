@@ -499,6 +499,13 @@ fn default_echo_transcript() -> bool {
 #[derive(Debug, Deserialize)]
 pub struct DiscordConfig {
     pub bot_token: String,
+    /// Base URL of a Discord-compatible server to use instead of discord.com
+    /// (the part of its REST URL before `/api/v10`), e.g.
+    /// `https://chat.example.com`: REST requests go to
+    /// `<base_url>/api/v10/...` and the gateway must come from that server.
+    /// Validated and stored without a trailing `/` (see
+    /// `normalize_discord_base_url`). Unset = discord.com.
+    pub base_url: Option<String>,
     /// Explicit flag: true = allow all channels, false = check allowed_channels list.
     /// When not set, auto-detected: non-empty list → false, empty list → true.
     pub allow_all_channels: Option<bool>,
@@ -2302,6 +2309,63 @@ async fn load_config_from_url(url: &str) -> anyhow::Result<Config> {
     parse_config(&raw, url)
 }
 
+/// Validate `[discord] base_url` and return it without the trailing `/` that
+/// `Url` adds, as the canonical stored value.
+///
+/// The bot token goes with every request to this server, so only `https://`
+/// is accepted, or `http://` to a loopback host. Credentials, a query or a
+/// fragment are refused, and so is a Discord host: the key exists to keep the
+/// token away from Discord. An empty value (e.g. an unset `${VAR}`) is refused
+/// rather than treated as unset, because falling back to discord.com would
+/// send the token there. The value is not echoed back, since it may hold
+/// credentials.
+fn normalize_discord_base_url(raw: &str) -> anyhow::Result<String> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|e| anyhow::anyhow!("discord.base_url is not a valid absolute URL: {e}"))?;
+    anyhow::ensure!(
+        url.scheme() == "https" || (url.scheme() == "http" && is_loopback_host(&url)),
+        "discord.base_url must be an https:// URL, or http:// to localhost, 127.0.0.1 or [::1] \
+         (the bot token is sent with every request)"
+    );
+    anyhow::ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "discord.base_url must not contain credentials"
+    );
+    anyhow::ensure!(
+        url.query().is_none() && url.fragment().is_none(),
+        "discord.base_url must not have a query or fragment"
+    );
+    anyhow::ensure!(
+        !url.host_str().is_some_and(is_discord_host),
+        "discord.base_url must point to a Discord-compatible server, not to Discord \
+         (leave it unset to use discord.com)"
+    );
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// The hosts plaintext `http://`/`ws://` may go to (`url` already normalizes
+/// forms such as `127.1` and `[0::1]`).
+pub(crate) fn is_loopback_host(url: &reqwest::Url) -> bool {
+    matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
+/// `discord.gg`, `discord.com`, `discordapp.com`, `discordapp.net`,
+/// `discord.media` or a subdomain of one (a trailing `.` names the same host):
+/// the domains Discord's API, gateway, CDN, media proxy and voice traffic use,
+/// not every domain Discord owns.
+pub(crate) fn is_discord_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    [
+        "discord.gg",
+        "discord.com",
+        "discordapp.com",
+        "discordapp.net",
+        "discord.media",
+    ]
+    .iter()
+    .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
 fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
     let mut config: Config = toml::from_str(expanded)
         .map_err(|e| anyhow::anyhow!("failed to parse config from {source}: {e}"))?;
@@ -2421,7 +2485,13 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
     // Validate max_buffered_messages > 0 (tokio::sync::mpsc::channel panics on 0)
     // and max_batch_tokens > 0 (otherwise the consumer's token-cap check forces every
     // batch to size 1 — functionally per-message via a confusing path).
-    if let Some(ref d) = config.discord {
+    if let Some(ref mut d) = config.discord {
+        // Refuse an unsafe base_url and store it in canonical form.
+        d.base_url = d
+            .base_url
+            .as_deref()
+            .map(normalize_discord_base_url)
+            .transpose()?;
         anyhow::ensure!(
             d.max_buffered_messages > 0,
             "discord.max_buffered_messages must be > 0"
@@ -3648,6 +3718,77 @@ command = "echo"
         assert_eq!(cfg.agent.command, "echo");
         assert_eq!(cfg.pool.max_sessions, 10);
         assert!(cfg.reactions.enabled);
+    }
+
+    /// `[discord] base_url` as stored after loading, or the load error.
+    fn discord_base_url(value: &str) -> anyhow::Result<Option<String>> {
+        let toml = format!("{DISCORD_STUB}base_url = \"{value}\"\n");
+        Ok(parse_config_str(&toml, "test")?.discord.unwrap().base_url)
+    }
+
+    #[test]
+    fn discord_base_url_unset_by_default() {
+        let cfg = parse_config_str(DISCORD_STUB, "test").unwrap();
+        assert_eq!(cfg.discord.unwrap().base_url, None);
+    }
+
+    #[test]
+    fn discord_base_url_accepts_https_and_loopback_http() {
+        for (value, stored) in [
+            ("https://chat.example.com", "https://chat.example.com"),
+            ("https://chat.example.com/", "https://chat.example.com"),
+            (
+                "https://chat.example.com:8443/",
+                "https://chat.example.com:8443",
+            ),
+            ("http://localhost:8080", "http://localhost:8080"),
+            ("http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
+            ("http://[::1]:8080", "http://[::1]:8080"),
+        ] {
+            let got = discord_base_url(value).unwrap();
+            assert_eq!(got.as_deref(), Some(stored), "{value}");
+        }
+    }
+
+    #[test]
+    fn discord_base_url_refuses_unsafe_values() {
+        for (value, reason) in [
+            ("http://chat.example.com", "must be an https:// URL"),
+            ("wss://chat.example.com", "must be an https:// URL"),
+            ("https://chat.example.com/?x=1", "query or fragment"),
+            ("https://chat.example.com/#x", "query or fragment"),
+            ("https://user:pass@chat.example.com", "credentials"),
+            ("https://discord.com", "not to Discord"),
+            ("https://canary.discord.com/", "not to Discord"),
+            ("chat.example.com", "not a valid absolute URL"),
+            // What an unset `${VAR}` expands to: refused, not read as "unset".
+            ("", "not a valid absolute URL"),
+        ] {
+            let err = format!("{:#}", discord_base_url(value).unwrap_err());
+            assert!(err.contains("discord.base_url"), "{value}: {err}");
+            assert!(err.contains(reason), "{value}: {err}");
+        }
+    }
+
+    #[test]
+    fn discord_hosts_include_subdomains_not_lookalikes() {
+        for host in [
+            "discord.gg",
+            "gateway.discord.gg",
+            "gateway.discord.gg.",
+            "discordapp.com",
+            "media.discordapp.net",
+            "x.discord.media",
+        ] {
+            assert!(is_discord_host(host), "{host}");
+        }
+        for host in [
+            "chat.example.com",
+            "notdiscord.com",
+            "discord.com.example.org",
+        ] {
+            assert!(!is_discord_host(host), "{host}");
+        }
     }
 
     #[test]

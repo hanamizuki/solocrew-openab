@@ -353,3 +353,12 @@ Section-2 ref audit: chunking lives in adapter.rs (split_delivery / format::spli
 """
 kind   = "openab_decision"
 source = "crates/openab-core/src/discord.rs#is_denied_user"
+
+[[quirks]]
+date   = "2026-12-11"
+title  = "base_url vs Serenity's proxy and gateway fallback"
+note   = """
+Serenity's HttpBuilder::proxy only applies with the ratelimiter off (ratelimited requests are built without it and would reach discord.com with the bot token), so build_http disables the ratelimiter when [discord] base_url is set, and the server's 429s become errors. ClientBuilder falls back to wss://gateway.discord.gg when its GET /gateway fails, so build_client asks the server for its gateway first and refuses a client whose ws_url differs. Both rely on Serenity 0.12 internals; recheck them before upgrading.
+"""
+kind   = "openab_decision"
+source = "crates/openab-core/src/discord.rs#build_client"
