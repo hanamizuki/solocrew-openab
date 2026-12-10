@@ -1,0 +1,95 @@
+# Fork notes (hanamizuki/solocrew-openab)
+
+This fork of [openabdev/openab](https://github.com/openabdev/openab) is the
+OpenAB that SoloCrew runs: upstream's code, the patches
+[listed below](#what-the-fork-changes), and a macOS build of `openab`, which
+upstream doesn't publish.
+
+## Branches
+
+| Branch | What it is |
+|---|---|
+| `main` | Exactly upstream's `main`, never a fork change. Fast-forwarded whenever we sync with upstream (`git push origin upstream/main:main`). |
+| `dogfood` | The default branch: the upstream release we run and all our changes. The macOS builds SoloCrew runs are made from here ([below](#releases)), and every pull request targets it. |
+| `fork/<topic>` | A change of our own, branched from `dogfood`, its commits titled `fork: …`. |
+| `feat/<topic>`, `fix/<topic>` | An upstream candidate: a change useful to every OpenAB user. Branched from the upstream commit `dogfood` is on (`git merge-base origin/dogfood upstream/main`), holding only that change, written the way upstream writes code (conventional commits, upstream's docs), and its pull request says it is an upstream candidate. Merged into `dogfood` with a merge commit and the branch kept; proposing it upstream is a separate decision for each change, and the branch is then rebased onto upstream's latest `main`. When it conflicts with `dogfood`, a `fork/merge-<topic>` branch from `dogfood` merges it and resolves the conflict, so the candidate stays clean. |
+| `sync/<version>` | Taking an upstream release: from `dogfood`, merge the release tag (`openab-<version>`) and open a pull request into `dogfood` ([below](#take-a-new-upstream-release)). |
+
+Files only the fork has live in `fork/`.
+
+Until the next `sync/<version>`, `dogfood` is based on upstream's `main` at
+`12beb4b6`, after the 0.10.1 release: the commit the typing patch below was
+built on.
+
+### Take a new upstream release
+
+```sh
+git remote add upstream https://github.com/openabdev/openab.git   # once
+git fetch --no-tags upstream main tag openab-<version>   # only main and this release's tag; upstream recreates some other tags
+git fetch origin dogfood
+git switch -c sync/<version> origin/dogfood
+git merge openab-<version>             # resolve conflicts, if any
+cargo update --workspace               # upstream's version bump can leave Cargo.lock behind
+git diff --quiet -- Cargo.lock || git commit -m "fork: update Cargo.lock for openab <version>" -- Cargo.lock   # release.sh builds --locked
+git push -u origin sync/<version>      # then open a pull request into dogfood; merge it with a merge commit
+git push origin upstream/main:main     # main follows upstream; a fast-forward
+```
+
+Merge the sync pull request with a merge commit, never a squash or a rebase:
+the release tag has to become part of `dogfood`'s history, or
+`git merge-base origin/dogfood upstream/main` keeps returning the old release
+and the next sync takes the same changes again. After the merge,
+`git merge-base --is-ancestor openab-<version> origin/dogfood` succeeds.
+
+## Releases
+
+Upstream publishes `openab` for Linux and Windows only, and the SoloCrew app
+downloads it onto each Mac that runs an agent, so this fork publishes a macOS
+build:
+
+```sh
+fork/release.sh --dry-run <version>-<n>   # build, package and check; publish nothing
+fork/release.sh <version>-<n>             # the same, then publish the release
+```
+
+A release and its tag are named `solocrew@<version>-<n>`. `<version>` is the
+`version` in the root `Cargo.toml`, the latest upstream release in `dogfood`,
+and `<n>` counts the builds on that version, from 1. Never move or reuse a tag.
+A new upstream version starts again at 1.
+
+The script stops unless the working tree is clean (untracked files count),
+`HEAD` is the commit `dogfood` points to on `origin` (it fetches that branch
+first), `<version>` is the one in `Cargo.toml`, and the tag exists neither
+locally nor on `origin`. Local files in `.cargo/` stop it too, as the
+`.gitignore` would hide `.cargo/config.toml` from `git status`. It
+then runs `cargo build --release --locked --target aarch64-apple-darwin` into
+`target/`, with the default features, as upstream builds its binaries, and
+with the paths of downloaded crates mapped from `CARGO_HOME` to `/cargo`. It
+stops if the checkout changed during the build. It packages
+`openab-<version>-<n>-macos-arm64.tar.gz` with `openab`, its debug symbols
+stripped, and `LICENSE` at its root, runs the packaged `openab --version`, and
+prints the archive's SHA-256 and name, which the SoloCrew app pins. Without
+`--dry-run`, it pushes the tag on the commit it built, then publishes the
+archive and its `SHA256SUMS` as a prerelease on that tag. The tag push fails
+if the tag appeared on another commit in the meantime (one already on the
+built commit is left as it is, so the release still points at that commit).
+If publishing fails after the tag is pushed, release again as the next `<n>`
+(tags are never moved or reused). Every run packages the archive again, so pin
+the SHA-256 the publishing run prints, not a dry run's.
+
+Run it on an Apple silicon Mac with Rust, in a checkout of this repository
+whose `origin` is this repository (it checks `dogfood` and the tag on `origin`
+and pushes the tag there, while the release goes to
+`hanamizuki/solocrew-openab`), and with `gh` signed in to an account that can
+publish releases here. Intel Macs get no build for now: add
+`x86_64-apple-darwin` to the script when one needs it.
+
+## What the fork changes
+
+Each patch `dogfood` carries, apart from this folder:
+
+| Branch | Kind | Change | Config keys |
+|---|---|---|---|
+| `feat/discord-typing-lazy-stream` | Upstream candidate | Discord and Telegram show their native typing indicator while the agent works, and the reply message appears with its first content instead of a "…" placeholder. | None |
+| `feat/discord-home-channels` | Upstream candidate | In a home channel, allowed users are answered without a mention, in the channel, its threads and its forum posts. A message in the channel itself is answered in a new thread, or in the channel as one conversation. | `[discord] home_channels`, `home_reply` |
+| `feat/discord-thread-history` | Upstream candidate, merged through `fork/merge-thread-history` | A new session in a thread or forum post starts with up to that many earlier messages of the thread. Off by default. | `[discord] thread_history_messages` |
