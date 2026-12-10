@@ -841,8 +841,30 @@ impl EventHandler for Handler {
 
         let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
 
-        // No text and no attachments → skip
-        if prompt.is_empty() && msg.attachments.is_empty() {
+        // A message that starts a new session in a thread or forum post that existed
+        // before it also gets the thread's earlier messages, in front of its own content.
+        let thread_history = new_session_thread_history(
+            &ctx.http,
+            self.router.pool(),
+            &msg,
+            self.thread_history_messages,
+            is_structural_thread,
+            // The message a thread was started from lives in the parent channel: show it
+            // when the bot reads that channel too (allowed, or ambient).
+            self.allow_all_channels
+                || in_ambient_context
+                || structural_parent_id.is_some_and(|p| self.allowed_channels.contains(&p)),
+        )
+        .await;
+
+        // No text and no attachments → skip, unless the text was only a mention of the
+        // bot, in a thread whose earlier messages give the turn its content. (System
+        // messages that name the bot, such as it being added to or removed from a thread,
+        // have no text.)
+        if prompt.is_empty()
+            && msg.attachments.is_empty()
+            && !(is_mentioned && !msg.content.is_empty() && thread_history.is_some())
+        {
             return;
         }
 
@@ -1021,20 +1043,9 @@ impl EventHandler for Handler {
             }
         }
 
-        // A message that starts a new session in a thread or forum post that existed
-        // before it also gets the thread's earlier messages, in front of its own content.
-        if let Some(block) = new_session_thread_history(
-            &ctx.http,
-            self.router.pool(),
-            &msg,
-            self.thread_history_messages,
-            is_structural_thread,
-            // The message a thread was started from lives in the parent channel.
-            self.allow_all_channels
-                || structural_parent_id.is_some_and(|p| self.allowed_channels.contains(&p)),
-        )
-        .await
-        {
+        // In front of everything else, including a voice transcript, which the loop above
+        // inserts at index 0.
+        if let Some(block) = thread_history {
             extra_blocks.insert(0, block);
         }
 
@@ -2911,8 +2922,8 @@ const THREAD_HISTORY_MAX_BYTES: usize = 32 * 1024;
 
 /// The earlier messages of the thread `msg` was posted in, as one text block, when the
 /// message is about to start a new session there (`[discord] thread_history_messages`).
-/// `starter_allowed`: the thread's parent channel is allowed too, so the channel message
-/// the thread was started from may be shown (see `thread_history_block`).
+/// `starter_allowed`: the thread's parent channel is allowed too, or ambient, so the
+/// channel message the thread was started from may be shown (see `thread_history_block`).
 async fn new_session_thread_history(
     http: &Http,
     pool: &crate::acp::SessionPool,
