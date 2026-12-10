@@ -3,7 +3,7 @@
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use openab_core::adapter::{ChannelRef, ChatAdapter, MessageRef};
+use openab_core::adapter::{ChannelRef, ChatAdapter, MessageRef, TypingGuard};
 use openab_gateway::schema::{Content, GatewayReply, ReplyChannel};
 use openab_gateway::AppState;
 use std::collections::HashMap;
@@ -20,6 +20,7 @@ fn synthetic_unified_id() -> String {
     )
 }
 
+#[derive(Clone)]
 pub struct UnifiedGatewayAdapter {
     pub gw_state: Arc<AppState>,
     /// Telegram reaction state (message_id -> emoji list) for add/remove_reaction
@@ -270,8 +271,24 @@ impl ChatAdapter for UnifiedGatewayAdapter {
 
     fn show_streaming_placeholder(&self) -> bool {
         // No placeholder needed — Telegram uses sendRichMessageDraft for streaming preview.
-        // The draft mechanism handles the "typing" indicator natively.
+        // The wait phase shows Telegram's native typing status (`start_typing`).
         false
+    }
+
+    /// Same `typing` command as the WebSocket path, dispatched in-process and
+    /// re-sent every `GATEWAY_TYPING_REFRESH` until the guard is dropped.
+    fn start_typing(&self, channel: &ChannelRef) -> Option<TypingGuard> {
+        if !openab_core::gateway::platform_supports_typing(&channel.platform) {
+            return None;
+        }
+        let reply = self.build_reply(channel, "", Some("typing"), None);
+        let this = self.clone();
+        Some(TypingGuard::new(tokio::spawn(async move {
+            loop {
+                let _ = this.dispatch_reply(&reply).await;
+                tokio::time::sleep(openab_core::gateway::GATEWAY_TYPING_REFRESH).await;
+            }
+        })))
     }
 
     fn renders_native_tables(&self, platform: &str) -> bool {

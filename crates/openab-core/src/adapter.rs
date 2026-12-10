@@ -810,12 +810,13 @@ impl AdapterRouter {
                     // Platform-native "agent is working" indicator (e.g. Discord
                     // typing) for this turn. Created here, not before the pool
                     // lock, so a queued message only shows it once its own turn
-                    // starts. Dropped when the turn ends or is cancelled.
+                    // starts. Dropped before the final write, or when the turn
+                    // is cancelled.
                     let typing = adapter.start_typing(&thread_channel);
-                    // Common rule for every adapter: a platform that can show a
-                    // native typing indicator gets no "…" placeholder — the
-                    // stream creates its message on the first content instead.
-                    let lazy_stream = typing.is_some();
+                    let lazy_stream = lazy_stream_enabled(
+                        typing.is_some(),
+                        adapter.show_streaming_placeholder(),
+                    );
 
                     let (mut rx, request_id) = conn.session_prompt(content_blocks).await?;
                     // This prompt cancelled the previous turn's tail (see
@@ -1226,6 +1227,9 @@ impl AdapterRouter {
                     if let Some(handle) = edit_handle {
                         settle_cosmetic_edit_task(handle, COSMETIC_EDIT_SETTLE_TIMEOUT).await;
                     }
+                    // Stop typing before the final write: a refresh landing
+                    // after the reply would show "typing…" again for seconds.
+                    drop(typing);
 
                     // In send-once mode, deliver only the final answer block —
                     // the text after the last tool call — so inter-tool narration
@@ -1592,6 +1596,17 @@ fn spawn_cosmetic_edit_loop(
 /// on the first content ([`publish_stream_update`]). Finalize takes it back out
 /// to write the authoritative reply.
 type LazyMessageSlot = Arc<std::sync::Mutex<Option<MessageRef>>>;
+
+/// Common rule for every adapter: a post+edit stream that would open with a
+/// "…" placeholder skips it when the platform shows a native typing indicator,
+/// and creates its message on the first content instead. Draft-mode streams
+/// (`show_streaming_placeholder() == false`, e.g. Telegram Rich Messages)
+/// never post a placeholder — their edits target a dummy "draft" ref that the
+/// gateway turns into draft previews — so they stay as they are: going lazy
+/// there would make the first update a real message.
+fn lazy_stream_enabled(has_typing: bool, shows_placeholder: bool) -> bool {
+    has_typing && shows_placeholder
+}
 
 /// Tail-truncate live stream content so it fits the platform's message limit.
 fn stream_display(content: &str, limit: usize) -> String {
@@ -2342,6 +2357,16 @@ mod tests {
         // Dropping the sender stops the loop.
         drop(tx);
         handle.await.unwrap();
+    }
+
+    #[test]
+    fn lazy_stream_needs_typing_and_a_placeholder_stream() {
+        assert!(lazy_stream_enabled(true, true));
+        // No typing indicator: keep the "…" placeholder as the wait signal.
+        assert!(!lazy_stream_enabled(false, true));
+        // Draft mode: edits target the dummy draft ref; going lazy would send
+        // a real message on the first update.
+        assert!(!lazy_stream_enabled(true, false));
     }
 
     #[test]

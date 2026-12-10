@@ -105,7 +105,7 @@ source    = "https://core.telegram.org/bots/faq"
 
 [capability.typing_indicator]
 supported = true
-note      = "`sendChatAction` (e.g. `typing`) auto-clears after ~5s or on next message. Not used by the OpenAB adapter."
+note      = "`sendChatAction` (e.g. `typing`) auto-clears after ~5s or on next message. OpenAB core re-sends `typing` every 4s while an agent turn runs (`typing` gateway command)."
 source    = "https://core.telegram.org/bots/api#sendchataction"
 
 

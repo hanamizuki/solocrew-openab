@@ -1,5 +1,7 @@
 use crate::acp::ContentBlock;
-use crate::adapter::{AdapterRouter, ChannelRef, ChatAdapter, MessageRef, SenderContext};
+use crate::adapter::{
+    AdapterRouter, ChannelRef, ChatAdapter, MessageRef, SenderContext, TypingGuard,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
@@ -88,6 +90,27 @@ const NON_STREAMING_PLATFORMS: &[&str] = &["line", "lineworks", "googlechat"];
 /// list above covers both paths, but a platform-specific carve-out does not.
 pub(crate) fn platform_supports_streaming(platform: &str) -> bool {
     !NON_STREAMING_PLATFORMS.contains(&platform)
+}
+
+/// Platforms whose gateway adapter turns a `typing` command into the
+/// platform's native typing indicator (Telegram: `sendChatAction`). Core sends
+/// the command every `GATEWAY_TYPING_REFRESH` while a turn runs (see
+/// `ChatAdapter::start_typing`).
+///
+/// NOTE: like `EDIT_RESPONSE_PLATFORMS`, this is platform identity standing in
+/// for a capability. A platform added here MUST handle `typing` in its gateway
+/// adapter first — an adapter that does not know the command may treat it as
+/// a normal send.
+const TYPING_PLATFORMS: &[&str] = &["telegram"];
+
+/// Re-send interval for the gateway `typing` command. Telegram clears the
+/// status after 5 seconds or less, so 4 s keeps it visible without gaps.
+pub const GATEWAY_TYPING_REFRESH: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Whether core should drive a typing indicator on `platform`. See
+/// `TYPING_PLATFORMS`. `pub` for the unified-binary adapter.
+pub fn platform_supports_typing(platform: &str) -> bool {
+    TYPING_PLATFORMS.contains(&platform)
 }
 
 /// Shared filter parameters for gateway event gating.
@@ -777,6 +800,41 @@ impl ChatAdapter for GatewayAdapter {
 
     fn show_streaming_placeholder(&self) -> bool {
         self.streaming_placeholder
+    }
+
+    /// Fire-and-forget `typing` command, re-sent every
+    /// `GATEWAY_TYPING_REFRESH` until the guard is dropped. Best-effort: a
+    /// failed send only skips that refresh.
+    fn start_typing(&self, channel: &ChannelRef) -> Option<TypingGuard> {
+        if !platform_supports_typing(&channel.platform) {
+            return None;
+        }
+        let reply = GatewayReply {
+            schema: "openab.gateway.reply.v1".into(),
+            reply_to: channel.origin_event_id.clone().unwrap_or_default(),
+            platform: channel.platform.clone(),
+            channel: ReplyChannel {
+                id: channel.channel_id.clone(),
+                thread_id: channel.thread_id.clone(),
+            },
+            content: ReplyContent {
+                content_type: "text".into(),
+                text: String::new(),
+            },
+            command: Some("typing".into()),
+            request_id: None,
+            quote_message_id: None,
+        };
+        let json = serde_json::to_string(&reply).ok()?;
+        let ws_tx = self.ws_tx.clone();
+        Some(TypingGuard::new(tokio::spawn(async move {
+            loop {
+                if let Err(e) = ws_tx.lock().await.send(Message::Text(json.clone())).await {
+                    tracing::debug!(error = %e, "gateway typing command failed; retrying");
+                }
+                tokio::time::sleep(GATEWAY_TYPING_REFRESH).await;
+            }
+        })))
     }
 
     fn renders_native_tables(&self, _platform: &str) -> bool {
@@ -1744,6 +1802,16 @@ mod tests {
         })
         .expect_err("success=false must reach core as Err");
         assert!(err.to_string().contains("googlechat API returned 403"));
+    }
+
+    #[test]
+    fn only_telegram_gets_gateway_typing() {
+        // Telegram's gateway adapter maps `typing` to sendChatAction. Other
+        // gateway adapters do not know the command and may treat it as a send.
+        assert!(platform_supports_typing("telegram"));
+        for platform in ["line", "teams", "googlechat", "feishu", "wecom", "lineworks", "acp"] {
+            assert!(!platform_supports_typing(platform), "{platform}");
+        }
     }
 
     #[test]
