@@ -147,11 +147,12 @@ pub async fn build_client<H: EventHandler + 'static>(
         .await?;
     if let Some((server, gateway)) = expected {
         let ws_url = client.ws_url.lock().await.clone();
-        // Compared as URLs: Serenity connects to `Url::parse("{ws_url}?v=10")`,
-        // so `wss://host` and `wss://host/` are one gateway. `gateway` already
-        // parsed, so a `ws_url` that doesn't parse is refused.
+        // Compared as the URLs Serenity opens: `wss://host` and `wss://host/` are
+        // one gateway, but a trailing space is not trimmed once `?v=10` follows
+        // it, so `wss://host/x ` is another. If neither parses, Serenity can't
+        // connect at all.
         anyhow::ensure!(
-            reqwest::Url::parse(&ws_url).ok() == reqwest::Url::parse(&gateway).ok(),
+            gateway_connect_url(&ws_url) == gateway_connect_url(&gateway),
             "discord.base_url: the client would connect to a different gateway ({}) than the one \
              {server} named ({}) (did GET /api/v10/gateway fail?); refusing to start so the bot \
              token is not sent there",
@@ -207,6 +208,12 @@ async fn server_gateway(http: &Http, server: &str) -> anyhow::Result<String> {
          client appends ?v=10 to it, so v=10 would not reach the server; refusing to start"
     );
     Ok(url)
+}
+
+/// The URL Serenity opens for gateway `url`, built as `connect` in its `gateway/shard.rs` does.
+fn gateway_connect_url(url: &str) -> Option<reqwest::Url> {
+    let version = serenity::constants::GATEWAY_VERSION;
+    reqwest::Url::parse(&format!("{url}?v={version}")).ok()
 }
 
 /// The origin of a URL (scheme, host and port), for logs.
@@ -3640,6 +3647,24 @@ mod tests {
             })
             .await;
             build(&config_for(&origin)).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_gateway_serenity_would_open_differently_is_refused() {
+            // Parsed alone the two are one URL (the trailing space is trimmed),
+            // but Serenity appends `?v=10` first, so the space stays in the path.
+            let (origin, _) = stub(|path, own| match path {
+                "/api/v10/gateway/bot" => ("200 OK", bot_gateway(&own_gateway(own))),
+                "/api/v10/gateway" => ("200 OK", format!(r#"{{"url":"{} "}}"#, own_gateway(own))),
+                _ => ("404 Not Found", "{}".into()),
+            })
+            .await;
+            let err = build(&config_for(&origin))
+                .await
+                .err()
+                .expect("must refuse");
+            let err = format!("{err:#}");
+            assert!(err.contains("different gateway"), "{err}");
         }
 
         #[tokio::test]

@@ -2321,13 +2321,21 @@ pub(crate) fn is_loopback_host(url: &reqwest::Url) -> bool {
     matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
-/// `discord.gg`, `discord.com`, `discordapp.com` or a subdomain of one (a
-/// trailing `.` names the same host).
+/// `discord.gg`, `discord.com`, `discordapp.com`, `discordapp.net`,
+/// `discord.media` or a subdomain of one (a trailing `.` names the same host):
+/// the domains Discord's API, gateway, CDN, media proxy and voice traffic use,
+/// not every domain Discord owns.
 pub(crate) fn is_discord_host(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    ["discord.gg", "discord.com", "discordapp.com"]
-        .iter()
-        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+    [
+        "discord.gg",
+        "discord.com",
+        "discordapp.com",
+        "discordapp.net",
+        "discord.media",
+    ]
+    .iter()
+    .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
 fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
@@ -3705,6 +3713,8 @@ command = "echo"
             "gateway.discord.gg",
             "gateway.discord.gg.",
             "discordapp.com",
+            "media.discordapp.net",
+            "x.discord.media",
         ] {
             assert!(is_discord_host(host), "{host}");
         }
