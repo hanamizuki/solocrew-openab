@@ -2390,12 +2390,20 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
     // A home channel answers every message from an allowed user; ambient mode
     // answers only when it has something to add. A channel can't be both, and
     // this holds even while ambient is disabled, so enabling it later can't
-    // silently change what a home channel does.
+    // silently change what a home channel does. IDs are compared as the
+    // numbers both lists are parsed into at runtime, so "0222" matches "222".
     if let Some(ref d) = config.discord {
+        let ambient: Vec<u64> = config
+            .ambient
+            .discord
+            .channels
+            .iter()
+            .filter_map(|id| id.parse().ok())
+            .collect();
         if let Some(id) = d
             .home_channels
             .iter()
-            .find(|id| config.ambient.discord.channels.contains(id))
+            .find(|id| id.parse().is_ok_and(|id| ambient.contains(&id)))
         {
             anyhow::bail!(
                 "channel {id} is listed in both discord.home_channels and \
@@ -3923,6 +3931,11 @@ command = "echo"
             err.contains("222") && err.contains("home_channels"),
             "got: {err}"
         );
+        // The same ID spelled differently is still the same channel.
+        let respelled = format!(
+            "{DISCORD_STUB}home_channels = [\"0222\"]\n[ambient.discord]\nchannels = [\"222\"]\n"
+        );
+        assert!(parse_config_str(&respelled, "test").is_err());
         // Positive control: disjoint lists parse.
         let disjoint = format!(
             "{DISCORD_STUB}home_channels = [\"111\"]\n[ambient.discord]\nchannels = [\"222\"]\n"

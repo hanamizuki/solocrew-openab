@@ -233,6 +233,7 @@ In a home channel, in its threads and, for a forum, in its posts:
 - A message from an allowed user (`allowed_users` / `allow_all_users`) is answered whether or not it @mentions the bot. `allow_user_messages` doesn't apply there, so other bots having posted in a thread don't make the user mention the bot either.
 - A message from anyone else is ignored, without the 🚫 reaction, since it wasn't addressed to the bot. One that @mentions the bot gets 🚫, as anywhere else. With `allowed_users` empty every user is answered, so list the users the bot should talk to.
 - Bot messages follow `allow_bot_messages`, `trusted_bot_ids` and `max_bot_turns`, as anywhere else.
+- Discord's own notices there (a thread created or renamed, a pin) are ignored.
 
 `home_reply` decides where a message posted in the home channel itself is answered. Messages in its threads and forum posts are always answered there.
 
@@ -245,7 +246,7 @@ With `"channel"`, a `[[title:...]]` directive on the first message of a session 
 
 Home channels are allowed like `allowed_channels` (threads and forum posts by their parent), but they don't count toward the `allow_all_channels` auto-detection: with no `allowed_channels`, the bot still answers @mentions in every channel. Set `allow_all_channels = false` to keep it to its home channels.
 
-A channel can't be both a home channel and an [ambient](#ambient-mode) channel; such a config is refused at startup. If several bots list the same home channel, each of them answers every message there.
+A channel can't be both a home channel and an [ambient](#ambient-mode) channel; such a config is refused at startup. A thread listed in `home_channels` under an ambient channel is a home thread, not an ambient one. If several bots list the same home channel, each of them answers every message there.
 
 ---
 

@@ -1643,6 +1643,9 @@ async fn main() -> anyhow::Result<()> {
         // posts by parent) but stay out of the allow_all_channels auto-detection.
         let home_channels = parse_id_set(&discord_cfg.home_channels, "discord.home_channels")?;
         allowed_channels.extend(&home_channels);
+        if !home_channels.is_empty() && allow_all_users {
+            warn!("discord.home_channels is set while allow_all_users resolves to true: every user's message in a home channel is answered without @mention");
+        }
         if !allow_all_channels && allowed_channels.is_empty() {
             warn!("allow_all_channels=false with empty allowed_channels for Discord — bot will deny all channels");
         }
