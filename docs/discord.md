@@ -231,7 +231,7 @@ home_reply = "thread"                   # "thread" (default) or "channel"
 In a home channel, in its threads and, for a forum, in its posts:
 
 - A message from an allowed user (`allowed_users` / `allow_all_users`) is answered whether or not it @mentions the bot. `allow_user_messages` doesn't apply there, so other bots having posted in a thread don't make the user mention the bot either.
-- A message from anyone else is ignored, without the 🚫 reaction, since it wasn't addressed to the bot. One that @mentions the bot gets 🚫, as anywhere else. With `allowed_users` empty every user is answered, so list the users the bot should talk to.
+- A message from anyone else is ignored, without the 🚫 reaction, since it wasn't addressed to the bot. One that @mentions the bot gets 🚫, as anywhere else. With `allowed_users` empty and `allow_all_users` unset, every user is answered, so list the users the bot should talk to.
 - Bot messages follow `allow_bot_messages`, `trusted_bot_ids` and `max_bot_turns`, as anywhere else.
 - Discord's own notices there (a thread created or renamed, a pin) are ignored.
 
