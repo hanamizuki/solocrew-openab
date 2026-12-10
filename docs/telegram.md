@@ -358,6 +358,12 @@ The bot shows status reactions on your message as the agent works:
 | Done | 👍 |
 | Error | 😱 |
 
+### Typing indicator
+
+While the agent is working on your message, the bot shows Telegram's native **typing…** status (`sendChatAction` with `typing`). Telegram clears the status after about 5 seconds, so OAB re-sends it every 4 seconds until the reply is delivered. Queued messages only show it once their own turn starts. Works in both unified and standalone gateway mode (the gateway must include `typing` command support).
+
+This follows the shared `ChatAdapter` rule: a platform with a native typing indicator streams without a "…" placeholder message. With Rich Messages streaming (drafts) there is no placeholder anyway; with `[gateway] streaming_placeholder = true` the reply message is created on the first content instead of posting "…" up front.
+
 ### Forum topics
 
 In supergroups with topics enabled, each new conversation auto-creates a forum topic (like Discord threads). Follow-up messages in the same topic reuse the same agent session.

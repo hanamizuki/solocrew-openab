@@ -400,6 +400,35 @@ async fn send_rich_message_draft(
     }
 }
 
+/// Cap on one `sendChatAction` call. Replies are handled one at a time, so a
+/// hung typing request would otherwise hold up the real reply behind it.
+const TYPING_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Show the bot's native "typing…" status (`sendChatAction`). Telegram clears
+/// it after 5 seconds or less, or when the bot's next message arrives; core
+/// re-sends the `typing` command while a turn runs. Best-effort.
+async fn send_typing(
+    client: &reqwest::Client,
+    bot_token: &str,
+    chat_id: &str,
+    thread_id: &Option<String>,
+) {
+    let url = format!("{TELEGRAM_API_BASE}/bot{bot_token}/sendChatAction");
+    let body = serde_json::json!({
+        "chat_id": chat_id,
+        "message_thread_id": thread_id,
+        "action": "typing",
+    });
+    match client.post(&url).json(&body).timeout(TYPING_REQUEST_TIMEOUT).send().await {
+        Ok(resp) if !resp.status().is_success() => {
+            debug!(status = %resp.status(), "telegram sendChatAction failed");
+        }
+        Ok(_) => {}
+        // without_url: the request URL carries the bot token.
+        Err(e) => debug!(error = %e.without_url(), "telegram sendChatAction error"),
+    }
+}
+
 // --- Reply handler ---
 
 pub async fn handle_reply(
@@ -499,6 +528,13 @@ pub async fn handle_reply(
             }))
             .send()
             .await;
+        return;
+    }
+
+    // Native typing indicator, re-sent by core while a turn runs. Must not
+    // fall through to the send path below.
+    if reply.command.as_deref() == Some("typing") {
+        send_typing(client, bot_token, &reply.channel.id, &reply.channel.thread_id).await;
         return;
     }
 
