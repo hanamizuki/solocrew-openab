@@ -15,11 +15,13 @@ use serenity::builder::{
     CreateInteractionResponseMessage, CreateSelectMenu, CreateSelectMenuKind,
     CreateSelectMenuOption, CreateThread, EditChannel, EditMessage, GetMessages,
 };
-use serenity::http::Http;
+use serenity::http::{Http, LightMethod, Request};
 use serenity::model::application::ButtonStyle;
 use serenity::model::application::{Command, CommandOptionType, ComponentInteractionDataKind, Interaction};
 use serenity::model::channel::{AutoArchiveDuration, Message, MessageType, Reaction, ReactionType};
+use serenity::model::event::ThreadMembersUpdateEvent;
 use serenity::model::gateway::Ready;
+use serenity::model::guild::ThreadMember;
 use serenity::model::id::{ChannelId, MessageId, UserId};
 use serenity::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -224,6 +226,113 @@ impl ChatAdapter for DiscordAdapter {
     }
 }
 
+// --- Thread membership, for `member_thread_channels` ---
+
+/// How long an answer about the bot's membership of a thread is used before a
+/// message there checks it again over REST. The gateway's thread member events
+/// keep answers current; this bounds how long a missed event (during a
+/// reconnect, say) can leave one wrong.
+const THREAD_MEMBERSHIP_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Number of kept answers past which the stale ones are dropped.
+const THREAD_MEMBERSHIP_CACHE_MAX: usize = 1000;
+
+/// Thread → (answer, when it came). The answer `None` is unknown: a check
+/// that failed, which counts as "not a member".
+type MembershipAnswers = HashMap<ChannelId, (Option<bool>, tokio::time::Instant)>;
+
+/// Whether the bot is a member of a thread, for `member_thread_channels`: the
+/// latest answer per thread, from the gateway's thread member events or from
+/// a REST check.
+#[derive(Default)]
+pub struct ThreadMembership {
+    answers: tokio::sync::Mutex<MembershipAnswers>,
+}
+
+impl ThreadMembership {
+    /// Thread Members Update: with the `GUILDS` intent alone, Discord sends it
+    /// whenever the bot itself is added to or removed from a thread.
+    pub async fn members_update(&self, update: &ThreadMembersUpdateEvent, bot_id: UserId) {
+        let answer = if update.removed_member_ids.contains(&bot_id) {
+            false
+        } else if update.added_members.iter().any(|m| m.user_id == bot_id) {
+            true
+        } else {
+            return;
+        };
+        Self::insert(&mut *self.answers.lock().await, update.id, Some(answer));
+    }
+
+    /// Thread Member Update: the bot's own thread member object changed, which
+    /// makes it a member of that thread.
+    pub async fn member_update(&self, member: &ThreadMember, bot_id: UserId) {
+        if member.user_id == bot_id {
+            Self::insert(&mut *self.answers.lock().await, member.id, Some(true));
+        }
+    }
+
+    /// Whether the bot is a member of `thread`: the latest answer if it came
+    /// less than `THREAD_MEMBERSHIP_TTL` ago, else one REST check (see
+    /// `fetch_thread_membership`), whose answer is kept like an event's.
+    async fn is_member(&self, http: &Http, thread: ChannelId, bot_id: UserId) -> Option<bool> {
+        let fresh = |answers: &MembershipAnswers| {
+            answers
+                .get(&thread)
+                .filter(|(_, at)| at.elapsed() < THREAD_MEMBERSHIP_TTL)
+                .map(|(answer, _)| *answer)
+        };
+        if let Some(answer) = fresh(&*self.answers.lock().await) {
+            return answer;
+        }
+        let checked = fetch_thread_membership(http, thread, bot_id).await;
+        let mut answers = self.answers.lock().await;
+        // A fresh answer now came while the request was out (a thread member
+        // event, say), so it is newer than the check's: it stands.
+        if let Some(answer) = fresh(&answers) {
+            return answer;
+        }
+        Self::insert(&mut answers, thread, checked);
+        checked
+    }
+
+    fn insert(answers: &mut MembershipAnswers, thread: ChannelId, answer: Option<bool>) {
+        // ponytail: past the cap only stale answers are dropped, so the map is
+        // bounded by the threads seen within one TTL; evict the oldest too if
+        // that ever matters.
+        if answers.len() >= THREAD_MEMBERSHIP_CACHE_MAX {
+            answers.retain(|_, (_, at)| at.elapsed() < THREAD_MEMBERSHIP_TTL);
+        }
+        answers.insert(thread, (answer, tokio::time::Instant::now()));
+    }
+}
+
+/// Ask the server whether the bot is a member of `thread`
+/// (`GET /channels/{thread}/thread-members/{bot}`): 200 → a member, 404 → not
+/// one, anything else → unknown, logged. Only the status is read, so a server
+/// whose thread member object differs from Discord's still answers.
+async fn fetch_thread_membership(http: &Http, thread: ChannelId, bot_id: UserId) -> Option<bool> {
+    let route = serenity::http::Route::ChannelThreadMember {
+        channel_id: thread,
+        user_id: bot_id,
+    };
+    let status = match http.request(Request::new(route, LightMethod::Get)).await {
+        Ok(response) => response.status(),
+        Err(SerenityError::Http(HttpError::UnsuccessfulRequest(e))) => e.status_code,
+        Err(e) => {
+            warn!(thread_id = %thread, error = %e, "thread membership check failed; treating the bot as not a member");
+            return None;
+        }
+    };
+    match status.as_u16() {
+        200 => Some(true),
+        404 => Some(false),
+        _ => {
+            warn!(thread_id = %thread, %status, "thread membership check got an unexpected answer; treating the bot as not a member");
+            None
+        }
+    }
+}
+
 // --- Handler: serenity EventHandler that delegates to AdapterRouter ---
 
 pub struct Handler {
@@ -232,6 +341,17 @@ pub struct Handler {
     pub allow_all_users: bool,
     pub allowed_channels: HashSet<u64>,
     pub allowed_users: HashSet<u64>,
+    /// Channels whose threads and forum posts the bot answers without an
+    /// @mention while it is a member of the thread
+    /// (`[discord] member_thread_channels`). Also in `allowed_channels`, so
+    /// those threads and posts are allowed by parent like any allowed channel.
+    pub member_thread_channels: HashSet<u64>,
+    /// Channels where the first message of a new thread or forum post is
+    /// answered without an @mention (`[discord] new_thread_channels`). Also in
+    /// `allowed_channels`.
+    pub new_thread_channels: HashSet<u64>,
+    /// The bot's thread memberships, for `member_thread_channels`.
+    pub thread_membership: ThreadMembership,
     pub stt_config: SttConfig,
     pub adapter: OnceLock<Arc<dyn ChatAdapter>>,
     /// Optional filestore for uploading file attachments.
@@ -773,14 +893,41 @@ impl EventHandler for Handler {
             }
         }
 
+        let user_allowed = !is_denied_user(
+            msg.author.bot,
+            self.allow_all_users,
+            &self.allowed_users,
+            msg.author.id.get(),
+        );
+        // Member threads and new threads. `structural_parent_id` is set only
+        // for threads and forum posts; the membership lookup only runs when
+        // `listed_thread_route` needs it.
+        let listed = listed_thread_route(
+            msg.kind,
+            msg.author.bot,
+            is_mentioned,
+            user_allowed,
+            opens_new_thread(
+                msg.id.get(),
+                channel_id,
+                structural_parent_id,
+                &self.new_thread_channels,
+            ),
+            structural_parent_id.is_some_and(|p| self.member_thread_channels.contains(&p)),
+            self.thread_membership
+                .is_member(&ctx.http, msg.channel_id, bot_id),
+        )
+        .await;
+
         // User message gating (mirrors Slack's AllowUsers logic).
         // Mentions: always require @mention, even in bot's own threads.
         // Involved (default): skip @mention if the bot owns the thread
         //   (Option A) OR has previously posted in it (Option B).
         // MultibotMentions: same as Involved, but if other bots are also
         //   in the thread, require @mention to avoid all bots responding.
-        // DMs are treated as implicit @mention (mirrors Slack behavior).
-        if !is_mentioned && !is_dm {
+        // DMs are treated as implicit @mention (mirrors Slack behavior),
+        // and so are the messages `listed` above decides.
+        if listed.is_none() && !is_mentioned && !is_dm {
             match self.allow_user_messages {
                 AllowUsers::Mentions => return,
                 AllowUsers::Involved => {
@@ -824,12 +971,18 @@ impl EventHandler for Handler {
             }
         }
 
-        if is_denied_user(
-            msg.author.bot,
-            self.allow_all_users,
-            &self.allowed_users,
-            msg.author.id.get(),
-        ) {
+        let deny = match listed {
+            Some(Route::Ignore) => {
+                tracing::debug!(user_id = %msg.author.id, kind = ?msg.kind, "member or new thread message not addressed to the bot, ignoring");
+                return;
+            }
+            Some(Route::Deny) => true,
+            // Answered in the thread: listed channels are in allowed_channels,
+            // so their threads and posts are `in_thread`.
+            Some(Route::InPlace) => false,
+            None => !user_allowed,
+        };
+        if deny {
             tracing::info!(user_id = %msg.author.id, "denied user, ignoring");
             let msg_ref = discord_msg_ref(&msg);
             let _ = adapter.add_reaction(&msg_ref, "🚫").await;
@@ -1386,6 +1539,20 @@ impl EventHandler for Handler {
                 error!("reaction mapping dispatcher submit error: {e}");
             }
         });
+    }
+
+    async fn thread_members_update(&self, ctx: Context, update: ThreadMembersUpdateEvent) {
+        if !self.member_thread_channels.is_empty() {
+            let bot_id = ctx.cache.current_user().id;
+            self.thread_membership.members_update(&update, bot_id).await;
+        }
+    }
+
+    async fn thread_member_update(&self, ctx: Context, member: ThreadMember) {
+        if !self.member_thread_channels.is_empty() {
+            let bot_id = ctx.cache.current_user().id;
+            self.thread_membership.member_update(&member, bot_id).await;
+        }
     }
 
     async fn ready(&self, ctx: Context, ready: Ready) {
@@ -3126,6 +3293,78 @@ fn is_denied_user(
     !is_bot && !allow_all_users && !allowed_users.contains(&user_id)
 }
 
+/// What `EventHandler::message` does with a message that a member thread or
+/// new thread rule decided (see `listed_thread_route`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// Drop it silently: it wasn't addressed to the bot.
+    Ignore,
+    /// React 🚫 and drop it: addressed to the bot by a user who isn't allowed.
+    Deny,
+    /// Answer in the thread or forum post it was posted in.
+    InPlace,
+}
+
+/// Whether a message opens a new thread or forum post under one of
+/// `new_thread_channels`: a thread's first message has the thread's ID.
+/// Discord gives a forum post's opening message the post's ID, and a thread
+/// started from a message shares that message's ID, but Discord posts that
+/// message in the parent channel, before the thread exists, so a text
+/// channel's thread only counts where a server delivers it in the thread.
+/// `thread_parent_id` is set only for threads and forum posts.
+fn opens_new_thread(
+    msg_id: u64,
+    channel_id: u64,
+    thread_parent_id: Option<u64>,
+    new_thread_channels: &HashSet<u64>,
+) -> bool {
+    msg_id == channel_id && thread_parent_id.is_some_and(|p| new_thread_channels.contains(&p))
+}
+
+/// Member thread and new thread decision, for a message in a thread or forum
+/// post under a `member_thread_channels` channel (`member_listed`) or one that
+/// opens a new thread under a `new_thread_channels` channel
+/// (`first_of_new_thread`, see `opens_new_thread`). There a human message is
+/// handled as if it mentioned the bot when it opens the thread or the bot is a
+/// member of the thread (`membership` is `Some(true)`; `Some(false)` and the
+/// unknown `None` both count as not a member): `allow_user_messages` isn't
+/// consulted, while `allowed_users` still decides who is answered. A user who
+/// isn't allowed and didn't mention the bot wasn't talking to it, so the
+/// message is ignored without the 🚫 reaction. A notice Discord posts on a
+/// user's behalf (someone added to the thread, a rename, a pin) isn't
+/// addressed to the bot either, even one that names it.
+///
+/// Returns `None` where the usual rules apply unchanged: bot messages,
+/// messages outside those threads, and messages that neither open the thread
+/// nor reach a member. `membership` (a REST call at worst) is awaited only
+/// when it can change the answer: for an unmentioned message that doesn't
+/// open the thread.
+async fn listed_thread_route(
+    kind: MessageType,
+    is_bot: bool,
+    is_mentioned: bool,
+    user_allowed: bool,
+    first_of_new_thread: bool,
+    member_listed: bool,
+    membership: impl std::future::Future<Output = Option<bool>>,
+) -> Option<Route> {
+    if is_bot || !(first_of_new_thread || member_listed) {
+        return None;
+    }
+    if !matches!(kind, MessageType::Regular | MessageType::InlineReply) {
+        return Some(Route::Ignore);
+    }
+    // A mention is answered (or denied) whether or not the bot is a member.
+    if !(is_mentioned || first_of_new_thread || membership.await == Some(true)) {
+        return None;
+    }
+    Some(match (user_allowed, is_mentioned) {
+        (true, _) => Route::InPlace,
+        (false, true) => Route::Deny,
+        (false, false) => Route::Ignore,
+    })
+}
+
 /// Returns `true` if a bot message should bypass the `allow_bot_messages` mode check.
 /// A trusted bot that @mentions this bot is treated the same as a human @mention —
 /// it can pull the bot into a thread regardless of the `allow_bot_messages` setting.
@@ -4631,5 +4870,343 @@ mod tests {
             false, // is_thread
             false, false, false,
         ));
+    }
+
+    // --- Member threads and new threads ---
+
+    /// Every row of the member thread / new thread decision, and whether it
+    /// looked the bot's membership up.
+    #[tokio::test]
+    async fn listed_thread_route_table() {
+        use MessageType::{GroupNameUpdate as Renamed, GroupRecipientAddition as Added};
+        use MessageType::{InlineReply as Reply, Regular};
+        use Route::{Deny, Ignore, InPlace};
+        const Y: bool = true;
+        const N: bool = false;
+        const MEMBER: Option<bool> = Some(true);
+        const NOT: Option<bool> = Some(false);
+        const UNKNOWN: Option<bool> = None;
+        // (kind, is_bot, is_mentioned, user_allowed, first_of_new_thread,
+        //  member_listed, membership, expected, membership looked up)
+        let cases = [
+            // A member thread the bot is a member of: an allowed user's message
+            // or reply, without a mention.
+            (Regular, N, N, Y, N, Y, MEMBER, Some(InPlace), Y),
+            (Reply, N, N, Y, N, Y, MEMBER, Some(InPlace), Y),
+            // Not a member, or the check failed: the usual rules.
+            (Regular, N, N, Y, N, Y, NOT, None, Y),
+            (Regular, N, N, Y, N, Y, UNKNOWN, None, Y),
+            (Regular, N, N, N, N, Y, NOT, None, Y),
+            // A user who isn't allowed, in a thread the bot is a member of:
+            // ignored without 🚫 unless they mention the bot.
+            (Regular, N, N, N, N, Y, MEMBER, Some(Ignore), Y),
+            (Regular, N, Y, N, N, Y, MEMBER, Some(Deny), N),
+            // A mention is answered or denied, member or not: no lookup.
+            (Regular, N, Y, Y, N, Y, NOT, Some(InPlace), N),
+            (Regular, N, Y, N, N, Y, NOT, Some(Deny), N),
+            // A new thread's first message: answered without a mention or a
+            // membership, also in a channel in both lists.
+            (Regular, N, N, Y, Y, N, NOT, Some(InPlace), N),
+            (Regular, N, N, Y, Y, Y, NOT, Some(InPlace), N),
+            (Regular, N, N, N, Y, N, NOT, Some(Ignore), N),
+            (Regular, N, Y, N, Y, N, NOT, Some(Deny), N),
+            // Discord's notices (someone added, a rename), even one naming the
+            // bot: ignored, without 🚫.
+            (Added, N, Y, N, N, Y, MEMBER, Some(Ignore), N),
+            (Renamed, N, N, Y, N, Y, MEMBER, Some(Ignore), N),
+            // Bot messages: the usual gates decide.
+            (Regular, Y, N, Y, N, Y, MEMBER, None, N),
+            (Regular, Y, Y, Y, Y, N, MEMBER, None, N),
+            // Elsewhere, a new thread's later messages included: unchanged.
+            (Regular, N, N, Y, N, N, MEMBER, None, N),
+            (Regular, N, Y, N, N, N, MEMBER, None, N),
+        ];
+        for (kind, bot, mentioned, allowed, first, listed, membership, expected, looked_up) in cases
+        {
+            let asked = std::cell::Cell::new(false);
+            let lookup = async {
+                asked.set(true);
+                membership
+            };
+            let case = format!(
+                "kind={kind:?} is_bot={bot} is_mentioned={mentioned} user_allowed={allowed} \
+                 first_of_new_thread={first} member_listed={listed} membership={membership:?}"
+            );
+            assert_eq!(
+                listed_thread_route(kind, bot, mentioned, allowed, first, listed, lookup).await,
+                expected,
+                "{case}"
+            );
+            assert_eq!(asked.get(), looked_up, "lookup: {case}");
+        }
+    }
+
+    /// Outside member threads and new threads' first messages the decision
+    /// never applies, and never looks membership up.
+    #[tokio::test]
+    async fn listed_thread_route_leaves_other_messages_unchanged() {
+        use MessageType::{GroupNameUpdate, InlineReply, Regular};
+        for bits in 0..8u8 {
+            let [bot, mentioned, allowed] = [0, 1, 2].map(|b| bits & (1 << b) != 0);
+            for kind in [Regular, InlineReply, GroupNameUpdate] {
+                let asked = std::cell::Cell::new(false);
+                let lookup = async {
+                    asked.set(true);
+                    Some(true)
+                };
+                let route =
+                    listed_thread_route(kind, bot, mentioned, allowed, false, false, lookup);
+                assert_eq!(route.await, None);
+                assert!(!asked.get());
+            }
+        }
+    }
+
+    #[test]
+    fn opens_new_thread_is_the_message_with_the_threads_id() {
+        const FORUM: u64 = 700;
+        const POST: u64 = 701; // also the ID of the post's opening message
+        let listed = HashSet::from([FORUM, PARENT_CH]);
+        let opens = |msg, channel, parent| opens_new_thread(msg, channel, parent, &listed);
+        // A forum post's opening message has the post's ID; the next one doesn't.
+        assert!(opens(POST, POST, Some(FORUM)));
+        assert!(!opens(POST + 1, POST, Some(FORUM)));
+        // A text channel's thread shares the ID of the message it was started
+        // from, which Discord posts in the channel itself (no thread parent);
+        // the thread then opens with a stub of its own ID, then later messages.
+        const THREAD: u64 = 801;
+        assert!(!opens(THREAD, PARENT_CH, None));
+        assert!(!opens(THREAD + 1, THREAD, Some(PARENT_CH)));
+        assert!(!opens(THREAD + 2, THREAD, Some(PARENT_CH)));
+        // A server that delivers that message in the thread.
+        assert!(opens(THREAD, THREAD, Some(PARENT_CH)));
+        // A thread or post under a channel that isn't listed.
+        assert!(!opens(POST, POST, Some(CATEGORY)));
+    }
+
+    mod thread_membership {
+        //! `ThreadMembership` against a stub server on 127.0.0.1; nothing here
+        //! touches the network.
+        use super::*;
+        use serenity::http::HttpBuilder;
+        use std::sync::Mutex as StdMutex;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+
+        const THREAD: ChannelId = ChannelId::new(500);
+        const BOT_ID: UserId = UserId::new(1000);
+
+        /// A stub server that answers every request with `status` (an HTTP
+        /// status line such as "404 Not Found"), after `hold` is notified when
+        /// given. Returns the `Http` that reaches it, the request lines it gets
+        /// and a `Notify` fired as each request arrives.
+        async fn stub(
+            status: &'static str,
+            hold: Option<Arc<Notify>>,
+        ) -> (Http, Arc<StdMutex<Vec<String>>>, Arc<Notify>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let lines = Arc::new(StdMutex::new(Vec::new()));
+            let received = Arc::new(Notify::new());
+            let (seen, arrived) = (lines.clone(), received.clone());
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    // ponytail: the check is a bodiless GET, so a request ends
+                    // with its head.
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head);
+                    let line = head.lines().next().unwrap_or_default().to_string();
+                    seen.lock().unwrap().push(line);
+                    arrived.notify_one();
+                    if let Some(hold) = &hold {
+                        hold.notified().await;
+                    }
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                         content-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                    );
+                    let _ = sock.write_all(response.as_bytes()).await;
+                }
+            });
+            let http = HttpBuilder::new("fake-test-token")
+                .proxy(origin)
+                .ratelimiter_disabled(true)
+                .build();
+            // With Serenity's ratelimiter on, requests skip the proxy and would
+            // reach discord.com instead of the stub.
+            assert!(http.ratelimiter.is_none() && http.proxy.is_some());
+            (http, lines, received)
+        }
+
+        /// Whether the bot is a member of `THREAD`, per `membership`.
+        async fn ask(membership: &ThreadMembership, http: &Http) -> Option<bool> {
+            membership.is_member(http, THREAD, BOT_ID).await
+        }
+
+        /// Hand `membership` a Thread Members Update, given as gateway JSON.
+        async fn apply(membership: &ThreadMembership, update: serde_json::Value) {
+            let update: ThreadMembersUpdateEvent = serde_json::from_value(update).unwrap();
+            membership.members_update(&update, BOT_ID).await;
+        }
+
+        /// A thread member object, as the gateway sends it.
+        fn thread_member(thread: u64, user: u64) -> serde_json::Value {
+            serde_json::json!({
+                "id": thread.to_string(),
+                "user_id": user.to_string(),
+                "join_timestamp": "2026-01-01T00:00:00.000000+00:00",
+                "flags": 0
+            })
+        }
+
+        /// Make the answer kept for `THREAD` older than the TTL.
+        async fn age(membership: &ThreadMembership) {
+            let mut answers = membership.answers.lock().await;
+            let (_, at) = answers.get_mut(&THREAD).unwrap();
+            *at -= THREAD_MEMBERSHIP_TTL + Duration::from_secs(1);
+        }
+
+        #[tokio::test]
+        async fn the_rest_check_answers_at_most_once_a_minute() {
+            let (http, lines, _) = stub("200 OK", None).await;
+            let membership = ThreadMembership::default();
+            assert_eq!(ask(&membership, &http).await, Some(true));
+            assert_eq!(
+                *lines.lock().unwrap(),
+                ["GET /api/v10/channels/500/thread-members/1000 HTTP/1.1"]
+            );
+            // Within the minute the answer is kept.
+            assert_eq!(ask(&membership, &http).await, Some(true));
+            assert_eq!(lines.lock().unwrap().len(), 1);
+            // Once it's older, the next message asks again.
+            age(&membership).await;
+            assert_eq!(ask(&membership, &http).await, Some(true));
+            assert_eq!(lines.lock().unwrap().len(), 2);
+
+            let (http, lines, _) = stub("404 Not Found", None).await;
+            let membership = ThreadMembership::default();
+            assert_eq!(ask(&membership, &http).await, Some(false));
+            assert_eq!(ask(&membership, &http).await, Some(false));
+            assert_eq!(lines.lock().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_failed_check_is_unknown_logged_and_kept() {
+            #[derive(Clone, Default)]
+            struct Log(Arc<StdMutex<Vec<u8>>>);
+            impl std::io::Write for Log {
+                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(b);
+                    Ok(b.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let log = Log::default();
+            let writer = log.clone();
+            // Current-thread runtime: the check logs on this thread. No other
+            // test may reach this warning: with one subscriber registered,
+            // tracing caches a callsite's interest from the first thread to
+            // reach it, so one without a subscriber would hide it here.
+            let _log = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+
+            let (http, lines, _) = stub("500 Internal Server Error", None).await;
+            let membership = ThreadMembership::default();
+            assert_eq!(ask(&membership, &http).await, None);
+            let out = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                out.contains("thread membership check got an unexpected answer")
+                    && out.contains("500"),
+                "{out}"
+            );
+            // Kept like any answer, so the thread isn't asked about again
+            // within the minute.
+            assert_eq!(ask(&membership, &http).await, None);
+            assert_eq!(lines.lock().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn thread_member_events_answer_without_a_request() {
+            // Any request would get 404: "not a member".
+            let (http, lines, _) = stub("404 Not Found", None).await;
+            let membership = ThreadMembership::default();
+
+            // The bot added to the thread, then removed from it.
+            let added = serde_json::json!({
+                "id": "500", "guild_id": "1", "member_count": 2,
+                "added_members": [thread_member(500, 1000)]
+            });
+            apply(&membership, added).await;
+            assert_eq!(ask(&membership, &http).await, Some(true));
+            let removed = serde_json::json!({
+                "id": "500", "guild_id": "1", "member_count": 1,
+                "removed_member_ids": ["1000"]
+            });
+            apply(&membership, removed).await;
+            assert_eq!(ask(&membership, &http).await, Some(false));
+            // The bot's own thread member object updated.
+            let mut own = thread_member(500, 1000);
+            own["guild_id"] = "1".into();
+            let own: ThreadMember = serde_json::from_value(own).unwrap();
+            membership.member_update(&own, BOT_ID).await;
+            assert_eq!(ask(&membership, &http).await, Some(true));
+            assert!(lines.lock().unwrap().is_empty());
+
+            // Someone else added to or removed from another thread says nothing
+            // about the bot: the next message there asks.
+            let others = [
+                serde_json::json!({
+                    "id": "501", "guild_id": "1", "member_count": 2,
+                    "added_members": [thread_member(501, 2000)]
+                }),
+                serde_json::json!({
+                    "id": "501", "guild_id": "1", "member_count": 1,
+                    "removed_member_ids": ["2000"]
+                }),
+            ];
+            for update in others {
+                apply(&membership, update).await;
+            }
+            let other = ChannelId::new(501);
+            let answer = membership.is_member(&http, other, BOT_ID).await;
+            assert_eq!(answer, Some(false));
+            assert_eq!(lines.lock().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn an_event_during_the_check_wins_over_its_answer() {
+            let release = Arc::new(Notify::new());
+            let (http, lines, received) = stub("404 Not Found", Some(release.clone())).await;
+            let membership = ThreadMembership::default();
+            let added = serde_json::json!({
+                "id": "500", "guild_id": "1", "member_count": 2,
+                "added_members": [thread_member(500, 1000)]
+            });
+            // The bot is added while the check's request is out; the check
+            // then answers 404, from before the add.
+            let event = async {
+                received.notified().await;
+                apply(&membership, added).await;
+                release.notify_one();
+            };
+            let (answer, ()) = tokio::join!(ask(&membership, &http), event);
+            assert_eq!(answer, Some(true));
+            assert_eq!(ask(&membership, &http).await, Some(true));
+            assert_eq!(lines.lock().unwrap().len(), 1);
+        }
     }
 }

@@ -71,6 +71,8 @@ allowed_users = ["987654321"]         # user ID allowlist (empty = all)
 allow_bot_messages = "off"            # off | mentions | all
 allow_user_messages = "multibot-mentions"      # multibot-mentions | involved | mentions
 trusted_bot_ids = []                  # bot user IDs allowed through (empty = any)
+member_thread_channels = []           # threads answered while the bot is a member (see Member Threads and New Threads)
+new_thread_channels = []              # channels whose new threads' first messages are answered
 ```
 
 ### `allowed_channels` / `allowed_users`
@@ -180,6 +182,7 @@ The bot responds to:
 1. **Direct @mention** (`@BotUser`) — always works
 2. **Role mention** (`@RoleName`) — only if the role ID is in `allowed_role_ids`
 3. **Thread reply** — depends on `allow_user_messages` mode (no @mention needed in `involved` mode)
+4. **Member threads and new threads' first messages** — from allowed users, in `member_thread_channels` and `new_thread_channels` (see [Member Threads and New Threads](#member-threads-and-new-threads))
 
 ```
 ✅ @AgentBroker hello           ← user mention, bot responds
@@ -211,6 +214,37 @@ When you @mention the bot in a channel, it creates a **thread** from your messag
 - **`mentions` mode:** @mention required for every message, even in threads
 
 Each thread gets its own agent session. Sessions are cleaned up after `session_ttl_hours` (default: 24h).
+
+---
+
+## Member Threads and New Threads
+
+Some forums work like a queue: a bot takes every new post, and whoever a post is assigned to, added as a member of its thread, gets every message in it. Two lists of channel IDs (default: none) make the bot answer such messages without an @mention:
+
+```toml
+[discord]
+allowed_users = ["987654321"]                     # who the bot answers
+allow_user_messages = "mentions"                  # see below
+member_thread_channels = ["123456789012345678"]   # every message, while the bot is a member of the thread
+new_thread_channels = ["123456789012345678"]      # the first message of each new thread or post
+```
+
+- **`member_thread_channels`**: in a thread or forum post under one of these channels, a message is answered while the bot is a member of that thread.
+- **`new_thread_channels`**: in these channels, the first message of a new thread is answered: in a forum or media channel, each post's opening message. In a text channel, Discord posts the message a thread is started from in the channel itself, before the thread exists, so that message follows the usual rules.
+
+In both cases:
+
+- Only users that `allowed_users` / `allow_all_users` admit are answered this way. A message from anyone else is ignored, without the 🚫 reaction, since it wasn't addressed to the bot; one that @mentions the bot gets 🚫, as anywhere else.
+- Bot messages follow `allow_bot_messages`, `trusted_bot_ids` and `max_bot_turns`, as anywhere else.
+- Discord's own notices there (someone added to the thread, a rename, a pin) are ignored.
+- The answer goes in the thread or post.
+- Any other message follows the usual rules. A bot that has answered in a thread (a post's first message, say) is involved there, so `"involved"` and `"multibot-mentions"` keep it answering without a mention; with `"mentions"`, only membership, a new post and @mentions bring an answer. `allow_user_messages` applies to the whole `[discord]` section, so the bot then needs an @mention in every other thread too.
+
+Membership is what the server reports: the bot is a member from when it is added to the thread (or joins it) until it is removed (or leaves). OpenAB follows the gateway's thread member events, which Discord sends for the bot's own membership with the `GUILDS` intent it already uses. When it has no answer from the last minute, it asks the server once (`GET /channels/{thread}/thread-members/{bot}`); if that check fails, the bot is treated as not a member.
+
+The queue needs a server that adds members only explicitly. Discord also adds anyone who sends a message in a thread to its members, so there the bot answers every message of any thread it has posted in under `member_thread_channels`, whatever `allow_user_messages` says, multi-bot threads included. On Discord, list such a channel for one bot only.
+
+Both lists are allowed like `allowed_channels` (threads and forum posts by their parent), but they don't count toward the `allow_all_channels` auto-detection: with no `allowed_channels`, the bot still answers @mentions in every channel. Set `allow_all_channels = false` to keep it to these channels. A channel in either list can't also be an [ambient](#ambient-mode) channel; such a config is refused at startup.
 
 ---
 
@@ -309,7 +343,7 @@ In a multi-bot setup, every bot enforces an **involvement gate** before processi
 
 **Rule:** A bot must be **involved** (thread owner or has previously replied) before it will process any message in that thread.
 
-**Key constraint:** Only a human @mention — or a @mention from a bot in `trusted_bot_ids` — can pull a bot into a thread for the first time. A @mention from an untrusted bot will be **silently dropped**.
+**Key constraint:** Only a human @mention — or a @mention from a bot in `trusted_bot_ids` — can pull a bot into a thread for the first time. A @mention from an untrusted bot will be **silently dropped**. In `member_thread_channels` and `new_thread_channels`, a human message in a thread the bot is a member of, or the first message of a new post, brings it in too (see [Member Threads and New Threads](#member-threads-and-new-threads)).
 
 ```
 Bot A's thread (Bot B not yet involved, Bot A NOT in Bot B's trusted_bot_ids):
