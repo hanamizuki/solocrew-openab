@@ -308,13 +308,18 @@ impl ThreadMembership {
                 .filter(|(_, at)| at.elapsed() < THREAD_MEMBERSHIP_TTL)
                 .map(|(answer, _)| *answer)
         };
-        if let Some(answer) = fresh(&*self.answers.lock().await) {
-            return answer;
-        }
+        let asked_at = {
+            let answers = self.answers.lock().await;
+            if let Some(answer) = fresh(&answers) {
+                return answer;
+            }
+            // Events take their timestamp while holding this lock, so any
+            // event recorded from here on is stamped at or after `asked_at`.
+            tokio::time::Instant::now()
+        };
         // ponytail: concurrent messages on a thread whose answer is stale
         // each send a check (the rule below settles their answers); add
         // per-thread single-flight if the extra requests ever matter.
-        let asked_at = tokio::time::Instant::now();
         let checked = fetch_thread_membership(http, thread, bot_id).await;
         let mut answers = self.answers.lock().await;
         // A known answer at least as new as this check's (a thread member
@@ -3359,8 +3364,12 @@ enum Route {
 /// `new_thread_channels`: a thread's first message has the thread's ID.
 /// Discord gives a forum post's opening message the post's ID, and a thread
 /// started from a message shares that message's ID, but Discord posts that
-/// message in the parent channel, before the thread exists, so a text
-/// channel's thread only counts where a server delivers it in the thread.
+/// message in the parent channel, before the thread exists. So a text
+/// channel's thread only counts where a server delivers its starting message
+/// in the thread, as an ordinary message under the thread's ID. The
+/// `THREAD_STARTER_MESSAGE` stub Discord opens such a thread with has an ID of
+/// its own and carries the message only as a reference, so it isn't taken for
+/// a first message (and, as a notice, it is ignored in member threads).
 /// `thread_parent_id` is set only for threads and forum posts.
 fn opens_new_thread(
     msg_id: u64,
@@ -3379,16 +3388,16 @@ fn opens_new_thread(
 /// member of the thread (`membership` is `Some(true)`; `Some(false)` and the
 /// unknown `None` both count as not a member): `allow_user_messages` isn't
 /// consulted, while `allowed_users` still decides who is answered. A user who
-/// isn't allowed and didn't mention the bot wasn't talking to it, so the
-/// message is ignored without the 🚫 reaction. A notice Discord posts on a
-/// user's behalf (someone added to the thread, a rename, a pin) isn't
-/// addressed to the bot either, even one that names it.
+/// isn't allowed and didn't mention the bot wasn't talking to it: ignored
+/// without the 🚫 reaction, member or not, and membership isn't looked up. A
+/// notice Discord posts on a user's behalf (someone added to the thread, a
+/// rename, a pin) isn't addressed to the bot either, even one that names it.
 ///
 /// Returns `None` where the usual rules apply unchanged: bot messages,
-/// messages outside those threads, and messages that neither open the thread
-/// nor reach a member. `membership` (a REST call at worst) is awaited only
-/// when it can change the answer: for an unmentioned message that doesn't
-/// open the thread.
+/// messages outside those threads, and an allowed user's messages that
+/// neither open the thread nor reach a member. `membership` (a REST call at
+/// worst) is awaited only when it can change the answer: for an allowed
+/// user's unmentioned message that doesn't open the thread.
 async fn listed_thread_route(
     kind: MessageType,
     is_bot: bool,
@@ -3404,15 +3413,19 @@ async fn listed_thread_route(
     if !matches!(kind, MessageType::Regular | MessageType::InlineReply) {
         return Some(Route::Ignore);
     }
-    // A mention is answered (or denied) whether or not the bot is a member.
-    if !(is_mentioned || first_of_new_thread || membership.await == Some(true)) {
-        return None;
+    if !user_allowed {
+        return Some(if is_mentioned {
+            Route::Deny
+        } else {
+            Route::Ignore
+        });
     }
-    Some(match (user_allowed, is_mentioned) {
-        (true, _) => Route::InPlace,
-        (false, true) => Route::Deny,
-        (false, false) => Route::Ignore,
-    })
+    // A mention is answered whether or not the bot is a member.
+    if is_mentioned || first_of_new_thread || membership.await == Some(true) {
+        Some(Route::InPlace)
+    } else {
+        None
+    }
 }
 
 /// Returns `true` if a bot message should bypass the `allow_bot_messages` mode check.
@@ -4946,10 +4959,10 @@ mod tests {
             // Not a member, or the check failed: the usual rules.
             (Regular, N, N, Y, N, Y, NOT, None, Y),
             (Regular, N, N, Y, N, Y, UNKNOWN, None, Y),
-            (Regular, N, N, N, N, Y, NOT, None, Y),
-            // A user who isn't allowed, in a thread the bot is a member of:
-            // ignored without 🚫 unless they mention the bot.
-            (Regular, N, N, N, N, Y, MEMBER, Some(Ignore), Y),
+            // A user who isn't allowed: ignored without 🚫 unless they mention
+            // the bot, member or not, with no lookup.
+            (Regular, N, N, N, N, Y, NOT, Some(Ignore), N),
+            (Regular, N, N, N, N, Y, MEMBER, Some(Ignore), N),
             (Regular, N, Y, N, N, Y, MEMBER, Some(Deny), N),
             // A mention is answered or denied, member or not: no lookup.
             (Regular, N, Y, Y, N, Y, NOT, Some(InPlace), N),
