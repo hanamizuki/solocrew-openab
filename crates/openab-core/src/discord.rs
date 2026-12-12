@@ -6154,6 +6154,56 @@ mod tests {
         }
     }
 
+    /// Home channels decide first, and member threads and new threads decide
+    /// what they leave to the usual rules: the membership lookup runs only
+    /// then. A thread under a channel in `home_channels` and in either list,
+    /// in one list only, or in neither.
+    #[tokio::test]
+    async fn home_channels_decide_before_member_and_new_threads() {
+        use MessageType::{GroupNameUpdate as Renamed, Regular};
+        use Route::{Deny, Ignore, InPlace};
+        const Y: bool = true;
+        const N: bool = false;
+        const MEMBER: Option<bool> = Some(true);
+        const NOT: Option<bool> = Some(false);
+        // (kind, is_bot, is_mentioned, user_allowed, in_home,
+        //  first_of_new_thread, member_listed, membership, expected,
+        //  membership looked up)
+        let cases = [
+            // Home and a list: an allowed user is answered, member or not.
+            (Regular, N, N, Y, Y, N, Y, NOT, Some(InPlace), N),
+            (Regular, N, N, Y, Y, Y, N, NOT, Some(InPlace), N),
+            // Users who aren't allowed, notices and bots: as home channels say.
+            (Regular, N, N, N, Y, N, Y, MEMBER, Some(Ignore), N),
+            (Regular, N, Y, N, Y, N, Y, MEMBER, Some(Deny), N),
+            (Renamed, N, N, Y, Y, N, Y, MEMBER, Some(Ignore), N),
+            (Regular, Y, Y, Y, Y, N, Y, NOT, Some(InPlace), N),
+            (Regular, Y, N, Y, Y, N, Y, MEMBER, None, N),
+            // A list only: membership and new threads decide.
+            (Regular, N, N, Y, N, N, Y, MEMBER, Some(InPlace), Y),
+            (Regular, N, N, Y, N, N, Y, NOT, None, Y),
+            (Regular, N, N, Y, N, Y, N, NOT, Some(InPlace), N),
+            // Neither: the usual rules.
+            (Regular, N, N, Y, N, N, N, MEMBER, None, N),
+        ];
+        for (kind, bot, mention, allowed, home, first, listed, member, want, ran) in cases {
+            let asked = std::cell::Cell::new(false);
+            let lookup = async {
+                asked.set(true);
+                member
+            };
+            let case = format!(
+                "kind={kind:?} is_bot={bot} is_mentioned={mention} user_allowed={allowed} \
+                 in_home={home} first_of_new_thread={first} member_listed={listed} \
+                 membership={member:?}"
+            );
+            let by_home = home_route(home, kind, bot, mention, allowed, true, HomeReply::Thread);
+            let listed = listed_thread_route(kind, bot, mention, allowed, first, listed, lookup);
+            assert_eq!(home_or_listed(by_home, listed).await, want, "{case}");
+            assert_eq!(asked.get(), ran, "lookup: {case}");
+        }
+    }
+
     #[test]
     fn opens_new_thread_is_the_message_with_the_threads_id() {
         const FORUM: u64 = 700;
