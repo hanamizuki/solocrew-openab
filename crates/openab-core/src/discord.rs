@@ -234,11 +234,22 @@ impl ChatAdapter for DiscordAdapter {
 /// reconnect, say) can leave one wrong.
 const THREAD_MEMBERSHIP_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a REST membership check may take before it counts as unknown.
+/// Serenity's default HTTP client sets no deadline, so a server that takes the
+/// request but never answers would otherwise hold the message forever.
+const THREAD_MEMBERSHIP_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+// Shorter than the TTL: this keeps any answer recorded while a check is out
+// younger than the TTL when the check returns, so `insert`'s eviction of stale
+// entries can never drop it before `is_member` compares against it.
+const _: () = assert!(THREAD_MEMBERSHIP_CHECK_TIMEOUT.as_secs() < THREAD_MEMBERSHIP_TTL.as_secs());
+
 /// Number of kept answers past which the stale ones are dropped.
 const THREAD_MEMBERSHIP_CACHE_MAX: usize = 1000;
 
-/// Thread → (answer, when it came). The answer `None` is unknown: a check
-/// that failed, which counts as "not a member".
+/// Thread → (answer, when its information was current: an event's arrival, a
+/// REST check's start). The answer `None` is unknown: a check that failed,
+/// which counts as "not a member".
 type MembershipAnswers = HashMap<ChannelId, (Option<bool>, tokio::time::Instant)>;
 
 /// Whether the bot is a member of a thread, for `member_thread_channels`: the
@@ -260,21 +271,36 @@ impl ThreadMembership {
         } else {
             return;
         };
-        Self::insert(&mut *self.answers.lock().await, update.id, Some(answer));
+        // ponytail: Serenity runs each event handler call in its own task, so
+        // two membership events for one thread a moment apart (added, then
+        // removed) can land out of order; the answer then stays wrong until
+        // the TTL runs out and the next message there asks the server. Treat a
+        // flip that lands right after another event as unknown if that matters.
+        Self::insert(
+            &mut *self.answers.lock().await,
+            update.id,
+            Some(answer),
+            tokio::time::Instant::now(),
+        );
     }
 
     /// Thread Member Update: the bot's own thread member object changed, which
     /// makes it a member of that thread.
     pub async fn member_update(&self, member: &ThreadMember, bot_id: UserId) {
         if member.user_id == bot_id {
-            Self::insert(&mut *self.answers.lock().await, member.id, Some(true));
+            Self::insert(
+                &mut *self.answers.lock().await,
+                member.id,
+                Some(true),
+                tokio::time::Instant::now(),
+            );
         }
     }
 
-    /// Whether the bot is a member of `thread`: the latest answer if it came
-    /// less than `THREAD_MEMBERSHIP_TTL` ago, else one REST check (see
+    /// Whether the bot is a member of `thread`: the kept answer if it is less
+    /// than `THREAD_MEMBERSHIP_TTL` old, else one REST check (see
     /// `fetch_thread_membership`), whose answer is kept like an event's
-    /// unless a known answer came while it was out.
+    /// unless a known answer at least as new came while it was out.
     async fn is_member(&self, http: &Http, thread: ChannelId, bot_id: UserId) -> Option<bool> {
         let fresh = |answers: &MembershipAnswers| {
             answers
@@ -291,41 +317,55 @@ impl ThreadMembership {
         let asked_at = tokio::time::Instant::now();
         let checked = fetch_thread_membership(http, thread, bot_id).await;
         let mut answers = self.answers.lock().await;
-        // A known answer recorded since the request went out (a thread member
-        // event, or a concurrent check that succeeded) is newer than this
-        // check's, however long the request took: it stands. An unknown one
-        // (a concurrent check that failed) doesn't. The TTL only decides when
-        // to ask again.
+        // A known answer at least as new as this check's (a thread member
+        // event that arrived since the request went out, or a check that went
+        // out since and succeeded) stands, however long the request took. An
+        // unknown one (a check that failed) doesn't. Otherwise this check's
+        // answer is kept as of when its request went out, so it can't mask a
+        // check that went out after it. The TTL only decides when to ask again.
         if let Some(&(Some(answer), at)) = answers.get(&thread) {
             if at >= asked_at {
                 return Some(answer);
             }
         }
-        Self::insert(&mut answers, thread, checked);
+        Self::insert(&mut answers, thread, checked, asked_at);
         checked
     }
 
-    fn insert(answers: &mut MembershipAnswers, thread: ChannelId, answer: Option<bool>) {
+    /// Keep `answer` for `thread` as of `as_of`, when its information was
+    /// current: an event's arrival, a REST check's start.
+    fn insert(
+        answers: &mut MembershipAnswers,
+        thread: ChannelId,
+        answer: Option<bool>,
+        as_of: tokio::time::Instant,
+    ) {
         // ponytail: past the cap only stale answers are dropped, so the map is
         // bounded by the threads seen within one TTL; evict the oldest too if
         // that ever matters.
         if answers.len() >= THREAD_MEMBERSHIP_CACHE_MAX {
             answers.retain(|_, (_, at)| at.elapsed() < THREAD_MEMBERSHIP_TTL);
         }
-        answers.insert(thread, (answer, tokio::time::Instant::now()));
+        answers.insert(thread, (answer, as_of));
     }
 }
 
 /// Ask the server whether the bot is a member of `thread`
 /// (`GET /channels/{thread}/thread-members/{bot}`): 200 → a member, 404 → not
-/// one, anything else → unknown, logged. Only the status is read, so a server
-/// whose thread member object differs from Discord's still answers.
+/// one, anything else or no answer within `THREAD_MEMBERSHIP_CHECK_TIMEOUT` →
+/// unknown, logged. Only the status is read, so a server whose thread member
+/// object differs from Discord's still answers.
 async fn fetch_thread_membership(http: &Http, thread: ChannelId, bot_id: UserId) -> Option<bool> {
     let route = serenity::http::Route::ChannelThreadMember {
         channel_id: thread,
         user_id: bot_id,
     };
-    let status = match http.request(Request::new(route, LightMethod::Get)).await {
+    let request = http.request(Request::new(route, LightMethod::Get));
+    let Ok(result) = tokio::time::timeout(THREAD_MEMBERSHIP_CHECK_TIMEOUT, request).await else {
+        warn!(thread_id = %thread, "thread membership check timed out; treating the bot as not a member");
+        return None;
+    };
+    let status = match result {
         Ok(response) => response.status(),
         Err(SerenityError::Http(HttpError::UnsuccessfulRequest(e))) => e.status_code,
         Err(e) => {
@@ -5197,9 +5237,8 @@ mod tests {
                 release.notify_one();
             };
             let race = async { tokio::join!(ask(membership, &http), during) };
-            // Fail rather than hang; one test moves the clock a minute ahead.
-            let limit = THREAD_MEMBERSHIP_TTL + Duration::from_secs(10);
-            let (answer, ()) = tokio::time::timeout(limit, race)
+            // Fail rather than hang.
+            let (answer, ()) = tokio::time::timeout(Duration::from_secs(10), race)
                 .await
                 .expect("the check should finish");
             assert_eq!(lines.lock().unwrap().len(), 1);
@@ -5227,24 +5266,17 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn an_event_during_a_check_slower_than_the_ttl_still_wins() {
+        async fn a_check_that_never_answers_times_out_as_unknown() {
+            // Once nothing else can run, the paused clock jumps to the
+            // check's deadline.
+            tokio::time::pause();
+            let (http, _, _) = stub("200 OK", Some(Arc::new(Notify::new()))).await;
             let membership = ThreadMembership::default();
-            let removed = serde_json::json!({
-                "id": "500", "guild_id": "1", "member_count": 1,
-                "removed_member_ids": ["1000"]
-            });
-            // The bot is removed while the check's request is out; the check
-            // then takes longer than the TTL and answers 200, from before the
-            // removal.
-            let event = async {
-                apply(&membership, removed).await;
-                tokio::time::pause();
-                tokio::time::advance(THREAD_MEMBERSHIP_TTL).await;
-                tokio::time::resume();
-            };
-            let answer = ask_during(&membership, "200 OK", event).await;
-            assert_eq!(answer, Some(false));
-            assert_eq!(stored(&membership).await, Some(false));
+            // Fail rather than hang.
+            let answer = tokio::time::timeout(THREAD_MEMBERSHIP_TTL, ask(&membership, &http))
+                .await
+                .expect("the check should time out");
+            assert_eq!(answer, None);
         }
 
         #[tokio::test]
@@ -5253,11 +5285,42 @@ mod tests {
             // Another check fails while this one's request is out; this one
             // then answers 200, which the failure doesn't override.
             let failed = async {
-                ThreadMembership::insert(&mut *membership.answers.lock().await, THREAD, None);
+                let mut answers = membership.answers.lock().await;
+                ThreadMembership::insert(&mut answers, THREAD, None, tokio::time::Instant::now());
             };
             let answer = ask_during(&membership, "200 OK", failed).await;
             assert_eq!(answer, Some(true));
             assert_eq!(stored(&membership).await, Some(true));
+        }
+
+        #[tokio::test]
+        async fn an_older_check_answering_during_the_check_loses_to_its_answer() {
+            let membership = ThreadMembership::default();
+            let (release_a, release_b) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let (http_a, _, received_a) = stub("200 OK", Some(release_a.clone())).await;
+            let (http_b, _, received_b) = stub("404 Not Found", Some(release_b.clone())).await;
+            // Check A goes out, then check B. A's 200 comes back and is kept
+            // while B is out; B's 404 comes back after it, but is newer.
+            let check_b = async {
+                received_a.notified().await;
+                ask(&membership, &http_b).await
+            };
+            let releases = async {
+                received_b.notified().await;
+                release_a.notify_one();
+                while !membership.answers.lock().await.contains_key(&THREAD) {
+                    tokio::task::yield_now().await;
+                }
+                release_b.notify_one();
+            };
+            let race = async { tokio::join!(ask(&membership, &http_a), check_b, releases) };
+            // Fail rather than hang.
+            let (a, b, ()) = tokio::time::timeout(Duration::from_secs(10), race)
+                .await
+                .expect("both checks should finish");
+            assert_eq!(a, Some(true));
+            assert_eq!(b, Some(false));
+            assert_eq!(stored(&membership).await, Some(false));
         }
     }
 }
