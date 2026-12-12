@@ -524,6 +524,17 @@ pub struct DiscordConfig {
     /// Where a message posted directly in a home channel is answered.
     #[serde(default)]
     pub home_reply: HomeReply,
+    /// Channel IDs whose threads and forum posts the bot answers without an
+    /// @mention while it is a member of the thread. Allowed like
+    /// `allowed_channels`, but not counted by the `allow_all_channels`
+    /// auto-detection.
+    #[serde(default)]
+    pub member_thread_channels: Vec<String>,
+    /// Channel IDs where the first message of a new thread or forum post is
+    /// answered without an @mention. Allowed like `allowed_channels`, but not
+    /// counted by the `allow_all_channels` auto-detection.
+    #[serde(default)]
+    pub new_thread_channels: Vec<String>,
     #[serde(default)]
     pub allow_bot_messages: AllowBots,
     /// When non-empty, only bot messages from these IDs pass the bot gate.
@@ -2457,11 +2468,12 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
         "pool.workflow_tail_quiet_secs must be > 0 when pool.workflow_tail_max_secs > 0"
     );
 
-    // A home channel answers every message from an allowed user; ambient mode
-    // answers only when it has something to add. A channel can't be both, and
-    // this holds even while ambient is disabled, so enabling it later can't
-    // silently change what a home channel does. IDs are compared as the
-    // numbers both lists are parsed into at runtime, so "0222" matches "222".
+    // Home, member thread and new thread channels answer without a mention;
+    // ambient mode answers only when it has something to add. A channel can't
+    // be both, and this holds even while ambient is disabled, so enabling it
+    // later can't silently change what such a channel does. IDs are compared
+    // as the numbers the lists are parsed into at runtime, so "0222" matches
+    // "222".
     if let Some(ref d) = config.discord {
         let ambient: Vec<u64> = config
             .ambient
@@ -2470,15 +2482,20 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
             .iter()
             .filter_map(|id| id.parse().ok())
             .collect();
-        if let Some(id) = d
-            .home_channels
-            .iter()
-            .find(|id| id.parse().is_ok_and(|id| ambient.contains(&id)))
-        {
-            anyhow::bail!(
-                "channel {id} is listed in both discord.home_channels and \
-                 ambient.discord.channels; a channel can be one or the other"
-            );
+        for (key, ids) in [
+            ("home_channels", &d.home_channels),
+            ("member_thread_channels", &d.member_thread_channels),
+            ("new_thread_channels", &d.new_thread_channels),
+        ] {
+            if let Some(id) = ids
+                .iter()
+                .find(|id| id.parse().is_ok_and(|id| ambient.contains(&id)))
+            {
+                anyhow::bail!(
+                    "channel {id} is listed in both discord.{key} and \
+                     ambient.discord.channels; a channel can be one or the other"
+                );
+            }
         }
     }
 
@@ -4455,5 +4472,42 @@ cancel_strategy = "noop"
         file_key.private_key_file = Some(tmp.to_string_lossy().into_owned());
         assert!(file_key.resolve().is_complete());
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn discord_member_and_new_thread_channels_default_to_none() {
+        let discord = |toml: &str| parse_config_str(toml, "test").unwrap().discord.unwrap();
+        let d = discord(DISCORD_STUB);
+        assert!(d.member_thread_channels.is_empty());
+        assert!(d.new_thread_channels.is_empty());
+
+        let d = discord(&format!(
+            "{DISCORD_STUB}member_thread_channels = [\"111\"]\n\
+             new_thread_channels = [\"222\", \"333\"]\n"
+        ));
+        assert_eq!(d.member_thread_channels, ["111"]);
+        assert_eq!(d.new_thread_channels, ["222", "333"]);
+    }
+
+    #[test]
+    fn discord_member_or_new_thread_channel_also_in_ambient_is_refused() {
+        for key in ["member_thread_channels", "new_thread_channels"] {
+            let both = format!(
+                "{DISCORD_STUB}{key} = [\"111\", \"222\"]\n\
+                 [ambient.discord]\nchannels = [\"222\"]\n"
+            );
+            let err = parse_config_str(&both, "test").unwrap_err().to_string();
+            assert!(err.contains("222") && err.contains(key), "{key}: {err}");
+            // The same ID spelled differently is still the same channel.
+            let respelled = format!(
+                "{DISCORD_STUB}{key} = [\"0222\"]\n[ambient.discord]\nchannels = [\"222\"]\n"
+            );
+            assert!(parse_config_str(&respelled, "test").is_err(), "{key}");
+            // Positive control: disjoint lists parse.
+            let disjoint = format!(
+                "{DISCORD_STUB}{key} = [\"111\"]\n[ambient.discord]\nchannels = [\"222\"]\n"
+            );
+            assert!(parse_config_str(&disjoint, "test").is_ok(), "{key}");
+        }
     }
 }
