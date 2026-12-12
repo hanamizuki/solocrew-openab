@@ -273,7 +273,8 @@ impl ThreadMembership {
 
     /// Whether the bot is a member of `thread`: the latest answer if it came
     /// less than `THREAD_MEMBERSHIP_TTL` ago, else one REST check (see
-    /// `fetch_thread_membership`), whose answer is kept like an event's.
+    /// `fetch_thread_membership`), whose answer is kept like an event's
+    /// unless a known answer came while it was out.
     async fn is_member(&self, http: &Http, thread: ChannelId, bot_id: UserId) -> Option<bool> {
         let fresh = |answers: &MembershipAnswers| {
             answers
@@ -284,12 +285,21 @@ impl ThreadMembership {
         if let Some(answer) = fresh(&*self.answers.lock().await) {
             return answer;
         }
+        // ponytail: concurrent messages on a thread whose answer is stale
+        // each send a check (the rule below settles their answers); add
+        // per-thread single-flight if the extra requests ever matter.
+        let asked_at = tokio::time::Instant::now();
         let checked = fetch_thread_membership(http, thread, bot_id).await;
         let mut answers = self.answers.lock().await;
-        // A fresh answer now came while the request was out (a thread member
-        // event, say), so it is newer than the check's: it stands.
-        if let Some(answer) = fresh(&answers) {
-            return answer;
+        // A known answer recorded since the request went out (a thread member
+        // event, or a concurrent check that succeeded) is newer than this
+        // check's, however long the request took: it stands. An unknown one
+        // (a concurrent check that failed) doesn't. The TTL only decides when
+        // to ask again.
+        if let Some(&(Some(answer), at)) = answers.get(&thread) {
+            if at >= asked_at {
+                return Some(answer);
+            }
         }
         Self::insert(&mut answers, thread, checked);
         checked
@@ -4920,6 +4930,8 @@ mod tests {
             // Elsewhere, a new thread's later messages included: unchanged.
             (Regular, N, N, Y, N, N, MEMBER, None, N),
             (Regular, N, Y, N, N, N, MEMBER, None, N),
+            (Renamed, N, N, Y, N, N, MEMBER, None, N),
+            (Reply, N, N, Y, N, N, MEMBER, None, N),
         ];
         for (kind, bot, mentioned, allowed, first, listed, membership, expected, looked_up) in cases
         {
@@ -4938,27 +4950,6 @@ mod tests {
                 "{case}"
             );
             assert_eq!(asked.get(), looked_up, "lookup: {case}");
-        }
-    }
-
-    /// Outside member threads and new threads' first messages the decision
-    /// never applies, and never looks membership up.
-    #[tokio::test]
-    async fn listed_thread_route_leaves_other_messages_unchanged() {
-        use MessageType::{GroupNameUpdate, InlineReply, Regular};
-        for bits in 0..8u8 {
-            let [bot, mentioned, allowed] = [0, 1, 2].map(|b| bits & (1 << b) != 0);
-            for kind in [Regular, InlineReply, GroupNameUpdate] {
-                let asked = std::cell::Cell::new(false);
-                let lookup = async {
-                    asked.set(true);
-                    Some(true)
-                };
-                let route =
-                    listed_thread_route(kind, bot, mentioned, allowed, false, false, lookup);
-                assert_eq!(route.await, None);
-                assert!(!asked.get());
-            }
         }
     }
 
@@ -5036,7 +5027,10 @@ mod tests {
                     let _ = sock.write_all(response.as_bytes()).await;
                 }
             });
+            // No proxy from the environment, which reqwest uses for 127.0.0.1 too.
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let http = HttpBuilder::new("fake-test-token")
+                .client(client)
                 .proxy(origin)
                 .ratelimiter_disabled(true)
                 .build();
@@ -5187,10 +5181,38 @@ mod tests {
             assert_eq!(lines.lock().unwrap().len(), 1);
         }
 
+        /// Ask about `THREAD` while `during` runs: the stub, answering
+        /// `status`, gets the check's request and holds its answer until
+        /// `during` is done. Checks that this was the stub's only request.
+        async fn ask_during(
+            membership: &ThreadMembership,
+            status: &'static str,
+            during: impl std::future::Future<Output = ()>,
+        ) -> Option<bool> {
+            let release = Arc::new(Notify::new());
+            let (http, lines, received) = stub(status, Some(release.clone())).await;
+            let during = async {
+                received.notified().await;
+                during.await;
+                release.notify_one();
+            };
+            let race = async { tokio::join!(ask(membership, &http), during) };
+            // Fail rather than hang; one test moves the clock a minute ahead.
+            let limit = THREAD_MEMBERSHIP_TTL + Duration::from_secs(10);
+            let (answer, ()) = tokio::time::timeout(limit, race)
+                .await
+                .expect("the check should finish");
+            assert_eq!(lines.lock().unwrap().len(), 1);
+            answer
+        }
+
+        /// The answer kept for `THREAD`.
+        async fn stored(membership: &ThreadMembership) -> Option<bool> {
+            membership.answers.lock().await[&THREAD].0
+        }
+
         #[tokio::test]
         async fn an_event_during_the_check_wins_over_its_answer() {
-            let release = Arc::new(Notify::new());
-            let (http, lines, received) = stub("404 Not Found", Some(release.clone())).await;
             let membership = ThreadMembership::default();
             let added = serde_json::json!({
                 "id": "500", "guild_id": "1", "member_count": 2,
@@ -5198,15 +5220,44 @@ mod tests {
             });
             // The bot is added while the check's request is out; the check
             // then answers 404, from before the add.
-            let event = async {
-                received.notified().await;
-                apply(&membership, added).await;
-                release.notify_one();
-            };
-            let (answer, ()) = tokio::join!(ask(&membership, &http), event);
+            let event = apply(&membership, added);
+            let answer = ask_during(&membership, "404 Not Found", event).await;
             assert_eq!(answer, Some(true));
-            assert_eq!(ask(&membership, &http).await, Some(true));
-            assert_eq!(lines.lock().unwrap().len(), 1);
+            assert_eq!(stored(&membership).await, Some(true));
+        }
+
+        #[tokio::test]
+        async fn an_event_during_a_check_slower_than_the_ttl_still_wins() {
+            let membership = ThreadMembership::default();
+            let removed = serde_json::json!({
+                "id": "500", "guild_id": "1", "member_count": 1,
+                "removed_member_ids": ["1000"]
+            });
+            // The bot is removed while the check's request is out; the check
+            // then takes longer than the TTL and answers 200, from before the
+            // removal.
+            let event = async {
+                apply(&membership, removed).await;
+                tokio::time::pause();
+                tokio::time::advance(THREAD_MEMBERSHIP_TTL).await;
+                tokio::time::resume();
+            };
+            let answer = ask_during(&membership, "200 OK", event).await;
+            assert_eq!(answer, Some(false));
+            assert_eq!(stored(&membership).await, Some(false));
+        }
+
+        #[tokio::test]
+        async fn an_unknown_answer_during_the_check_loses_to_its_answer() {
+            let membership = ThreadMembership::default();
+            // Another check fails while this one's request is out; this one
+            // then answers 200, which the failure doesn't override.
+            let failed = async {
+                ThreadMembership::insert(&mut *membership.answers.lock().await, THREAD, None);
+            };
+            let answer = ask_during(&membership, "200 OK", failed).await;
+            assert_eq!(answer, Some(true));
+            assert_eq!(stored(&membership).await, Some(true));
         }
     }
 }

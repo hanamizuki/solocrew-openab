@@ -229,18 +229,17 @@ member_thread_channels = ["123456789012345678"]   # every message, while the bot
 new_thread_channels = ["123456789012345678"]      # the first message of each new thread or post
 ```
 
-- **`member_thread_channels`**: in a thread or forum post under one of these channels, a message is answered while the bot is a member of that thread.
+- **`member_thread_channels`**: in a thread or forum post under one of these channels, a message is answered while the bot is a member of that thread. Discord's own notices there (someone added to the thread, a rename, a pin) are ignored.
 - **`new_thread_channels`**: in these channels, the first message of a new thread is answered: in a forum or media channel, each post's opening message. In a text channel, Discord posts the message a thread is started from in the channel itself, before the thread exists, so that message follows the usual rules.
 
 In both cases:
 
 - Only users that `allowed_users` / `allow_all_users` admit are answered this way. A message from anyone else is ignored, without the 🚫 reaction, since it wasn't addressed to the bot; one that @mentions the bot gets 🚫, as anywhere else.
 - Bot messages follow `allow_bot_messages`, `trusted_bot_ids` and `max_bot_turns`, as anywhere else.
-- Discord's own notices there (someone added to the thread, a rename, a pin) are ignored.
 - The answer goes in the thread or post.
 - Any other message follows the usual rules. A bot that has answered in a thread (a post's first message, say) is involved there, so `"involved"` and `"multibot-mentions"` keep it answering without a mention; with `"mentions"`, only membership, a new post and @mentions bring an answer. `allow_user_messages` applies to the whole `[discord]` section, so the bot then needs an @mention in every other thread too.
 
-Membership is what the server reports: the bot is a member from when it is added to the thread (or joins it) until it is removed (or leaves). OpenAB follows the gateway's thread member events, which Discord sends for the bot's own membership with the `GUILDS` intent it already uses. When it has no answer from the last minute, it asks the server once (`GET /channels/{thread}/thread-members/{bot}`); if that check fails, the bot is treated as not a member.
+Membership is what the server reports: the bot is a member from when it is added to the thread (or joins it) until it is removed (or leaves). OpenAB follows the gateway's thread member events, which Discord sends for the bot's own membership with the `GUILDS` intent it already uses. When it has no answer from the last minute, it asks the server (`GET /channels/{thread}/thread-members/{bot}`; messages arriving at the same moment may each ask); if that check fails, the bot is treated as not a member.
 
 The queue needs a server that adds members only explicitly. Discord also adds anyone who sends a message in a thread to its members, so there the bot answers every message of any thread it has posted in under `member_thread_channels`, whatever `allow_user_messages` says, multi-bot threads included. On Discord, list such a channel for one bot only.
 
