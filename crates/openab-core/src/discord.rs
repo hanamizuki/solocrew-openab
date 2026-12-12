@@ -300,7 +300,8 @@ impl ThreadMembership {
     /// Whether the bot is a member of `thread`: the kept answer if it is less
     /// than `THREAD_MEMBERSHIP_TTL` old, else one REST check (see
     /// `fetch_thread_membership`), whose answer is kept like an event's
-    /// unless a known answer at least as new came while it was out.
+    /// unless a known answer at least as new came while it was out (or, when
+    /// the check failed, a fresh known answer did).
     async fn is_member(&self, http: &Http, thread: ChannelId, bot_id: UserId) -> Option<bool> {
         let fresh = |answers: &MembershipAnswers| {
             answers
@@ -324,12 +325,13 @@ impl ThreadMembership {
         let mut answers = self.answers.lock().await;
         // A known answer at least as new as this check's (a thread member
         // event that arrived since the request went out, or a check that went
-        // out since and succeeded) stands, however long the request took. An
-        // unknown one (a check that failed) doesn't. Otherwise this check's
-        // answer is kept as of when its request went out, so it can't mask a
-        // check that went out after it. The TTL only decides when to ask again.
+        // out since and succeeded) stands, however long the request took. So
+        // does a fresh known one when this check failed: a check that went out
+        // before it and succeeded. An unknown one (a check that failed) never
+        // does. Otherwise this check's answer is kept as of when its request
+        // went out, so it can't mask a check that went out after it.
         if let Some(&(Some(answer), at)) = answers.get(&thread) {
-            if at >= asked_at {
+            if at >= asked_at || (checked.is_none() && at.elapsed() < THREAD_MEMBERSHIP_TTL) {
                 return Some(answer);
             }
         }
@@ -5305,6 +5307,23 @@ mod tests {
                 ThreadMembership::insert(&mut answers, THREAD, None, tokio::time::Instant::now());
             };
             let answer = ask_during(&membership, "200 OK", failed).await;
+            assert_eq!(answer, Some(true));
+            assert_eq!(stored(&membership).await, Some(true));
+        }
+
+        #[tokio::test]
+        async fn a_failed_check_keeps_a_fresh_answer_an_older_check_got() {
+            let membership = ThreadMembership::default();
+            // An older check succeeds while this one's request is out, and its
+            // answer is kept as of when it went out, before this one; this one
+            // then fails on an answer the client can't read, and the older
+            // check's fresh answer stands rather than the unknown.
+            let older = async {
+                let mut answers = membership.answers.lock().await;
+                let went_out = tokio::time::Instant::now() - Duration::from_secs(5);
+                ThreadMembership::insert(&mut answers, THREAD, Some(true), went_out);
+            };
+            let answer = ask_during(&membership, "garbled", older).await;
             assert_eq!(answer, Some(true));
             assert_eq!(stored(&membership).await, Some(true));
         }
