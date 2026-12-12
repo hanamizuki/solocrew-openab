@@ -230,7 +230,7 @@ new_thread_channels = ["123456789012345678"]      # the first message of each ne
 ```
 
 - **`member_thread_channels`**: in a thread or forum post under one of these channels, a message is answered while the bot is a member of that thread. Discord's own notices there (someone added to the thread, a rename, a pin) are ignored.
-- **`new_thread_channels`**: in these channels, the first message of a new thread is answered: in a forum or media channel, each post's opening message. In a text channel, Discord posts the message a thread is started from in the channel itself, before the thread exists, so that message follows the usual rules.
+- **`new_thread_channels`**: in these channels, the first message of a new thread is answered: in a forum or media channel, each post's opening message. In a text channel, Discord posts the message a thread is started from in the channel itself, before the thread exists, so that message follows the usual rules, as does every message of a thread created without one.
 
 In both cases:
 

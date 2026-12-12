@@ -3370,6 +3370,9 @@ enum Route {
 /// `THREAD_STARTER_MESSAGE` stub Discord opens such a thread with has an ID of
 /// its own and carries the message only as a reference, so it isn't taken for
 /// a first message (and, as a notice, it is ignored in member threads).
+/// A thread created without a starting message has no message with its ID,
+/// so none of its messages counts (a message's `position` in a thread is only
+/// approximate, so it can't single out the first one).
 /// `thread_parent_id` is set only for threads and forum posts.
 fn opens_new_thread(
     msg_id: u64,
