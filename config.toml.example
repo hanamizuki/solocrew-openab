@@ -20,6 +20,10 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
                                      # "mentions" = always require @mention
 # allow_dm = false                     # true = respond to Discord DMs; false (default) = ignore DMs
                                        # allowed_users still applies in DMs
+# member_thread_channels = []          # threads/forum posts under these channels: answered without
+#                                      # @mention while the bot is a member of the thread (allowed users only)
+# new_thread_channels = []             # the first message of each new thread/forum post here: answered
+#                                      # without @mention (allowed users only); see docs/discord.md
 
 # [slack]
 # bot_token = "${SLACK_BOT_TOKEN}"     # Bot User OAuth Token (xoxb-...)
