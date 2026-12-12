@@ -254,10 +254,12 @@ type MembershipAnswers = HashMap<ChannelId, (Option<bool>, tokio::time::Instant)
 
 /// Whether the bot is a member of a thread, for `member_thread_channels`: the
 /// latest answer per thread, from the gateway's thread member events or from
-/// a REST check.
+/// a REST check, within the current gateway session.
 #[derive(Default)]
 pub struct ThreadMembership {
     answers: tokio::sync::Mutex<MembershipAnswers>,
+    /// Gateway sessions started so far, counted under `answers`' lock.
+    sessions: std::sync::atomic::AtomicU64,
 }
 
 impl ThreadMembership {
@@ -274,8 +276,11 @@ impl ThreadMembership {
         // ponytail: Serenity runs each event handler call in its own task, so
         // two membership events for one thread a moment apart (added, then
         // removed) can land out of order; the answer then stays wrong until
-        // the TTL runs out and the next message there asks the server. Treat a
-        // flip that lands right after another event as unknown if that matters.
+        // the TTL runs out and the next message there asks the server (on
+        // Discord, where posting adds the bot back, a reply in that window
+        // keeps it a member). Serenity doesn't pass the gateway's sequence
+        // numbers to handlers; treat a flip that lands right after another
+        // event as unknown if that matters.
         Self::insert(
             &mut *self.answers.lock().await,
             update.id,
@@ -297,6 +302,16 @@ impl ThreadMembership {
         }
     }
 
+    /// Ready: a new gateway session, unlike a resumed one, doesn't replay the
+    /// events missed while disconnected, so every answer kept so far is
+    /// dropped, and checks still out don't keep theirs.
+    pub async fn new_session(&self) {
+        let mut answers = self.answers.lock().await;
+        answers.clear();
+        self.sessions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Whether the bot is a member of `thread`: the kept answer if it is less
     /// than `THREAD_MEMBERSHIP_TTL` old, else one REST check (see
     /// `fetch_thread_membership`), whose answer is kept like an event's
@@ -309,14 +324,15 @@ impl ThreadMembership {
                 .filter(|(_, at)| at.elapsed() < THREAD_MEMBERSHIP_TTL)
                 .map(|(answer, _)| *answer)
         };
-        let asked_at = {
+        let (asked_at, asked_in) = {
             let answers = self.answers.lock().await;
             if let Some(answer) = fresh(&answers) {
                 return answer;
             }
             // Events take their timestamp while holding this lock, so any
             // event recorded from here on is stamped at or after `asked_at`.
-            tokio::time::Instant::now()
+            let session = self.sessions.load(std::sync::atomic::Ordering::Relaxed);
+            (tokio::time::Instant::now(), session)
         };
         // ponytail: concurrent messages on a thread whose answer is stale
         // each send a check (the rule below settles their answers); add
@@ -335,7 +351,11 @@ impl ThreadMembership {
                 return Some(answer);
             }
         }
-        Self::insert(&mut answers, thread, checked, asked_at);
+        // A gateway session that started while the request was out may have
+        // missed events the answer predates: it decides this message only.
+        if self.sessions.load(std::sync::atomic::Ordering::Relaxed) == asked_in {
+            Self::insert(&mut answers, thread, checked, asked_at);
+        }
         checked
     }
 
@@ -1614,6 +1634,7 @@ impl EventHandler for Handler {
 
     async fn ready(&self, ctx: Context, ready: Ready) {
         info!(user = %ready.user.name, "discord bot connected");
+        self.thread_membership.new_session().await;
 
         // Build the shared command list once.
         let commands = vec![
@@ -5326,6 +5347,31 @@ mod tests {
             let answer = ask_during(&membership, "garbled", older).await;
             assert_eq!(answer, Some(true));
             assert_eq!(stored(&membership).await, Some(true));
+        }
+
+        #[tokio::test]
+        async fn a_new_gateway_session_forgets_every_answer() {
+            // Any request gets 404: "not a member".
+            let (http, lines, _) = stub("404 Not Found", None).await;
+            let membership = ThreadMembership::default();
+            let added = serde_json::json!({
+                "id": "500", "guild_id": "1", "member_count": 2,
+                "added_members": [thread_member(500, 1000)]
+            });
+            apply(&membership, added).await;
+            assert_eq!(ask(&membership, &http).await, Some(true));
+            // The new session may have missed the bot's removal: ask the server.
+            membership.new_session().await;
+            assert_eq!(ask(&membership, &http).await, Some(false));
+            assert_eq!(lines.lock().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_check_out_when_a_session_starts_answers_only_its_message() {
+            let membership = ThreadMembership::default();
+            let answer = ask_during(&membership, "200 OK", membership.new_session()).await;
+            assert_eq!(answer, Some(true));
+            assert!(membership.answers.lock().await.is_empty());
         }
 
         #[tokio::test]
