@@ -569,6 +569,11 @@ pub struct DiscordConfig {
     /// Per-message mode only.
     #[serde(default)]
     pub thread_history_messages: u8,
+    /// Give the agent the post guidelines of the forum it answers in (the forum's
+    /// topic): with the first message of each post's session, and again once they
+    /// changed. Default: false.
+    #[serde(default)]
+    pub forum_guidelines: bool,
     /// Message dispatch mode. Default: per-message (v0.8.2-beta.1 behaviour).
     #[serde(default)]
     pub message_processing_mode: MessageProcessingMode,
@@ -4146,6 +4151,17 @@ command = "echo"
             "{DISCORD_STUB}home_channels = [\"111\"]\n[ambient.discord]\nchannels = [\"222\"]\n"
         );
         assert!(parse_config_str(&disjoint, "test").is_ok());
+    }
+
+    #[test]
+    fn forum_guidelines_is_off_unless_asked_for() {
+        let cfg = parse_config(MINIMAL_TOML, "test").unwrap();
+        assert!(!cfg.discord.unwrap().forum_guidelines);
+        // The line SoloCrew writes, which its own test has too: a key OpenAB
+        // doesn't know is passed over without a word.
+        let toml = "[discord]\nbot_token = \"t\"\nforum_guidelines = true\n\n[agent]\ncommand = \"echo\"\n";
+        let cfg = parse_config(toml, "test").unwrap();
+        assert!(cfg.discord.unwrap().forum_guidelines);
     }
 
     #[test]

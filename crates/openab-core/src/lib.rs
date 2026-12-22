@@ -32,6 +32,8 @@ pub mod workflow_tail;
 #[cfg(feature = "discord")]
 pub mod discord;
 #[cfg(feature = "discord")]
+pub mod forum_guidelines;
+#[cfg(feature = "discord")]
 pub mod ambient;
 #[cfg(feature = "slack")]
 pub mod slack;

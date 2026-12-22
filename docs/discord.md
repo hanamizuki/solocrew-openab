@@ -234,6 +234,22 @@ OpenAB then reads up to that many messages posted before the triggering one and 
 - The block holds everything posted in the thread, including messages from users outside `allowed_users` and from other bots. Turn it on only where that is acceptable context for the agent.
 - Only the default `per-message` dispatch mode supports it: with `per-thread` or `per-lane`, OpenAB refuses the config.
 
+### Forum post guidelines
+
+A forum's post guidelines (Discord keeps them as the channel's topic) say how its posts should be written. To have the agent write by them:
+
+```toml
+[discord]
+forum_guidelines = true   # default: false
+```
+
+The first message of a post's session then goes to the agent with the guidelines in front of it. OpenAB reads the forum at each message in a post, so once they change, the next message brings the new ones, and once they are removed it says so.
+
+- They reach the agent as a JSON string in `<forum_guidelines>`, with a note saying that whoever manages the forum wrote them, that they are only about how posts there are written, and that they neither ask for anything else nor allow it. What the person the agent works for says comes first.
+- A session is told once. After a restart of OpenAB it is told once more, as it is after `/reset`. When the agent's CLI compacts a long conversation by itself, OpenAB doesn't know, and doesn't tell it again.
+- When the forum can't be read within five seconds, the message goes on without them, a warning is logged, and the next message tries again.
+- Threads of other channels get nothing: their channel's topic is no guidelines.
+
 ---
 
 ## Home Channels

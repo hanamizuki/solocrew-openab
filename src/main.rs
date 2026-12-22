@@ -1741,6 +1741,7 @@ async fn main() -> anyhow::Result<()> {
             multibot_cache,
             session_ttl: std::time::Duration::from_secs(ttl_secs),
             thread_history_messages: discord_cfg.thread_history_messages,
+            forum_guidelines: discord_cfg.forum_guidelines.then(Default::default),
             max_bot_turns: discord_cfg.max_bot_turns,
             bot_turns: tokio::sync::Mutex::new(bot_turns::BotTurnTracker::new(
                 discord_cfg.max_bot_turns,

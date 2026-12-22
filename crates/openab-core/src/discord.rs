@@ -9,6 +9,7 @@ use crate::config::{
 };
 use crate::dispatch::DispatchTarget;
 use crate::format;
+use crate::forum_guidelines::ForumGuidelines;
 use crate::media;
 use crate::remind::{self, ReminderStore};
 use crate::trust::l3_gate_applies;
@@ -733,6 +734,9 @@ pub struct Handler {
     /// Earlier thread messages given to a new session in an existing thread
     /// (`thread_history_messages`; 0 = off).
     pub thread_history_messages: u8,
+    /// The post guidelines sessions in forum posts are told
+    /// (`[discord] forum_guidelines`); `None` when that is off.
+    pub forum_guidelines: Option<ForumGuidelines>,
     /// Configurable soft limit on bot turns per thread (reset by human message).
     pub max_bot_turns: u32,
     /// Per-thread bot turn tracker. Both counters reset on human msg.
@@ -1585,6 +1589,21 @@ impl EventHandler for Handler {
         // inserts at index 0.
         if let Some(block) = thread_history {
             extra_blocks.insert(0, block);
+        }
+
+        // Before even that: the forum's post guidelines, when the post's session wasn't
+        // told them as they are now.
+        if let (Some(guidelines), Some(parent)) = (&self.forum_guidelines, structural_parent_id) {
+            // The session key the dispatcher uses for a Discord thread.
+            let session = format!("discord:{}", msg.channel_id);
+            let has_session = self.router.pool().has_active_session(&session);
+            let parent = ChannelId::new(parent);
+            let block = guidelines
+                .block(&ctx.http, msg.channel_id, parent, has_session)
+                .await;
+            if let Some(block) = block {
+                extra_blocks.insert(0, block);
+            }
         }
 
         tracing::debug!(
