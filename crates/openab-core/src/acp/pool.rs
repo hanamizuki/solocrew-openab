@@ -436,6 +436,14 @@ impl SessionPool {
         false
     }
 
+    /// The ACP session this thread's next message goes on with, or tries to
+    /// resume: `None` when that message begins one.
+    pub async fn session_id(&self, thread_id: &str) -> Option<String> {
+        let state = self.state.read().await;
+        let saved = state.persisted.get(thread_id);
+        saved.or_else(|| state.suspended.get(thread_id)).cloned()
+    }
+
     pub async fn get_or_create(
         &self,
         thread_id: &str,
@@ -1585,6 +1593,10 @@ mod tests {
         assert!(pool.has_active_session("suspended").await);
         assert!(pool.has_active_session("persisted").await);
         assert!(!pool.has_active_session("new").await);
+        let id = |thread: &'static str| pool.session_id(thread);
+        assert_eq!(id("suspended").await.as_deref(), Some("session-1"));
+        assert_eq!(id("persisted").await.as_deref(), Some("session-2"));
+        assert_eq!(id("new").await, None);
     }
 
     /// A thread the pool holds nothing for has nothing to reset, and the `/reset` handlers rely
