@@ -66,7 +66,7 @@ an empty file is the reliable way to run without them.
 
 | Setting | Effect |
 |---------|--------|
-| `[agent] session_new_meta` | Sent as the `_meta` field of the `session/new` request. kiro-cli only honours the workflows switch there (not in `initialize`). Not sent on `session/load`. |
+| `[agent] session_new_meta` | Sent as the `_meta` field of the `session/new` request. kiro-cli only honours the workflows switch there (not in `initialize`). Not sent on `session/load` (`[agent] session_load_meta` is). |
 | `[pool] strict_default_config_options` | After each `session/set_config_option`, compares the returned `currentValue` with the requested value. Session creation fails when the agent returns an error, when the response does not list the requested option id (including a response with no result), or when the value does not match. The error says the agent did not report the option, or that the value was not applied. In this mode the legacy slash-command fallback is not used, so only a value the agent reports counts. An alias given as the option's display name is accepted. Default `false`. Without strict mode, an error from `set_config_option` is logged as a warning and the session is created anyway; the returned value is not checked.
 | `[pool] workflow_tail_quiet_secs` / `workflow_tail_max_secs` | Bounds of the late-output relay below. |
 
