@@ -2103,10 +2103,10 @@ fn mention_footer_len(mentions: &[String]) -> usize {
     1 + mentions.iter().map(|m| m.len()).sum::<usize>() + mentions.len().saturating_sub(1)
 }
 
-/// fork: the limit to split `content` at, less room for the mentions each part repeats. One that fits needs
-/// none, and goes out whole.
+/// fork: the limit to split `content` at, less room for the mentions each part repeats. On a SoloCrew server,
+/// whose limit is over Discord's, one that fits needs none, and goes out whole.
 fn split_limit(content: &str, mentions: &[String], limit: usize) -> usize {
-    if content.encode_utf16().count() <= limit {
+    if limit > 2000 && content.chars().count() <= limit {
         return limit;
     }
     limit.saturating_sub(mention_footer_len(mentions))
@@ -2173,10 +2173,12 @@ mod tests {
         assert!(parts(3999)
             .iter()
             .all(|part| part.chars().count() <= 3999 - 7));
-        // Two emoji more than it looks to a server that counts UTF-16 units.
-        let reply = format!("<@123> 😀😀\n{}", "a".repeat(1990));
-        assert_eq!(reply.chars().count(), 2000);
-        assert_eq!(split_limit(&reply, &mentions, 2000), 2000 - 7);
+        // With an emoji the limit is one less already, as `delivery_limit` gives it.
+        let reply = format!("<@123>\n{}😀", "a".repeat(3991));
+        let parts = format::split_message(&reply, split_limit(&reply, &mentions, 3999));
+        assert_eq!(parts, [reply]);
+        // At Discord's own limit all is as it was.
+        assert_eq!(split_limit("<@123> hi", &mentions, 2000), 2000 - 7);
     }
 
     /// Records send/edit calls so the lazy stream can be exercised without a platform.
