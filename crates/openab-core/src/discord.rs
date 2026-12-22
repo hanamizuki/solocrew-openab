@@ -30,7 +30,6 @@ use serenity::model::guild::ThreadMember;
 use serenity::model::id::{ChannelId, MessageId, UserId};
 use serenity::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::LazyLock;
 use std::sync::{Arc, OnceLock};
 use tracing::{debug, error, info, warn};
@@ -243,31 +242,21 @@ fn url_origin(url: &str) -> String {
         .unwrap_or_default()
 }
 
-/// fork: what one message may hold on the server this process talks to: Discord's limit, until a
-/// `base_url` server names its own (`read_message_limit`).
-static MESSAGE_LIMIT: AtomicUsize = AtomicUsize::new(DISCORD_MESSAGE_LIMIT);
-const DISCORD_MESSAGE_LIMIT: usize = 2000;
-
-/// fork: take up the message limit a SoloCrew server (`[discord] base_url`) names in its discovery
-/// document, or Discord's when it can't be read. Asked for at each new gateway session, as an update of
-/// the server can change it either way.
-async fn read_message_limit(http: &Http) {
-    let Some(base_url) = http.proxy.as_deref() else {
-        return;
-    };
-    let site = async {
-        let url = format!("{base_url}/.well-known/fluxer");
-        let answer = base_url_client(base_url).get(url).send().await?;
-        answer.json::<serde_json::Value>().await
-    };
-    let limit = match site.await {
+/// fork: the message limit a SoloCrew server (`[discord] base_url`) names in its discovery document, if it
+/// can be read.
+async fn read_message_limit(http: &Http) -> Option<usize> {
+    let base_url = http.proxy.as_deref()?;
+    let request = base_url_client(base_url)
+        .get(format!("{base_url}/.well-known/fluxer"))
+        .timeout(std::time::Duration::from_secs(5));
+    let site = async { request.send().await?.json().await };
+    match site.await {
         Ok(site) => site_message_limit(&site),
         Err(e) => {
             warn!(error = %e, "discord: the server's message limit can't be read; using Discord's");
             None
         }
-    };
-    MESSAGE_LIMIT.store(limit.unwrap_or(DISCORD_MESSAGE_LIMIT), Ordering::Relaxed);
+    }
 }
 
 /// Of the rules that hold for everyone, the smallest limit; a rule for some accounts or servers only
@@ -317,7 +306,22 @@ impl ChatAdapter for DiscordAdapter {
     }
 
     fn message_limit(&self) -> usize {
-        MESSAGE_LIMIT.load(Ordering::Relaxed)
+        2000
+    }
+
+    /// Asked for at each reply over Discord's limit, as an admin or an update can change it either way.
+    async fn delivery_limit(&self, content: &str) -> usize {
+        if content.chars().count() <= self.message_limit() {
+            return self.message_limit();
+        }
+        let Some(limit) = read_message_limit(&self.http).await else {
+            return self.message_limit();
+        };
+        // The server counts UTF-16 units, two for most emoji, and `split_message` characters.
+        // ponytail: every part leaves room for all of the reply's emoji; count each part's own in
+        // `split_message` if the few more parts that makes matter.
+        let wide = content.chars().filter(|c| c.len_utf16() == 2).count();
+        limit.saturating_sub(wide).max(limit / 2)
     }
 
     async fn send_message(
@@ -1960,8 +1964,6 @@ impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
         info!(user = %ready.user.name, "discord bot connected");
         self.thread_membership.new_session().await;
-        let http = ctx.http.clone();
-        tokio::spawn(async move { read_message_limit(&http).await });
 
         // Build the shared command list once.
         let commands = vec![
@@ -4351,16 +4353,16 @@ mod tests {
             })
             .await;
             let adapter = DiscordAdapter::new(Arc::new(build_http(&config_for(&origin))));
-            assert_eq!(adapter.message_limit(), 2000);
-            read_message_limit(&adapter.http).await;
-            assert_eq!(adapter.message_limit(), 20_000);
+            let long = "字".repeat(20_000);
+            assert_eq!(adapter.delivery_limit(&long[..6000]).await, 2000);
+            assert!(heads.lock().unwrap().is_empty(), "2,000 characters need no answer");
+            assert_eq!(adapter.delivery_limit(&long).await, 20_000);
             // The server's address is public: the bot token stays out of it.
             let asked = heads.lock().unwrap()[0].to_ascii_lowercase();
             assert!(asked.starts_with("get /.well-known/fluxer "), "{asked}");
             assert!(!asked.contains(&TOKEN.to_ascii_lowercase()), "{asked}");
 
             // Serenity's own builders refuse more than Discord's 2,000 characters.
-            let long = "字".repeat(20_000);
             let sent = adapter.send_message(&channel(), &long).await.unwrap();
             adapter.edit_message(&sent, &long).await.unwrap();
             adapter
@@ -4379,10 +4381,31 @@ mod tests {
             }
             assert!(heads[3].contains(r#""message_id":"8""#));
 
-            // One that can't say any more (an older version, say) gets Discord's again.
+            // One that can't say, or Discord itself, has Discord's.
             let (origin, _) = stub(|_, _| ("500 Internal Server Error", "{}".into())).await;
-            read_message_limit(&build_http(&config_for(&origin))).await;
-            assert_eq!(adapter.message_limit(), 2000);
+            for toml in [config_for(&origin), config("[discord]\nbot_token = \"x\"\n")] {
+                let adapter = DiscordAdapter::new(Arc::new(build_http(&toml)));
+                assert_eq!(adapter.delivery_limit(&long).await, 2000);
+            }
+        }
+
+        #[tokio::test]
+        async fn parts_with_emoji_fit_a_server_that_counts_utf16() {
+            let (origin, _) = stub(|_, _| {
+                (
+                    "200 OK",
+                    r#"{"limits":{"rules":[{"id":"default","overrides":{"max_message_length":4000}}]}}"#
+                        .into(),
+                )
+            })
+            .await;
+            let adapter = DiscordAdapter::new(Arc::new(build_http(&config_for(&origin))));
+            for text in ["😀".repeat(5000), "word 😀\n".repeat(1500)] {
+                let parts =
+                    crate::format::split_message(&text, adapter.delivery_limit(&text).await);
+                assert!(parts.len() > 1);
+                assert!(parts.iter().all(|p| p.encode_utf16().count() <= 4000));
+            }
         }
 
         #[test]
