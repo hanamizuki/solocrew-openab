@@ -224,6 +224,10 @@ impl ChatAdapter for AmbientCaptureAdapter {
         self.inner.message_limit()
     }
 
+    async fn delivery_limit(&self, content: &str) -> usize {
+        self.inner.delivery_limit(content).await
+    }
+
     fn use_streaming(&self, _other_bot_present: bool) -> bool {
         false // Force non-streaming so text is collected before send
     }
@@ -729,6 +733,51 @@ mod tests {
             extra_blocks: Vec::new(),
             arrived_at: std::time::Instant::now(),
         }
+    }
+
+    /// An adapter on a server that takes more than Discord does.
+    struct LongMessages;
+
+    #[async_trait]
+    impl ChatAdapter for LongMessages {
+        fn platform(&self) -> &'static str {
+            "discord"
+        }
+        fn message_limit(&self) -> usize {
+            2000
+        }
+        async fn delivery_limit(&self, _content: &str) -> usize {
+            20_000
+        }
+        fn use_streaming(&self, _other_bot_present: bool) -> bool {
+            false
+        }
+        async fn send_message(&self, _: &ChannelRef, _: &str) -> Result<MessageRef> {
+            unimplemented!()
+        }
+        async fn create_thread(
+            &self,
+            _: &ChannelRef,
+            _: &MessageRef,
+            _: &str,
+        ) -> Result<ChannelRef> {
+            unimplemented!()
+        }
+        async fn add_reaction(&self, _: &MessageRef, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+        async fn remove_reaction(&self, _: &MessageRef, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ambient_reply_goes_by_the_servers_own_message_limit() {
+        let adapter = AmbientCaptureAdapter {
+            inner: Arc::new(LongMessages),
+            debug: false,
+        };
+        assert_eq!(adapter.delivery_limit("a long reply").await, 20_000);
     }
 
     #[test]
