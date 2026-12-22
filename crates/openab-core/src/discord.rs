@@ -309,12 +309,15 @@ impl ChatAdapter for DiscordAdapter {
         2000
     }
 
-    /// Asked for at each reply over Discord's limit, as an admin or an update can change it either way.
+    /// Asked for at each reply over Discord's limit, as an admin or an update can change it either way. A
+    /// shorter one is within what every SoloCrew server takes from a bot.
     async fn delivery_limit(&self, content: &str) -> usize {
-        if content.chars().count() <= self.message_limit() {
-            return self.message_limit();
-        }
-        let Some(limit) = read_message_limit(&self.http).await else {
+        let limit = if content.chars().count() > self.message_limit() {
+            read_message_limit(&self.http).await
+        } else {
+            self.http.proxy.as_ref().map(|_| 4000)
+        };
+        let Some(limit) = limit else {
             return self.message_limit();
         };
         // The server counts UTF-16 units, two for most emoji, and `split_message` characters.
@@ -4354,7 +4357,7 @@ mod tests {
             .await;
             let adapter = DiscordAdapter::new(Arc::new(build_http(&config_for(&origin))));
             let long = "字".repeat(20_000);
-            assert_eq!(adapter.delivery_limit(&long[..6000]).await, 2000);
+            assert_eq!(adapter.delivery_limit(&long[..6000]).await, 4000);
             assert!(
                 heads.lock().unwrap().is_empty(),
                 "2,000 characters need no answer"
@@ -4392,6 +4395,8 @@ mod tests {
             ] {
                 let adapter = DiscordAdapter::new(Arc::new(build_http(&toml)));
                 assert_eq!(adapter.delivery_limit(&long).await, 2000);
+                let short = if toml.base_url.is_some() { 4000 } else { 2000 };
+                assert_eq!(adapter.delivery_limit("hi").await, short);
             }
         }
 
