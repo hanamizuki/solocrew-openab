@@ -367,6 +367,12 @@ pub trait ChatAdapter: Send + Sync + 'static {
     /// for Discord; Slack uses its Block Kit `markdown` block cap).
     fn message_limit(&self) -> usize;
 
+    /// fork: the limit to split `content` at as it goes out. Discord's adapter asks a SoloCrew server for
+    /// its own (`[discord] base_url`).
+    async fn delivery_limit(&self, _content: &str) -> usize {
+        self.message_limit()
+    }
+
     /// Send a new message, returns a reference to the sent message.
     async fn send_message(&self, channel: &ChannelRef, content: &str) -> Result<MessageRef>;
 
@@ -1200,8 +1206,13 @@ impl AdapterRouter {
                                 let channel = tail_channel.clone();
                                 async move {
                                     let text = format!("_Workflow update:_\n\n{text}");
+                                    let limit = if adapter.platform() == "discord" {
+                                        adapter.delivery_limit(&text).await
+                                    } else {
+                                        message_limit
+                                    };
                                     let chunks = crate::workflow_tail::limit_flush_messages(
-                                        format::split_message(&text, message_limit),
+                                        format::split_message(&text, limit),
                                         crate::workflow_tail::MAX_FLUSH_MESSAGES,
                                         crate::workflow_tail::TRUNCATED_NOTE,
                                     );
@@ -1271,10 +1282,10 @@ impl AdapterRouter {
                     let final_content = markdown::convert_tables(&final_content, table_mode);
                     let chunks = if adapter.platform() == "discord" {
                         let mentions = extract_mentions(&final_content);
-                        let mention_reserve = mention_footer_len(&mentions);
+                        let message_limit = adapter.delivery_limit(&final_content).await;
                         let chunks = format::split_message(
                             &final_content,
-                            message_limit.saturating_sub(mention_reserve),
+                            split_limit(&final_content, &mentions, message_limit),
                         );
                         propagate_mentions_to_chunks(chunks, &mentions, message_limit)
                     } else {
@@ -2092,6 +2103,15 @@ fn mention_footer_len(mentions: &[String]) -> usize {
     1 + mentions.iter().map(|m| m.len()).sum::<usize>() + mentions.len().saturating_sub(1)
 }
 
+/// fork: the limit to split `content` at, less room for the mentions each part repeats. On a SoloCrew server,
+/// whose limit is over Discord's, one that fits needs none, and goes out whole.
+fn split_limit(content: &str, mentions: &[String], limit: usize) -> usize {
+    if limit > 2000 && content.chars().count() <= limit {
+        return limit;
+    }
+    limit.saturating_sub(mention_footer_len(mentions))
+}
+
 fn propagate_mentions_to_chunks(
     chunks: Vec<String>,
     mentions: &[String],
@@ -2142,6 +2162,23 @@ mod tests {
             parent_id: None,
             origin_event_id: None,
         }
+    }
+
+    #[test]
+    fn a_reply_that_fits_is_not_split_to_make_room_for_its_mentions() {
+        let mentions = vec!["<@123>".to_string()];
+        let reply = format!("<@123>\n{}", "a".repeat(3993));
+        let parts = |limit| format::split_message(&reply, split_limit(&reply, &mentions, limit));
+        assert_eq!(parts(4000), [reply.clone()]);
+        assert!(parts(3999)
+            .iter()
+            .all(|part| part.chars().count() <= 3999 - 7));
+        // With an emoji the limit is one less already, as `delivery_limit` gives it.
+        let reply = format!("<@123>\n{}😀", "a".repeat(3991));
+        let parts = format::split_message(&reply, split_limit(&reply, &mentions, 3999));
+        assert_eq!(parts, [reply]);
+        // At Discord's own limit all is as it was.
+        assert_eq!(split_limit("<@123> hi", &mentions, 2000), 2000 - 7);
     }
 
     /// Records send/edit calls so the lazy stream can be exercised without a platform.

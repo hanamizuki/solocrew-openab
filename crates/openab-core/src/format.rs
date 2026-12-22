@@ -71,7 +71,8 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
         let is_fence_line = line.starts_with("```");
 
         // Determine overhead that must be reserved when inside a fence.
-        let close_reserve = if fence_opener.is_some() && !is_fence_line {
+        // fork: or when this line opens one, as the next may not fit.
+        let close_reserve = if fence_opener.is_some() != is_fence_line {
             CLOSE_COST
         } else {
             0
@@ -257,6 +258,16 @@ pub fn truncate_chars_tail(s: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fence_opened_at_the_end_of_a_part_leaves_room_to_close_it() {
+        let text = format!("{}\n```\n{}\n```", "a".repeat(28), "b".repeat(20));
+        let parts = split_message(&text, 32);
+        assert!(
+            parts.iter().all(|part| part.chars().count() <= 32),
+            "{parts:?}"
+        );
+    }
 
     /// Helper: assert every chunk respects the limit.
     fn assert_length_invariant(chunks: &[String], limit: usize) {
