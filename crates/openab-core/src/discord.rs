@@ -1595,11 +1595,11 @@ impl EventHandler for Handler {
         // told them as they are now.
         if let (Some(guidelines), Some(parent)) = (&self.forum_guidelines, structural_parent_id) {
             // The session key the dispatcher uses for a Discord thread.
-            let session = format!("discord:{}", msg.channel_id);
-            let has_session = self.router.pool().has_active_session(&session);
+            let key = format!("discord:{}", msg.channel_id);
+            let session = self.router.pool().session_id(&key);
             let parent = ChannelId::new(parent);
             let block = guidelines
-                .block(&ctx.http, msg.channel_id, parent, has_session)
+                .block(&ctx.http, msg.channel_id, parent, session)
                 .await;
             if let Some(block) = block {
                 extra_blocks.insert(0, block);

@@ -45,23 +45,30 @@ struct Parent {
 
 #[derive(Default)]
 pub struct ForumGuidelines {
-    /// The guidelines each post's session was last told, as a hash. In memory
+    /// By post, the guidelines its session was last told, as a hash, and that
+    /// session: `None` for one the message they went with began. In memory
     /// alone, so a session resumed after a restart is told once more.
-    told: Mutex<HashMap<ChannelId, u64>>,
+    told: Mutex<HashMap<ChannelId, (Option<String>, u64)>>,
     /// Parent channels found to be no forum, which a channel never becomes.
     others: Mutex<HashSet<ChannelId>>,
 }
 
 impl ForumGuidelines {
     /// The block that goes in front of a message in the thread `post`, whose
-    /// parent channel is `parent`: `None` when its session needs telling
-    /// nothing, or the forum can't be read, which the next message tries again.
+    /// parent channel is `parent` and whose ACP session is `session`, `None` for
+    /// one this message begins. `None` when the session needs telling nothing, or
+    /// the forum can't be read, which the next message tries again.
+    ///
+    /// ponytail: settled as the message arrives, so a session that turns out not
+    /// to be resumable is told with the message after this one, and what a
+    /// cancelled message carried isn't told again. Dispatch knows both; settle it
+    /// there, with the thread history, if that matters.
     pub async fn block(
         &self,
         http: &Http,
         post: ChannelId,
         parent: ChannelId,
-        has_session: impl Future<Output = bool>,
+        session: impl Future<Output = Option<String>>,
     ) -> Option<ContentBlock> {
         if self.others.lock().unwrap().contains(&parent) {
             return None;
@@ -84,21 +91,25 @@ impl ForumGuidelines {
             return None;
         }
         let now = channel.topic.unwrap_or_default();
-        self.news(post, now.trim(), has_session.await)
+        self.news(post, now.trim(), session.await.as_deref())
             .map(|text| ContentBlock::Text { text })
     }
 
     /// What `post`'s session is to be told, when its forum has the guidelines
-    /// `now` ("" for none). A new session was told nothing.
-    fn news(&self, post: ChannelId, now: &str, has_session: bool) -> Option<String> {
+    /// `now` ("" for none). One it isn't known of was told nothing: a new one, one
+    /// with another ID than was told, and any after a restart.
+    fn news(&self, post: ChannelId, now: &str, session: Option<&str>) -> Option<String> {
         let hash = |text: &str| {
             let mut hasher = DefaultHasher::new();
             text.hash(&mut hasher);
             hasher.finish()
         };
-        let before = self.told.lock().unwrap().insert(post, hash(now));
-        let before = before.filter(|_| has_session).unwrap_or(hash(""));
-        if before == hash(now) {
+        let mut told = self.told.lock().unwrap();
+        let before = told.insert(post, (session.map(String::from), hash(now)));
+        let before = before.filter(|(then, _)| {
+            session.is_some() && (then.is_none() || then.as_deref() == session)
+        });
+        if before.map_or(hash(""), |(_, text)| text) == hash(now) {
             return None;
         }
         Some(if now.is_empty() {
@@ -131,37 +142,46 @@ mod tests {
     #[test]
     fn a_session_is_told_once_and_again_when_they_change() {
         let forum = ForumGuidelines::default();
-        assert_eq!(forum.news(POST, RULES, false), Some(framed(RULES)));
-        assert_eq!(forum.news(POST, RULES, true), None);
-        assert_eq!(forum.news(POST, "Two.", true), Some(framed("Two.")));
-        assert_eq!(forum.news(POST, "Two.", true), None);
+        assert_eq!(forum.news(POST, RULES, None), Some(framed(RULES)));
+        assert_eq!(forum.news(POST, RULES, Some("s-1")), None);
+        assert_eq!(forum.news(POST, "Two.", Some("s-1")), Some(framed("Two.")));
+        assert_eq!(forum.news(POST, "Two.", Some("s-1")), None);
         // Another post has a session of its own.
         let other = ChannelId::new(701);
-        assert_eq!(forum.news(other, "Two.", false), Some(framed("Two.")));
+        assert_eq!(forum.news(other, "Two.", None), Some(framed("Two.")));
     }
 
     #[test]
     fn a_new_session_is_told_whatever_the_one_before_it_was() {
         let forum = ForumGuidelines::default();
-        forum.news(POST, RULES, false);
-        assert_eq!(forum.news(POST, RULES, false), Some(framed(RULES)));
+        forum.news(POST, RULES, None);
+        assert_eq!(forum.news(POST, RULES, Some("s-1")), None);
+        // After /reset the post has none until this message begins one.
+        assert_eq!(forum.news(POST, RULES, None), Some(framed(RULES)));
+        assert_eq!(forum.news(POST, RULES, Some("s-2")), None);
+        // One that couldn't be resumed had to begin anew, under another ID.
+        assert_eq!(forum.news(POST, RULES, Some("s-3")), Some(framed(RULES)));
+        assert_eq!(forum.news(POST, RULES, Some("s-3")), None);
         // One resumed after a restart, which nothing is known of.
         let restarted = ForumGuidelines::default();
-        assert_eq!(restarted.news(POST, RULES, true), Some(framed(RULES)));
-        assert_eq!(restarted.news(POST, RULES, true), None);
+        assert_eq!(
+            restarted.news(POST, RULES, Some("s-3")),
+            Some(framed(RULES))
+        );
+        assert_eq!(restarted.news(POST, RULES, Some("s-3")), None);
     }
 
     #[test]
     fn a_forum_without_guidelines_is_only_spoken_of_once_it_lost_some() {
         let forum = ForumGuidelines::default();
-        assert_eq!(forum.news(POST, "", false), None);
-        assert_eq!(forum.news(POST, "", true), None);
-        forum.news(POST, RULES, true);
-        assert_eq!(forum.news(POST, "", true).as_deref(), Some(GONE));
-        assert_eq!(forum.news(POST, "", true), None);
+        assert_eq!(forum.news(POST, "", None), None);
+        assert_eq!(forum.news(POST, "", Some("s-1")), None);
+        forum.news(POST, RULES, Some("s-1"));
+        assert_eq!(forum.news(POST, "", Some("s-1")).as_deref(), Some(GONE));
+        assert_eq!(forum.news(POST, "", Some("s-1")), None);
         // A new session never had them.
-        forum.news(POST, RULES, true);
-        assert_eq!(forum.news(POST, "", false), None);
+        forum.news(POST, RULES, Some("s-1"));
+        assert_eq!(forum.news(POST, "", None), None);
     }
 
     #[test]
@@ -226,9 +246,13 @@ mod tests {
     }
 
     /// The text a message in `POST` goes with.
-    async fn told(forum: &ForumGuidelines, http: &Http, has_session: bool) -> Option<String> {
+    async fn told(
+        forum: &ForumGuidelines,
+        http: &Http,
+        session: Option<&'static str>,
+    ) -> Option<String> {
         match forum
-            .block(http, POST, FORUM, async move { has_session })
+            .block(http, POST, FORUM, async move { session.map(String::from) })
             .await
         {
             Some(ContentBlock::Text { text }) => Some(text),
@@ -253,10 +277,13 @@ mod tests {
         ])
         .await;
         let forum = ForumGuidelines::default();
-        assert_eq!(told(&forum, &http, false).await, Some(framed(RULES)));
-        assert_eq!(told(&forum, &http, true).await, None);
-        assert_eq!(told(&forum, &http, true).await, Some(framed("Two.")));
-        assert_eq!(told(&forum, &http, true).await.as_deref(), Some(GONE));
+        assert_eq!(told(&forum, &http, None).await, Some(framed(RULES)));
+        assert_eq!(told(&forum, &http, Some("s-1")).await, None);
+        assert_eq!(told(&forum, &http, Some("s-1")).await, Some(framed("Two.")));
+        assert_eq!(
+            told(&forum, &http, Some("s-1")).await.as_deref(),
+            Some(GONE)
+        );
         assert_eq!(
             *lines.lock().unwrap(),
             vec!["GET /api/v10/channels/600 HTTP/1.1"; 4]
@@ -271,7 +298,7 @@ mod tests {
         )])
         .await;
         let forum = ForumGuidelines::default();
-        assert_eq!(told(&forum, &http, false).await, Some(framed(RULES)));
+        assert_eq!(told(&forum, &http, None).await, Some(framed(RULES)));
     }
 
     #[tokio::test]
@@ -282,8 +309,8 @@ mod tests {
         )])
         .await;
         let forum = ForumGuidelines::default();
-        assert_eq!(told(&forum, &http, false).await, None);
-        assert_eq!(told(&forum, &http, true).await, None);
+        assert_eq!(told(&forum, &http, None).await, None);
+        assert_eq!(told(&forum, &http, Some("s-1")).await, None);
         assert_eq!(lines.lock().unwrap().len(), 1);
     }
 
@@ -299,9 +326,9 @@ mod tests {
         ])
         .await;
         let forum = ForumGuidelines::default();
-        assert_eq!(told(&forum, &http, false).await, Some(framed(RULES)));
+        assert_eq!(told(&forum, &http, None).await, Some(framed(RULES)));
         // Not as if the forum had none now.
-        assert_eq!(told(&forum, &http, true).await, None);
-        assert_eq!(told(&forum, &http, true).await, Some(framed("Two.")));
+        assert_eq!(told(&forum, &http, Some("s-1")).await, None);
+        assert_eq!(told(&forum, &http, Some("s-1")).await, Some(framed("Two.")));
     }
 }
