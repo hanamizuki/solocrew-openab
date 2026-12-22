@@ -4355,7 +4355,10 @@ mod tests {
             let adapter = DiscordAdapter::new(Arc::new(build_http(&config_for(&origin))));
             let long = "字".repeat(20_000);
             assert_eq!(adapter.delivery_limit(&long[..6000]).await, 2000);
-            assert!(heads.lock().unwrap().is_empty(), "2,000 characters need no answer");
+            assert!(
+                heads.lock().unwrap().is_empty(),
+                "2,000 characters need no answer"
+            );
             assert_eq!(adapter.delivery_limit(&long).await, 20_000);
             // The server's address is public: the bot token stays out of it.
             let asked = heads.lock().unwrap()[0].to_ascii_lowercase();
@@ -4383,7 +4386,10 @@ mod tests {
 
             // One that can't say, or Discord itself, has Discord's.
             let (origin, _) = stub(|_, _| ("500 Internal Server Error", "{}".into())).await;
-            for toml in [config_for(&origin), config("[discord]\nbot_token = \"x\"\n")] {
+            for toml in [
+                config_for(&origin),
+                config("[discord]\nbot_token = \"x\"\n"),
+            ] {
                 let adapter = DiscordAdapter::new(Arc::new(build_http(&toml)));
                 assert_eq!(adapter.delivery_limit(&long).await, 2000);
             }
