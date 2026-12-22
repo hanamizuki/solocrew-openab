@@ -248,7 +248,7 @@ The first message of a post's session then goes to the agent with the guidelines
 - They reach the agent as a JSON string in `<forum_guidelines>`, with a note saying that whoever manages the forum wrote them, that they are only about how posts there are written, and that they neither ask for anything else nor allow it. What the person the agent works for says comes first.
 - A session is told once. After a restart of OpenAB it is told once more, as a new one is after `/reset`. One that couldn't be resumed is told with the message after the one that began it anew.
 - What OpenAB doesn't know, it doesn't tell: that the agent's CLI compacted a long conversation by itself, or that a forum lost its guidelines while OpenAB was stopped.
-- [Ambient](ambient.md) messages get none.
+- [Ambient](ambient.md) messages and [mapped reactions](reactions.md) bring none.
 - When the forum can't be read within five seconds, the message goes on without them, a warning is logged, and the next message tries again.
 - Threads of other channels get nothing: their channel's topic is no guidelines.
 

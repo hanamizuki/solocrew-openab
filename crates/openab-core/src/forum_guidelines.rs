@@ -7,6 +7,7 @@
 
 use crate::acp::ContentBlock;
 use serenity::http::{Http, LightMethod, Request, Route};
+use serenity::model::channel::ChannelType;
 use serenity::model::id::ChannelId;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -20,9 +21,11 @@ use tracing::warn;
 /// timeout of its own.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The types of channel whose threads are posts: a forum, and a media channel,
-/// which Serenity's `Channel` can't be read from.
-const POST_CHANNELS: [u8; 2] = [15, 16];
+/// Whether a channel's threads are posts: a forum's, and a media channel's,
+/// which Serenity 0.12 has no name for and can't read as a `Channel`.
+fn has_posts(kind: ChannelType) -> bool {
+    matches!(kind, ChannelType::Forum | ChannelType::Unknown(16))
+}
 
 /// Said after the guidelines. Whoever manages the forum writes them, and the
 /// agent takes orders from someone else, so it's told what they are good for.
@@ -39,7 +42,7 @@ const GONE: &str = "The forum this post is in has no post guidelines any more: t
 #[derive(serde::Deserialize)]
 struct Parent {
     #[serde(rename = "type")]
-    kind: u8,
+    kind: ChannelType,
     topic: Option<String>,
 }
 
@@ -86,7 +89,7 @@ impl ForumGuidelines {
                 return None;
             }
         };
-        if !POST_CHANNELS.contains(&channel.kind) {
+        if !has_posts(channel.kind) {
             self.others.lock().unwrap().insert(parent);
             return None;
         }
