@@ -1203,7 +1203,7 @@ impl AdapterRouter {
                                     let chunks = crate::workflow_tail::limit_flush_messages(
                                         format::split_message(
                                             &text,
-                                            utf16_limit(&text, message_limit),
+                                            delivery_limit(adapter.as_ref(), &text, message_limit),
                                         ),
                                         crate::workflow_tail::MAX_FLUSH_MESSAGES,
                                         crate::workflow_tail::TRUNCATED_NOTE,
@@ -1275,7 +1275,8 @@ impl AdapterRouter {
                     let chunks = if adapter.platform() == "discord" {
                         let mentions = extract_mentions(&final_content);
                         let mention_reserve = mention_footer_len(&mentions);
-                        let message_limit = utf16_limit(&final_content, message_limit);
+                        let message_limit =
+                            delivery_limit(adapter.as_ref(), &final_content, message_limit);
                         let chunks = format::split_message(
                             &final_content,
                             message_limit.saturating_sub(mention_reserve),
@@ -1555,11 +1556,7 @@ fn spawn_cosmetic_edit_loop(
             if buf_rx.has_changed().unwrap_or(false) {
                 let content = buf_rx.borrow_and_update().clone();
                 if content != last {
-                    let display = if content.chars().count() > limit - 100 {
-                        format!("…{}", format::truncate_chars_tail(&content, limit - 100))
-                    } else {
-                        content.clone()
-                    };
+                    let display = stream_display(&content, limit);
                     match edit_adapter.edit_message(&edit_msg, &display).await {
                         Ok(_) => {
                             consecutive_failures = 0;
@@ -1614,6 +1611,7 @@ fn lazy_stream_enabled(has_typing: bool, shows_placeholder: bool) -> bool {
 
 /// Tail-truncate live stream content so it fits the platform's message limit.
 fn stream_display(content: &str, limit: usize) -> String {
+    let limit = utf16_limit(content, limit);
     if content.chars().count() > limit - 100 {
         format!("…{}", format::truncate_chars_tail(content, limit - 100))
     } else {
@@ -2096,8 +2094,20 @@ fn mention_footer_len(mentions: &[String]) -> usize {
     1 + mentions.iter().map(|m| m.len()).sum::<usize>() + mentions.len().saturating_sub(1)
 }
 
+/// fork: the limit to split `content` at as it goes out. A SoloCrew server's may have changed since the
+/// turn began with `limit`, so Discord's adapter is asked again.
+fn delivery_limit(adapter: &dyn ChatAdapter, content: &str, limit: usize) -> usize {
+    if adapter.platform() == "discord" {
+        utf16_limit(content, adapter.message_limit())
+    } else {
+        limit
+    }
+}
+
 /// fork: `limit` in characters, as `split_message` counts, that keeps every part of `content` within it on
 /// a server that counts UTF-16 units, as SoloCrew's does: most emoji take two.
+// ponytail: every part leaves room for all the emoji, so a long reply full of them goes out in a few more
+// parts than it needs; count each part's own in `split_message` if that matters.
 fn utf16_limit(content: &str, limit: usize) -> usize {
     let wide = content.chars().filter(|c| c.len_utf16() == 2).count();
     limit.saturating_sub(wide).max(limit / 2)
@@ -2159,6 +2169,7 @@ mod tests {
     struct RecordingAdapter {
         calls: Arc<std::sync::Mutex<Vec<String>>>,
         fail_send: bool,
+        platform: &'static str,
     }
 
     impl RecordingAdapter {
@@ -2166,6 +2177,7 @@ mod tests {
             Self {
                 calls: calls.clone(),
                 fail_send: false,
+                platform: "test",
             }
         }
     }
@@ -2173,7 +2185,7 @@ mod tests {
     #[async_trait::async_trait]
     impl ChatAdapter for RecordingAdapter {
         fn platform(&self) -> &'static str {
-            "test"
+            self.platform
         }
         fn message_limit(&self) -> usize {
             2000
@@ -2299,8 +2311,8 @@ mod tests {
     async fn publish_stream_update_does_not_retry_failed_creation() {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let adapter: Arc<dyn ChatAdapter> = Arc::new(RecordingAdapter {
-            calls: calls.clone(),
             fail_send: true,
+            ..RecordingAdapter::new(&calls)
         });
         let slot: LazyMessageSlot = Arc::new(std::sync::Mutex::new(None));
         let (tx, rx) = tokio::sync::watch::channel(String::new());
@@ -2408,8 +2420,20 @@ mod tests {
             let parts = format::split_message(&text, utf16_limit(&text, 4000));
             assert!(parts.len() > 1);
             assert!(parts.iter().all(|part| part.encode_utf16().count() <= 4000));
+            assert!(stream_display(&text, 4000).encode_utf16().count() <= 4000);
         }
         assert_eq!(utf16_limit(&"字".repeat(5000), 4000), 4000);
+    }
+
+    /// GIVEN: a turn that began under another limit than the server has when its reply goes out
+    /// THEN:  Discord's adapter is asked again; another platform keeps the turn's, counted in characters.
+    #[test]
+    fn a_reply_goes_by_the_limit_as_it_goes_out() {
+        let emoji = "😀".repeat(100);
+        let mut adapter = RecordingAdapter::new(&Default::default());
+        assert_eq!(delivery_limit(&adapter, &emoji, 4096), 4096);
+        adapter.platform = "discord";
+        assert_eq!(delivery_limit(&adapter, &emoji, 20_000), 1900);
     }
 
     #[test]

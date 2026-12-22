@@ -1960,7 +1960,8 @@ impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
         info!(user = %ready.user.name, "discord bot connected");
         self.thread_membership.new_session().await;
-        read_message_limit(&ctx.http).await;
+        let http = ctx.http.clone();
+        tokio::spawn(async move { read_message_limit(&http).await });
 
         // Build the shared command list once.
         let commands = vec![
