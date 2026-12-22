@@ -203,6 +203,9 @@ working_dir = "/home/agent"
 # command = "codex-acp"
 # working_dir = "/home/node"
 # env = { OPENAI_API_KEY = "${OPENAI_API_KEY}" }
+# More folders codex reads skills from. It takes them anew when a saved session is resumed, so both requests carry them:
+# session_new_meta = { additionalRoots = ["/home/node/team"] }
+# session_load_meta = { additionalRoots = ["/home/node/team"] }
 # Recommended for containerized deployments (outer container = security boundary):
 # [pool]
 # default_config_options = { mode = "agent-full-access" }

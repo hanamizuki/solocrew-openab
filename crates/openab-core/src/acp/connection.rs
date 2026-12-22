@@ -270,7 +270,18 @@ where
 /// Params for `session/new`. `_meta` is added only when configured, so the
 /// default request is byte-identical to the legacy one.
 pub(crate) fn build_session_new_params(cwd: &str, meta: Option<&Value>) -> Value {
-    let mut params = json!({"cwd": cwd, "mcpServers": []});
+    with_meta(json!({"cwd": cwd, "mcpServers": []}), meta)
+}
+
+/// Params for `session/load`, with `_meta` as in [`build_session_new_params`].
+fn build_session_load_params(session_id: &str, cwd: &str, meta: Option<&Value>) -> Value {
+    with_meta(
+        json!({"sessionId": session_id, "cwd": cwd, "mcpServers": []}),
+        meta,
+    )
+}
+
+fn with_meta(mut params: Value, meta: Option<&Value>) -> Value {
     if let Some(meta) = meta {
         params["_meta"] = meta.clone();
     }
@@ -955,11 +966,17 @@ impl AcpConnection {
 
     /// Resume a previous session by ID. Returns Ok(()) if the agent accepted
     /// the load, or an error if it failed (caller should fall back to session/new).
-    pub async fn session_load(&mut self, session_id: &str, cwd: &str) -> Result<()> {
+    /// `meta` is the optional `_meta` object (`[agent].session_load_meta`).
+    pub async fn session_load(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        meta: Option<&Value>,
+    ) -> Result<()> {
         let resp = self
             .send_request(
                 "session/load",
-                Some(json!({"sessionId": session_id, "cwd": cwd, "mcpServers": []})),
+                Some(build_session_load_params(session_id, cwd, meta)),
             )
             .await?;
         // Accept any non-error response as success
@@ -1567,6 +1584,19 @@ mod workflow_meta_tests {
         assert_eq!(
             build_session_new_params("/w", None),
             json!({"cwd": "/w", "mcpServers": []})
+        );
+    }
+
+    #[test]
+    fn session_load_params_carry_meta_only_when_configured() {
+        assert_eq!(
+            build_session_load_params("s-0", "/w", None).to_string(),
+            json!({"sessionId": "s-0", "cwd": "/w", "mcpServers": []}).to_string()
+        );
+        let meta = json!({"roots": ["/r"]});
+        assert_eq!(
+            build_session_load_params("s-0", "/w", Some(&meta)),
+            json!({"sessionId": "s-0", "cwd": "/w", "mcpServers": [], "_meta": {"roots": ["/r"]}})
         );
     }
 

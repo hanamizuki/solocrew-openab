@@ -605,7 +605,8 @@ impl SessionPool {
         let mut load_failed: Option<&str> = None;
         if let Some(ref sid) = saved_session_id {
             if new_conn.supports_load_session {
-                match new_conn.session_load(sid, &effective_workdir).await {
+                let meta = self.config.session_load_meta.as_ref();
+                match new_conn.session_load(sid, &effective_workdir, meta).await {
                     Ok(()) => {
                         info!(thread_id = %crate::redact::redact_session_ids(thread_id), session_id = %crate::redact::redact_session_ids(sid), "session resumed via session/load");
                         resumed = true;
@@ -1637,6 +1638,7 @@ mod config_option_tests {
             inherit_env: vec![],
             command_explicit: true,
             session_new_meta: meta,
+            session_load_meta: None,
         };
         SessionPool::new_in(
             agent,
@@ -1747,6 +1749,41 @@ mod config_option_tests {
         let without = pool(dir2.path(), &reply, true, None, true);
         assert!(!without.workflows_enabled());
         assert!(without.get_or_create("t", None).await.is_err());
+    }
+
+    /// The mock resumes `s-0` only when `session/load` carries `"roots":["/r"]`, and otherwise
+    /// refuses, which starts the new session `s-1` (refused in turn if it carries that).
+    async fn resumed_session(session_load_meta: Option<serde_json::Value>) -> String {
+        let script = r#"while IFS= read -r l; do
+case "$l" in
+*'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"name":"mock"},"agentCapabilities":{"loadSession":true}}}';;
+*'"method":"session/load"'*'"roots":["/r"]'*) echo '{"jsonrpc":"2.0","id":2,"result":{}}';;
+*'"method":"session/load"'*) echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"missing _meta"}}';;
+*'"method":"session/new"'*'"roots":["/r"]'*) echo '{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"unexpected _meta"}}';;
+*'"method":"session/new"'*) echo '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s-1"}}';;
+esac
+done"#;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("thread_map.json"), r#"{"t":"s-0"}"#).unwrap();
+        let agent = AgentConfig {
+            command: "sh".into(),
+            args: mock_agent::args(script.to_string()),
+            working_dir: "/tmp".into(),
+            session_load_meta,
+            ..Default::default()
+        };
+        let pool = SessionPool::new_in(agent, 1, 60, HashMap::new(), dir.path().to_path_buf());
+        pool.get_or_create("t", None).await.unwrap();
+        let state = pool.state.read().await;
+        let conn = state.active["t"].lock().await;
+        conn.acp_session_id.clone().unwrap()
+    }
+
+    #[tokio::test]
+    async fn session_load_meta_is_sent_when_configured() {
+        let meta = serde_json::json!({"roots": ["/r"]});
+        assert_eq!(resumed_session(Some(meta)).await, "s-0");
+        assert_eq!(resumed_session(None).await, "s-1");
     }
 
     #[tokio::test]

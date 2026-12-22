@@ -1669,6 +1669,7 @@ struct AgentConfigRaw {
     env: HashMap<String, String>,
     inherit_env: Vec<String>,
     session_new_meta: Option<serde_json::Value>,
+    session_load_meta: Option<serde_json::Value>,
 }
 
 impl Default for AgentConfigRaw {
@@ -1680,6 +1681,7 @@ impl Default for AgentConfigRaw {
             env: HashMap::new(),
             inherit_env: Vec::new(),
             session_new_meta: None,
+            session_load_meta: None,
         }
     }
 }
@@ -1697,6 +1699,10 @@ pub struct AgentConfig {
     /// Default: none (nothing is added to the request). Example for kiro-cli v3:
     /// `{ kiro = { settings = { workflows = { enabled = true } } } }`.
     pub session_new_meta: Option<serde_json::Value>,
+    /// The same for every `session/load` request, for agents that take their
+    /// `_meta` settings anew when a session is resumed. Default: none, whatever
+    /// `session_new_meta` is.
+    pub session_load_meta: Option<serde_json::Value>,
 }
 
 /// True when `meta` (the `[agent].session_new_meta` table) switches on Kiro
@@ -1717,6 +1723,7 @@ impl Default for AgentConfig {
             inherit_env: Vec::new(),
             command_explicit: false,
             session_new_meta: None,
+            session_load_meta: None,
         }
     }
 }
@@ -1736,11 +1743,14 @@ impl<'de> serde::Deserialize<'de> for AgentConfig {
             (true, None) => Vec::new(),            // command set, args omitted → empty
             (false, None) => default_agent_args(), // neither set → env var
         };
-        if let Some(meta) = &raw.session_new_meta {
-            if !meta.is_object() {
-                return Err(serde::de::Error::custom(
-                    "[agent].session_new_meta must be a table",
-                ));
+        for (key, meta) in [
+            ("session_new_meta", &raw.session_new_meta),
+            ("session_load_meta", &raw.session_load_meta),
+        ] {
+            if meta.as_ref().is_some_and(|m| !m.is_object()) {
+                return Err(serde::de::Error::custom(format!(
+                    "[agent].{key} must be a table"
+                )));
             }
         }
         Ok(AgentConfig {
@@ -1751,6 +1761,7 @@ impl<'de> serde::Deserialize<'de> for AgentConfig {
             inherit_env: raw.inherit_env,
             command_explicit: cmd_explicit,
             session_new_meta: raw.session_new_meta,
+            session_load_meta: raw.session_load_meta,
         })
     }
 }
@@ -2356,6 +2367,7 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
                 inherit_env: config.agent.inherit_env.clone(),
                 command_explicit: true, // synthesized counts as explicit
                 session_new_meta: config.agent.session_new_meta.clone(),
+                session_load_meta: config.agent.session_load_meta.clone(),
             };
         }
     }
@@ -2584,6 +2596,24 @@ mod tests {
         let toml_str = format!("{DISCORD_STUB}[agent]\nsession_new_meta = \"x\"\n");
         let err = parse_config_str(&toml_str, "test").unwrap_err();
         assert!(format!("{err:#}").contains("session_new_meta must be a table"));
+    }
+
+    #[test]
+    fn session_load_meta_is_its_own_table_and_defaults_to_none() {
+        let new_only = format!("{DISCORD_STUB}[agent]\nsession_new_meta = {{ a = 1 }}\n");
+        let cfg = parse_config_str(&new_only, "test").unwrap();
+        assert!(cfg.agent.session_load_meta.is_none());
+        let toml_str =
+            format!("{DISCORD_STUB}[agent]\nsession_load_meta = {{ roots = [\"/r\"] }}\n");
+        let cfg = parse_config_str(&toml_str, "test").unwrap();
+        assert!(cfg.agent.session_new_meta.is_none());
+        assert_eq!(
+            cfg.agent.session_load_meta,
+            Some(serde_json::json!({"roots": ["/r"]}))
+        );
+        let toml_str = format!("{DISCORD_STUB}[agent]\nsession_load_meta = \"x\"\n");
+        let err = parse_config_str(&toml_str, "test").unwrap_err();
+        assert!(format!("{err:#}").contains("session_load_meta must be a table"));
     }
 
     #[test]
