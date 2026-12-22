@@ -2106,7 +2106,7 @@ fn mention_footer_len(mentions: &[String]) -> usize {
 /// fork: the limit to split `content` at, less room for the mentions each part repeats. One that fits needs
 /// none, and goes out whole.
 fn split_limit(content: &str, mentions: &[String], limit: usize) -> usize {
-    if content.chars().count() <= limit {
+    if content.encode_utf16().count() <= limit {
         return limit;
     }
     limit.saturating_sub(mention_footer_len(mentions))
@@ -2173,6 +2173,10 @@ mod tests {
         assert!(parts(3999)
             .iter()
             .all(|part| part.chars().count() <= 3999 - 7));
+        // Two emoji more than it looks to a server that counts UTF-16 units.
+        let reply = format!("<@123> 😀😀\n{}", "a".repeat(1990));
+        assert_eq!(reply.chars().count(), 2000);
+        assert_eq!(split_limit(&reply, &mentions, 2000), 2000 - 7);
     }
 
     /// Records send/edit calls so the lazy stream can be exercised without a platform.
