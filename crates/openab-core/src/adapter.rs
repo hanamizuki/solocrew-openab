@@ -1282,11 +1282,10 @@ impl AdapterRouter {
                     let final_content = markdown::convert_tables(&final_content, table_mode);
                     let chunks = if adapter.platform() == "discord" {
                         let mentions = extract_mentions(&final_content);
-                        let mention_reserve = mention_footer_len(&mentions);
                         let message_limit = adapter.delivery_limit(&final_content).await;
                         let chunks = format::split_message(
                             &final_content,
-                            message_limit.saturating_sub(mention_reserve),
+                            split_limit(&final_content, &mentions, message_limit),
                         );
                         propagate_mentions_to_chunks(chunks, &mentions, message_limit)
                     } else {
@@ -2104,6 +2103,15 @@ fn mention_footer_len(mentions: &[String]) -> usize {
     1 + mentions.iter().map(|m| m.len()).sum::<usize>() + mentions.len().saturating_sub(1)
 }
 
+/// fork: the limit to split `content` at, less room for the mentions each part repeats. One that fits needs
+/// none, and goes out whole.
+fn split_limit(content: &str, mentions: &[String], limit: usize) -> usize {
+    if content.chars().count() <= limit {
+        return limit;
+    }
+    limit.saturating_sub(mention_footer_len(mentions))
+}
+
 fn propagate_mentions_to_chunks(
     chunks: Vec<String>,
     mentions: &[String],
@@ -2154,6 +2162,17 @@ mod tests {
             parent_id: None,
             origin_event_id: None,
         }
+    }
+
+    #[test]
+    fn a_reply_that_fits_is_not_split_to_make_room_for_its_mentions() {
+        let mentions = vec!["<@123>".to_string()];
+        let reply = format!("<@123>\n{}", "a".repeat(3993));
+        let parts = |limit| format::split_message(&reply, split_limit(&reply, &mentions, limit));
+        assert_eq!(parts(4000), [reply.clone()]);
+        assert!(parts(3999)
+            .iter()
+            .all(|part| part.chars().count() <= 3999 - 7));
     }
 
     /// Records send/edit calls so the lazy stream can be exercised without a platform.
