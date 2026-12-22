@@ -1201,7 +1201,10 @@ impl AdapterRouter {
                                 async move {
                                     let text = format!("_Workflow update:_\n\n{text}");
                                     let chunks = crate::workflow_tail::limit_flush_messages(
-                                        format::split_message(&text, message_limit),
+                                        format::split_message(
+                                            &text,
+                                            utf16_limit(&text, message_limit),
+                                        ),
                                         crate::workflow_tail::MAX_FLUSH_MESSAGES,
                                         crate::workflow_tail::TRUNCATED_NOTE,
                                     );
@@ -1272,6 +1275,7 @@ impl AdapterRouter {
                     let chunks = if adapter.platform() == "discord" {
                         let mentions = extract_mentions(&final_content);
                         let mention_reserve = mention_footer_len(&mentions);
+                        let message_limit = utf16_limit(&final_content, message_limit);
                         let chunks = format::split_message(
                             &final_content,
                             message_limit.saturating_sub(mention_reserve),
@@ -2092,6 +2096,13 @@ fn mention_footer_len(mentions: &[String]) -> usize {
     1 + mentions.iter().map(|m| m.len()).sum::<usize>() + mentions.len().saturating_sub(1)
 }
 
+/// fork: `limit` in characters, as `split_message` counts, that keeps every part of `content` within it on
+/// a server that counts UTF-16 units, as SoloCrew's does: most emoji take two.
+fn utf16_limit(content: &str, limit: usize) -> usize {
+    let wide = content.chars().filter(|c| c.len_utf16() == 2).count();
+    limit.saturating_sub(wide).max(limit / 2)
+}
+
 fn propagate_mentions_to_chunks(
     chunks: Vec<String>,
     mentions: &[String],
@@ -2387,6 +2398,18 @@ mod tests {
         drop(guard);
         tokio::task::yield_now().await;
         assert!(abort.is_finished());
+    }
+
+    /// GIVEN: a reply over the limit, full of emoji, which a server that counts UTF-16 units counts twice
+    /// THEN:  each part fits, and a reply without any fills the limit as before.
+    #[test]
+    fn parts_with_emoji_fit_a_server_that_counts_utf16() {
+        for text in ["😀".repeat(5000), "word 😀\n".repeat(1500)] {
+            let parts = format::split_message(&text, utf16_limit(&text, 4000));
+            assert!(parts.len() > 1);
+            assert!(parts.iter().all(|part| part.encode_utf16().count() <= 4000));
+        }
+        assert_eq!(utf16_limit(&"字".repeat(5000), 4000), 4000);
     }
 
     #[test]
