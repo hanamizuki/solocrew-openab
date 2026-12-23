@@ -60,7 +60,7 @@ fn resolve_streaming(platform: &str, adapter_prefers_streaming: bool) -> bool {
 /// Heads the answer of a session that couldn't be resumed.
 const RESET_NOTICE: &str = "⚠️ _Session expired, starting fresh..._\n\n";
 
-/// fork: what an agent answers to a bot's message that needs no answer (`[discord] owner_bots`).
+/// fork: what an agent answers to a message that needs no answer, a bot's or one for another bot (`[discord] owner_bots`).
 pub(crate) const NO_REPLY: &str = "[[no_reply:true]]";
 
 /// Parse `[[key:value]]` directives from the beginning of agent output.
@@ -809,6 +809,7 @@ impl AdapterRouter {
         let keep_full_text = streaming || self.reactions_config.narration_display;
         let native = adapter.uses_native_streaming(other_bot_present);
         let to = asking_bot(adapter.platform(), recipient.as_ref());
+        let may_go_unanswered = !to.is_empty() || crate::owner_bots::may_go_unanswered(&content_blocks);
         let assistant_status = adapter.uses_assistant_status();
         // Platforms that render Markdown tables natively (e.g. Slack Block Kit
         // `markdown` blocks / `markdown_text` stream chunks) skip the
@@ -1272,8 +1273,8 @@ impl AdapterRouter {
                     // drop) so a leading [[reply_to:...]] survives the narration
                     // it was emitted alongside.
                     // fork: what a bot said may need no answer: then nothing is posted, nor what it took to see that. A
-                    // person always gets one.
-                    let unanswered = !to.is_empty()
+                    // person always gets one, but where the agent was told that their message may be for another bot.
+                    let unanswered = may_go_unanswered
                         && response_error.is_none()
                         && select_delivery_text(&text_buf, answer_start, false).trim_start_matches(RESET_NOTICE).trim() == NO_REPLY;
                     let (directives, text_buf) =
@@ -1391,7 +1392,12 @@ impl AdapterRouter {
                             }
                         }
                     } else if let Some(msg) = placeholder_msg {
-                        if let Some(ref reply_id) = directives.reply_to {
+                        if unanswered {
+                            // fork: what it showed while it wrote, on the way to seeing that it isn't asked.
+                            if let Err(e) = adapter.delete_message(&msg).await {
+                                tracing::warn!(error = ?e, platform = %thread_channel.platform, message_id = %msg.message_id, "delete placeholder of an unanswered message failed");
+                            }
+                        } else if let Some(ref reply_id) = directives.reply_to {
                             // reply_to directive: send reply first, then delete placeholder.
                             // Only delete if send succeeds — preserves placeholder on failure.
                             let mut send_ok = false;
