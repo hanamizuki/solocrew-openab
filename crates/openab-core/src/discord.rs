@@ -788,6 +788,14 @@ impl Handler {
                     .any(|r| self.allowed_role_ids.contains(&r.get())))
     }
 
+    /// fork: with `owner_bots`, whether a person's message names another bot: mentions it, or answers its message, its ping
+    /// off or on. A webhook has nobody to hear the answer.
+    fn names_another_bot(&self, msg: &Message, bot_id: UserId) -> bool {
+        let answered = msg.referenced_message.as_deref().filter(|original| original.webhook_id.is_none());
+        let mut named = msg.mentions.iter().chain(answered.map(|original| &original.author));
+        self.owner_bots.is_some() && !msg.author.bot && named.any(|user| user.bot && user.id != bot_id)
+    }
+
     /// fork: whether something says it comes from a server the bot doesn't work in (`allowed_guilds`).
     fn is_elsewhere(&self, guild: Option<GuildId>) -> bool {
         guild.is_some() && !works_in(&self.allowed_guilds, guild)
@@ -1099,6 +1107,12 @@ impl EventHandler for Handler {
         // home channel that bypasses `allow_dm`.
         let in_home = msg.guild_id.is_some()
             && in_home_channel(channel_id, structural_parent_id, &self.home_channels);
+
+        // fork: what a person says to another bot there is that one's to answer, as OpenClaw's `ignoreOtherMentions` has it.
+        if in_home && !is_mentioned && self.names_another_bot(&msg, bot_id) {
+            tracing::debug!(channel_id = %msg.channel_id, "home channel message said to another bot, ignoring");
+            return;
+        }
 
         // Check if message is in an ambient context (resolved early so bot
         // messages destined for ambient can bypass discord-level bot gating).
@@ -4824,6 +4838,52 @@ done"#;
             assert!(!mentioned(&with, 19, "2"));
             assert!(!mentioned(&with, 21, "1"));
             assert!(!mentioned(&handler(dir.path()), 19, "1"));
+        }
+
+        /// fork: with `owner_bots`, what a person says to another bot where this one needs no mention is that one's.
+        #[tokio::test]
+        async fn a_message_can_be_for_another_bot() {
+            let dir = tempfile::tempdir().unwrap();
+            let owner_bots = crate::owner_bots::OwnerBots::new(HashSet::from([7]), HashSet::new(), false);
+            let with = Handler { owner_bots: Some(owner_bots), ..handler(dir.path()) };
+            let user = |id: &str, bot: bool| serde_json::json!({"id": id, "username": "u", "discriminator": "0001", "avatar": null, "bot": bot});
+            // This one is 1, another 2; 7 and 8 are people.
+            let said = |by: serde_json::Value, mentions: serde_json::Value| {
+                serde_json::json!({
+                    "id": "9", "channel_id": "500", "type": 0, "content": "shorter", "author": by,
+                    "timestamp": "2026-01-01T00:00:00Z", "edited_timestamp": null, "tts": false,
+                    "mention_everyone": false, "mentions": mentions, "mention_roles": [],
+                    "attachments": [], "embeds": [], "pinned": false
+                })
+            };
+            let names = |handler: &Handler, msg: &serde_json::Value| handler.names_another_bot(&serde_json::from_value(msg.clone()).unwrap(), UserId::new(1));
+            let hers = |mentions| said(user("7", false), mentions);
+            let answers = |original: serde_json::Value| {
+                let mut msg = hers(serde_json::json!([]));
+                msg["type"] = 19.into();
+                msg["referenced_message"] = original;
+                msg
+            };
+            let nobody = || serde_json::json!([]);
+            let mut hook = said(user("5", true), nobody());
+            hook["webhook_id"] = "5".into();
+            let cases = [
+                ("nobody", hers(nobody()), false),
+                ("another bot", hers(serde_json::json!([user("2", true)])), true),
+                ("a person and another bot", hers(serde_json::json!([user("8", false), user("2", true)])), true),
+                ("a person", hers(serde_json::json!([user("8", false)])), false),
+                ("this one", hers(serde_json::json!([user("1", true)])), false),
+                ("an answer to another bot, its ping off", answers(said(user("2", true), nobody())), true),
+                ("an answer to this one", answers(said(user("1", true), nobody())), false),
+                ("an answer to a person", answers(said(user("8", false), nobody())), false),
+                ("an answer to a webhook, which nobody is behind", answers(hook), false),
+                ("another bot's own words", said(user("3", true), serde_json::json!([user("2", true)])), false),
+            ];
+            for (what, msg, expected) in &cases {
+                assert_eq!(names(&with, msg), *expected, "{what}");
+                // OpenAB as it comes.
+                assert!(!names(&handler(dir.path()), msg), "{what}");
+            }
         }
 
         #[tokio::test]
