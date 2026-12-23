@@ -1,8 +1,8 @@
-use crate::acp::connection::{AcpConnection, SessionActivity};
+use crate::acp::connection::{verify_config_option_applied, AcpConnection, SessionActivity};
 use crate::acp::protocol::ConfigOption;
 use crate::config::AgentConfig;
 use anyhow::{anyhow, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
@@ -65,6 +65,8 @@ pub struct SessionPool {
     default_config_options: HashMap<String, String>,
     /// Fail session creation when a default config option is not applied.
     strict_default_config_options: bool,
+    /// fork: `[pool] session_options`.
+    session_options: BTreeMap<String, String>,
     #[cfg(feature = "acp-mcp")]
     session_registrar: Option<Arc<dyn crate::acp_mcp::SessionTokenRegistrar>>,
     #[cfg(feature = "acp-mcp")]
@@ -197,6 +199,24 @@ fn purge_session_entries(state: &mut PoolState, key: &str) {
 fn purge_for_reset(state: &mut PoolState, key: &str) {
     purge_session_entries(state, key);
     state.session_workdirs.remove(key);
+}
+
+/// fork: gives a conversation that just began, or was resumed, the `[pool] session_options` it isn't on, in their IDs'
+/// order. Stops at one the agent doesn't take: those after it were chosen to go with it, as an effort with its model.
+async fn apply_session_options(conn: &mut AcpConnection, options: &BTreeMap<String, String>) {
+    for (config_id, value) in options {
+        let offered = conn.config_options.iter().any(|o| &o.id == config_id);
+        if !offered || verify_config_option_applied(&conn.config_options, config_id, value).is_ok() {
+            continue;
+        }
+        let refused = match conn.set_config_option_reported(config_id, value).await {
+            Ok(reported) if verify_config_option_applied(&reported, config_id, value).is_ok() => continue,
+            Ok(_) => "it reports another value".to_string(),
+            Err(e) => e.to_string(),
+        };
+        warn!(config_id, value, refused, "the agent didn't take a session option");
+        break;
+    }
 }
 
 /// Escalating kill for a hung agent's process group: wait 10s after the
@@ -337,6 +357,7 @@ impl SessionPool {
             meta_path,
             default_config_options,
             strict_default_config_options: false,
+            session_options: BTreeMap::new(),
             #[cfg(feature = "acp-mcp")]
             session_registrar: None,
             #[cfg(feature = "acp-mcp")]
@@ -348,6 +369,12 @@ impl SessionPool {
     /// (`[pool] strict_default_config_options`). Default: off.
     pub fn with_strict_default_config_options(mut self, strict: bool) -> Self {
         self.strict_default_config_options = strict;
+        self
+    }
+
+    /// fork: the options every conversation has (`[pool] session_options`). Default: none.
+    pub fn with_session_options(mut self, options: BTreeMap<String, String>) -> Self {
+        self.session_options = options;
         self
     }
 
@@ -694,6 +721,9 @@ impl SessionPool {
                 new_conn.session_reset = true;
             }
         }
+
+        // fork: also of a resumed one, which some agents go on with by their own defaults.
+        apply_session_options(&mut new_conn, &self.session_options).await;
 
         let cancel_handle = new_conn.cancel_handle();
         let activity_handle = new_conn.activity_handle();
@@ -1863,6 +1893,87 @@ done"#;
         let meta = serde_json::json!({"roots": ["/r"]});
         assert_eq!(resumed_session(Some(meta)).await, "s-0");
         assert_eq!(resumed_session(None).await, "s-1");
+    }
+
+    /// fork: a pool over an agent that begins and resumes every conversation on its own model (`own`, shown as `Own`) and
+    /// effort, as Antigravity does, refuses the model `gone`, says yes to `kept` and keeps its own, and writes what it is
+    /// asked to `asked`.
+    fn options_pool(dir: &std::path::Path, options: &[(&str, &str)]) -> SessionPool {
+        let script = r#"model=own effort=medium
+say() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
+has() { printf '"configOptions":[{"type":"select","id":"model","name":"Model","currentValue":"%s","options":[{"value":"own","name":"Own"}]},{"type":"select","id":"reasoning_effort","name":"Effort","currentValue":"%s","options":[]}]' "$model" "$effort"; }
+of() { printf %s "$l" | sed "s/.*\"$1\":\"\([^\"]*\)\".*/\1/"; }
+while IFS= read -r l; do
+id=$(printf %s "$l" | sed 's/.*"id":\([0-9]*\).*/\1/')
+case "$l" in
+*'"method":"initialize"'*) say '"result":{"agentInfo":{"name":"mock"},"agentCapabilities":{"loadSession":true}}';;
+*'"method":"session/new"'*) echo new >> "$ASKED"; say "\"result\":{\"sessionId\":\"s-1\",$(has)}";;
+*'"method":"session/load"'*) echo "load $(of sessionId)" >> "$ASKED"; say "\"result\":{$(has)}";;
+*'"method":"session/set_config_option"'*) v=$(of value); echo "$(of configId)=$v" >> "$ASKED"
+  case "$v $(of configId)" in
+  gone*) say '"error":{"code":-32602,"message":"Invalid params"}'; continue;;
+  kept*) ;;
+  *' model') model=$v;;
+  *) effort=$v;;
+  esac
+  say "\"result\":{$(has)}";;
+*'"method":"session/prompt"'*) echo prompt >> "$ASKED"; say '"result":{"stopReason":"end_turn"}';;
+esac
+done"#;
+        let asked = dir.join("asked").display().to_string();
+        let agent = AgentConfig {
+            command: "sh".into(),
+            args: mock_agent::args(script.to_string()),
+            working_dir: "/tmp".into(),
+            env: HashMap::from([("ASKED".to_string(), asked)]),
+            ..Default::default()
+        };
+        let options = options.iter().map(|(id, value)| (id.to_string(), value.to_string()));
+        SessionPool::new_in(agent, 4, 60, HashMap::new(), dir.to_path_buf())
+            .with_session_options(options.collect())
+    }
+
+    /// fork: what the agent in `dir` was asked since this was last called.
+    fn asked(dir: &std::path::Path) -> Vec<String> {
+        let log = dir.join("asked");
+        let lines = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(log);
+        lines.lines().map(String::from).collect()
+    }
+
+    #[tokio::test]
+    async fn session_options_are_given_as_a_conversation_begins_and_as_it_is_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        // The effort second, whatever order they are given in: it has to be one of that model's.
+        let begun = options_pool(dir.path(), &[("reasoning_effort", "high"), ("model", "big")]);
+        assert!(begun.get_or_create("t", None).await.unwrap());
+        assert_eq!(asked(dir.path()), ["new", "model=big", "reasoning_effort=high"]);
+        begun.shutdown().await;
+        // Resumed on the agent's own ones, and given only what it has otherwise.
+        let resumed = options_pool(dir.path(), &[("reasoning_effort", "medium"), ("model", "small")]);
+        assert!(!resumed.get_or_create("t", None).await.unwrap());
+        assert_eq!(asked(dir.path()), ["load s-1", "model=small"]);
+        resumed.shutdown().await;
+        // Its own model, by the name it shows for it, is what it is on.
+        let own = options_pool(dir.path(), &[("model", "Own")]);
+        assert!(!own.get_or_create("t", None).await.unwrap());
+        assert_eq!(asked(dir.path()), ["load s-1"]);
+    }
+
+    #[tokio::test]
+    async fn a_session_option_the_agent_does_not_take_is_never_a_prompt_and_leaves_out_those_after_it() {
+        // Refused, or answered with a yes while it keeps its own.
+        for model in ["gone", "kept"] {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = options_pool(dir.path(), &[("model", model), ("reasoning_effort", "high")]);
+            pool.get_or_create("t", None).await.unwrap();
+            assert_eq!(asked(dir.path()), ["new".to_string(), format!("model={model}")]);
+        }
+        // Nor is one it doesn't offer asked for, as a model without efforts.
+        let dir = tempfile::tempdir().unwrap();
+        let unknown = options_pool(dir.path(), &[("thought_level", "high")]);
+        unknown.get_or_create("t", None).await.unwrap();
+        assert_eq!(asked(dir.path()), ["new"]);
     }
 
     #[tokio::test]
