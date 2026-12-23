@@ -1396,7 +1396,11 @@ impl EventHandler for Handler {
         };
         if let Some(text) = typed(&msg) {
             let here = in_place_channel(msg.channel_id, thread_parent_id.clone());
-            if self.answers_command(&adapter, &here, &text).await {
+            let starts_thread = route == Route::NewThread;
+            if self
+                .answers_command(&adapter, &here, &text, starts_thread)
+                .await
+            {
                 return;
             }
         }
@@ -2162,6 +2166,10 @@ const TYPED_COMMAND_NOTICE: std::time::Duration = std::time::Duration::from_secs
 const TYPED_COMMAND_WAITS: &str =
     "⏳ This isn't done yet. If I'm working on something, it comes right after.";
 
+/// fork: what a typed command is answered with where each message gets a thread.
+const TYPED_COMMAND_IN_A_THREAD: &str =
+    "⚠️ Each conversation here has a thread of its own. Send this in the one it's for.";
+
 /// fork: whether a message is one of the bot's answers to a `/reset`
 /// (`Handler::reset`).
 fn is_reset_answer(msg: &Message, bot_id: UserId) -> bool {
@@ -2205,7 +2213,11 @@ fn typed_commands() -> Vec<CreateCommand> {
         command("models", "List the models it can use", "列出可以用的模型"),
         command("model", "The model it uses", "使用的模型").add_option(set),
         command("cancel", "Stop what it’s doing", "停下目前的工作"),
-        command("reset", "Clear this thread’s conversation", "清空這一串的對話"),
+        command(
+            "reset",
+            "Clear this thread’s conversation",
+            "清空這一串的對話",
+        ),
     ]
 }
 
@@ -2443,12 +2455,14 @@ impl Handler {
     }
 
     /// fork: carry out a command typed to the bot and answer it in `here`. False
-    /// for any other text, which is left alone.
+    /// for any other text, which is left alone. Where a message starts a thread
+    /// (`starts_thread`) there is no conversation to go for.
     async fn answers_command(
         &self,
         adapter: &Arc<dyn ChatAdapter>,
         here: &ChannelRef,
         text: &str,
+        starts_thread: bool,
     ) -> bool {
         let say = |text: String| async move {
             let limit = adapter.delivery_limit(&text).await;
@@ -2471,7 +2485,12 @@ impl Handler {
         let Some(answer) = answer else {
             return false;
         };
-        say(answer).await;
+        say(if starts_thread {
+            TYPED_COMMAND_IN_A_THREAD.to_string()
+        } else {
+            answer
+        })
+        .await;
         true
     }
 
@@ -4443,7 +4462,9 @@ done"#;
                 allowed_role_ids: HashSet::new(),
                 participated_threads: Default::default(),
                 multibot_threads: Default::default(),
-                multibot_cache: crate::multibot_cache::MultibotCache::load(dir.join("multibot.json")),
+                multibot_cache: crate::multibot_cache::MultibotCache::load(
+                    dir.join("multibot.json"),
+                ),
                 session_ttl: std::time::Duration::from_secs(60),
                 thread_history_messages: 0,
                 forum_guidelines: None,
@@ -4470,12 +4491,19 @@ done"#;
                     ["models", "List the models it can use", "列出可以用的模型"],
                     ["model", "The model it uses", "使用的模型"],
                     ["cancel", "Stop what it’s doing", "停下目前的工作"],
-                    ["reset", "Clear this thread’s conversation", "清空這一串的對話"],
+                    [
+                        "reset",
+                        "Clear this thread’s conversation",
+                        "清空這一串的對話"
+                    ],
                 ]
             );
             let set = &told[1]["options"][0];
             assert_eq!(says(set), ["set", "Switch model", "換模型"]);
-            assert_eq!((&set["type"], &set["options"][0]["required"]), (&1.into(), &true.into()));
+            assert_eq!(
+                (&set["type"], &set["options"][0]["required"]),
+                (&1.into(), &true.into())
+            );
             assert_eq!(set["options"][0]["name_localizations"]["zh-TW"], "模型");
         }
 
@@ -4497,7 +4525,9 @@ done"#;
                     "mention_everyone": false, "mentions": [], "mention_roles": [],
                     "attachments": [], "embeds": [], "pinned": false
                 });
-                json.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                json.as_object_mut()
+                    .unwrap()
+                    .extend(more.as_object().unwrap().clone());
                 serde_json::from_value(json).unwrap()
             };
             let none = || serde_json::json!({});
@@ -4518,9 +4548,8 @@ done"#;
                 "id": "1", "filename": "a.png", "size": 1, "url": "https://x.example/a.png",
                 "proxy_url": "https://x.example/a.png"
             }]});
-            let text = |text: &str, more, its_own| {
-                handler.typed_text(&message(text, more), bot, its_own)
-            };
+            let text =
+                |text: &str, more, its_own| handler.typed_text(&message(text, more), bot, its_own);
             let reset = Some("/reset".to_string());
             // Where the bot is spoken to without an @mention, and where it isn't.
             assert_eq!(text("/reset", none(), true), reset);
@@ -4533,11 +4562,17 @@ done"#;
             // Someone else's, another bot's, a thread's new name, one with more.
             assert_eq!(text("<@1> /reset", user("8", false), true), None);
             assert_eq!(text("<@1> /reset", user("7", true), true), None);
-            assert_eq!(text("<@1> /reset", serde_json::json!({"type": 4}), true), None);
+            assert_eq!(
+                text("<@1> /reset", serde_json::json!({"type": 4}), true),
+                None
+            );
             assert_eq!(text("<@1> /reset", file, true), None);
             let edited = serde_json::json!({"edited_timestamp": "2026-01-01T00:01:00Z"});
             assert_eq!(text("/reset", edited, true), None);
-            assert_eq!(text("<@1> /model list\nand say which is best", none(), true), None);
+            assert_eq!(
+                text("<@1> /model list\nand say which is best", none(), true),
+                None
+            );
         }
 
         #[tokio::test]
@@ -4559,20 +4594,38 @@ done"#;
             }
             let pool = handler.router.pool();
             pool.get_or_create("discord:500", None).await.unwrap();
-            assert!(answer("/models").await.unwrap().contains("1. Model A ✅\n  2. Model B"));
-            for (text, now) in [("/model set 2", "✅ Switched to **Model B**"), ("/cancel", "🛑 Cancel signal sent.")] {
+            assert!(answer("/models")
+                .await
+                .unwrap()
+                .contains("1. Model A ✅\n  2. Model B"));
+            for (text, now) in [
+                ("/model set 2", "✅ Switched to **Model B**"),
+                ("/cancel", "🛑 Cancel signal sent."),
+            ] {
                 assert_eq!(answer(text).await.unwrap(), now);
             }
-            assert!(answer("/model list").await.unwrap().contains("2. Model B ✅"));
+            assert!(answer("/model list")
+                .await
+                .unwrap()
+                .contains("2. Model B ✅"));
             // The CLI's own, and words, go to it as before.
-            for text in ["/compact", "/reset now", "what does /reset do", "<@7> /reset", ""] {
+            for text in [
+                "/compact",
+                "/reset now",
+                "what does /reset do",
+                "<@7> /reset",
+                "",
+            ] {
                 assert_eq!(answer(text).await, None, "{text}");
             }
             assert!(pool.has_active_session("discord:500").await);
             let reset = answer("/reset").await.unwrap();
             assert!(reset.starts_with("🔄 Session reset."));
             assert!(is_reset(1, &reset) && !is_reset(2, &reset) && !is_reset(1, "/reset"));
-            assert!(is_reset(1, "🔄 Dropped 2 buffered message(s). No active session to reset."));
+            assert!(is_reset(
+                1,
+                "🔄 Dropped 2 buffered message(s). No active session to reset."
+            ));
             assert!(!is_reset(1, "🔄 Dropped two old dependencies."));
             assert!(!pool.has_active_session("discord:500").await);
         }
@@ -5619,7 +5672,10 @@ done"#;
         };
         assert!(given("/reset").contains("a new plan") && !given("/reset").contains("old plan"));
         assert!(given("on it").contains("a new plan") && !given("on it").contains("/reset"));
-        assert!(history_text(Ok(vec![history_message(1, "Sam", false, "a plan")]), false).contains("a plan"));
+        assert!(
+            history_text(Ok(vec![history_message(1, "Sam", false, "a plan")]), false)
+                .contains("a plan")
+        );
     }
 
     #[test]
