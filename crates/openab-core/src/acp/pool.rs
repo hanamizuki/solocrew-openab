@@ -305,7 +305,7 @@ impl SessionPool {
     }
 
     /// [`Self::new`] with the `thread_map.json` / `session_meta.json` directory given explicitly.
-    fn new_in(
+    pub(crate) fn new_in(
         config: AgentConfig,
         max_sessions: usize,
         hung_threshold_secs: u64,

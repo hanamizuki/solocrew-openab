@@ -1383,12 +1383,25 @@ impl EventHandler for Handler {
 
         let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
 
+        // fork: one of the commands registered as typed ones, answered where it was sent.
+        let addressed = is_mentioned || is_dm || in_home;
+        if takes_typed_commands(&ctx.http) && addressed && !msg.author.bot {
+            if let Some(answer) = self.typed_command(&prompt, msg.channel_id).await {
+                let here = in_place_channel(msg.channel_id, thread_parent_id);
+                if let Err(e) = adapter.send_message(&here, &answer).await {
+                    tracing::warn!(error = %e, "failed to answer a typed command");
+                }
+                return;
+            }
+        }
+
         // A message that starts a new session in a thread or forum post that existed
         // before it also gets the thread's earlier messages, in front of its own content.
         let thread_history = new_session_thread_history(
             &ctx.http,
             self.router.pool(),
             &msg,
+            bot_id,
             self.thread_history_messages,
             is_structural_thread,
             // The message a thread was started from lives in the parent channel: show it
@@ -2042,6 +2055,13 @@ impl EventHandler for Handler {
                 )),
         ];
 
+        // fork: those above are run from Discord's own menus.
+        let commands = if takes_typed_commands(&ctx.http) {
+            typed_commands()
+        } else {
+            commands
+        };
+
         // Register global commands only. Registering the same commands per-guild
         // makes Discord show duplicate slash commands in guild command pickers.
         if let Err(e) = Command::set_global_commands(&ctx.http, commands.clone()).await {
@@ -2125,6 +2145,62 @@ impl EventHandler for Handler {
 }
 
 // --- Slash command & interaction handlers ---
+
+/// fork: whether the commands are typed, as a message to the bot: on a
+/// Discord-compatible server (`[discord] base_url`), which has no menus to run
+/// them from.
+fn takes_typed_commands(http: &Http) -> bool {
+    http.proxy.is_some()
+}
+
+/// fork: the commands such a server is told of, for it to offer them: those that
+/// can be typed, but `/agents` and `/agent set`, as what a CLI calls its modes is
+/// mostly how much it may do unasked. A client shows a command by its
+/// description, in the reader's language.
+fn typed_commands() -> Vec<CreateCommand> {
+    let command = |name, says, in_chinese| {
+        CreateCommand::new(name)
+            .description(says)
+            .description_localized("zh-TW", in_chinese)
+    };
+    let set = CreateCommandOption::new(CommandOptionType::SubCommand, "set", "Switch model")
+        .description_localized("zh-TW", "換模型")
+        .add_sub_option(
+            CreateCommandOption::new(
+                CommandOptionType::String,
+                "model",
+                "Its name or its number in the list",
+            )
+            .name_localized("zh-TW", "模型")
+            .description_localized("zh-TW", "模型的名稱，或清單裡的號碼")
+            .required(true),
+        );
+    vec![
+        command("models", "List the models it can use", "列出可以用的模型"),
+        command("model", "The model it uses", "使用的模型").add_option(set),
+        command("cancel", "Stop what it’s doing", "停下目前的工作"),
+        command("reset", "Clear this thread’s conversation", "清空這一串的對話"),
+    ]
+}
+
+/// How both answers to `/reset` can be told again: with a session, and without.
+const SESSION_RESET: &str = "🔄 Session reset.";
+const NO_SESSION_TO_RESET: &str = "No active session to reset.";
+
+/// What `/reset` says: whether there was a session, and how many buffered
+/// messages it dropped.
+fn reset_answer(had_session: bool, dropped: usize) -> String {
+    match (had_session, dropped) {
+        (true, 0) => format!("{SESSION_RESET} Start a new conversation!"),
+        (true, n) => {
+            format!("{SESSION_RESET} Dropped {n} buffered message(s). Start a new conversation!")
+        }
+        (false, 0) => format!(
+            "⚠️ {NO_SESSION_TO_RESET} Start a conversation first by @mentioning the bot."
+        ),
+        (false, n) => format!("🔄 Dropped {n} buffered message(s). {NO_SESSION_TO_RESET}"),
+    }
+}
 
 fn config_category_label(category: &str) -> Option<&'static str> {
     match category {
@@ -2339,18 +2415,46 @@ impl Handler {
         }
     }
 
+    /// What a command typed to the bot did, or `None` for any other message.
+    async fn typed_command(&self, text: &str, channel_id: ChannelId) -> Option<String> {
+        match text {
+            "/cancel" => Some(self.cancel(channel_id).await),
+            "/reset" => Some(self.reset(channel_id).await),
+            _ => {
+                let key = format!("discord:{channel_id}");
+                crate::gateway::handle_config_command(text, &self.router, &key).await
+            }
+        }
+    }
+
+    /// Stop what the session of a thread or DM is doing, and say how that went.
+    async fn cancel(&self, channel_id: ChannelId) -> String {
+        let thread_key = format!("discord:{channel_id}");
+        match self.router.pool().cancel_session(&thread_key).await {
+            Ok(()) => "🛑 Cancel signal sent.".to_string(),
+            Err(e) => format!("⚠️ {e}"),
+        }
+    }
+
+    /// Clear every lane's buffer in a thread or DM and tear down the shared ACP
+    /// session, so the next message there starts a fresh conversation, and say
+    /// how that went.
+    async fn reset(&self, channel_id: ChannelId) -> String {
+        let session_key = format!("discord:{channel_id}");
+        let dropped = self
+            .dispatcher
+            .cancel_buffered_thread("discord", &channel_id.to_string());
+
+        let result = self.router.pool().reset_session(&session_key).await;
+        reset_answer(result.is_ok(), dropped)
+    }
+
     async fn handle_cancel_command(
         &self,
         ctx: &Context,
         cmd: &serenity::model::application::CommandInteraction,
     ) {
-        let thread_key = format!("discord:{}", cmd.channel_id.get());
-        let result = self.router.pool().cancel_session(&thread_key).await;
-
-        let msg = match result {
-            Ok(()) => "🛑 Cancel signal sent.".to_string(),
-            Err(e) => format!("⚠️ {e}"),
-        };
+        let msg = self.cancel(cmd.channel_id).await;
 
         let response = CreateInteractionResponse::Message(
             CreateInteractionResponseMessage::new()
@@ -2402,28 +2506,7 @@ impl Handler {
         ctx: &Context,
         cmd: &serenity::model::application::CommandInteraction,
     ) {
-        // /reset clears every lane's buffer in this thread and tears down the shared
-        // ACP session — the next message in the thread starts a fresh conversation.
-        let session_key = format!("discord:{}", cmd.channel_id.get());
-        let dropped = self
-            .dispatcher
-            .cancel_buffered_thread("discord", &cmd.channel_id.get().to_string());
-
-        let result = self.router.pool().reset_session(&session_key).await;
-
-        let msg = match result {
-            Ok(()) if dropped > 0 => {
-                format!("🔄 Session reset. Dropped {dropped} buffered message(s). Start a new conversation!")
-            }
-            Ok(()) => "🔄 Session reset. Start a new conversation!".to_string(),
-            Err(_) if dropped > 0 => {
-                format!("🔄 Dropped {dropped} buffered message(s). No active session to reset.")
-            }
-            Err(_) => {
-                "⚠️ No active session to reset. Start a conversation first by @mentioning the bot."
-                    .to_string()
-            }
-        };
+        let msg = self.reset(cmd.channel_id).await;
 
         let response = CreateInteractionResponse::Message(
             CreateInteractionResponseMessage::new()
@@ -3493,6 +3576,7 @@ async fn new_session_thread_history(
     http: &Http,
     pool: &crate::acp::SessionPool,
     msg: &Message,
+    bot_id: UserId,
     limit: u8,
     in_existing_thread: bool,
     starter_allowed: bool,
@@ -3517,8 +3601,22 @@ async fn new_session_thread_history(
     let read = msg
         .channel_id
         .messages(http, GetMessages::new().before(msg.id).limit(limit))
-        .await;
+        .await
+        .map(|messages| since_reset(messages, bot_id));
     thread_history_block(msg.channel_id, read, starter_allowed)
+}
+
+/// fork: of a thread's messages (newest first), those since the bot last answered
+/// a `/reset` there, which would forget nothing if the next session were told it
+/// all again. Only a typed one is answered in the thread for all to see.
+fn since_reset(mut messages: Vec<Message>, bot_id: UserId) -> Vec<Message> {
+    let is_answer = |m: &Message| {
+        m.author.id == bot_id
+            && (m.content.starts_with(SESSION_RESET) || m.content.contains(NO_SESSION_TO_RESET))
+    };
+    let since = messages.iter().position(is_answer);
+    messages.truncate(since.unwrap_or(messages.len()));
+    messages
 }
 
 /// Whether a message gets the thread history block: the key is on, the message was
@@ -4214,6 +4312,133 @@ mod tests {
         let guard = adapter.start_typing(&thread);
         assert!(guard.is_some());
         drop(guard);
+    }
+
+    // --- fork: commands typed to the bot on a Discord-compatible server ---
+
+    mod typed {
+        use super::*;
+        use crate::acp::SessionPool;
+
+        const CHANNEL: ChannelId = ChannelId::new(500);
+
+        /// A CLI with two models, that says which one it is on once it is switched.
+        const CLI: &str = r#"while IFS= read -r l; do
+id=$(printf '%s' "$l" | sed 's/.*"id":\([0-9]*\).*/\1/')
+on() { printf '"configOptions":[{"id":"m","name":"Model","category":"model","type":"select","currentValue":"%s","options":[{"value":"a","name":"Model A"},{"value":"b","name":"Model B"}]}]' "$1"; }
+case "$l" in
+*'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"agentInfo":{"name":"mock"},"agentCapabilities":{}}}';;
+*'"method":"session/new"'*) echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"s-1",'"$(on a)"'}}';;
+*'"value":"b"'*) echo '{"jsonrpc":"2.0","id":'"$id"',"result":{'"$(on b)"'}}';;
+esac
+done"#;
+
+        /// A handler that runs that CLI, with its files in `dir`.
+        fn handler(dir: &std::path::Path) -> Handler {
+            let agent = crate::config::AgentConfig {
+                command: "sh".into(),
+                args: vec!["-c".into(), CLI.into()],
+                working_dir: "/tmp".into(),
+                ..Default::default()
+            };
+            let pool = SessionPool::new_in(agent, 1, 60, HashMap::new(), dir.to_path_buf());
+            let router = Arc::new(AdapterRouter::new(
+                Arc::new(pool),
+                crate::config::ReactionsConfig::default(),
+                crate::markdown::TableMode::Off,
+                crate::config::default_prompt_hard_timeout_secs(),
+                crate::config::default_liveness_check_secs(),
+                HashMap::new(),
+                dir.to_path_buf(),
+            ));
+            Handler {
+                dispatcher: Arc::new(crate::dispatch::Dispatcher::with_idle_timeout(
+                    router.clone(),
+                    10,
+                    24_000,
+                    crate::dispatch::BatchGrouping::Thread,
+                    std::time::Duration::from_secs(60),
+                )),
+                router,
+                allow_all_channels: true,
+                allow_all_users: true,
+                allowed_channels: HashSet::new(),
+                allowed_users: HashSet::new(),
+                home_channels: HashSet::new(),
+                home_reply: HomeReply::default(),
+                member_thread_channels: HashSet::new(),
+                new_thread_channels: HashSet::new(),
+                thread_membership: Default::default(),
+                stt_config: SttConfig::default(),
+                adapter: OnceLock::new(),
+                #[cfg(feature = "filestore")]
+                filestore: None,
+                allow_bot_messages: AllowBots::Off,
+                trusted_bot_ids: HashSet::new(),
+                allow_user_messages: AllowUsers::Mentions,
+                allowed_role_ids: HashSet::new(),
+                participated_threads: Default::default(),
+                multibot_threads: Default::default(),
+                multibot_cache: crate::multibot_cache::MultibotCache::load(dir.join("multibot.json")),
+                session_ttl: std::time::Duration::from_secs(60),
+                thread_history_messages: 0,
+                forum_guidelines: None,
+                max_bot_turns: 1,
+                bot_turns: tokio::sync::Mutex::new(BotTurnTracker::new(1)),
+                allow_dm: true,
+                ambient: None,
+                reminder_store: ReminderStore::load(dir.join("reminders.json")),
+                scheduled_ids: Default::default(),
+            }
+        }
+
+        #[test]
+        fn the_server_is_told_of_the_ones_to_offer() {
+            let told = serde_json::to_value(super::super::typed_commands()).unwrap();
+            let told: Vec<_> = told.as_array().unwrap().iter().collect();
+            let says = |of: &serde_json::Value| {
+                let chinese = &of["description_localizations"]["zh-TW"];
+                [&of["name"], &of["description"], chinese].map(|v| v.as_str().unwrap().to_string())
+            };
+            assert_eq!(
+                told.iter().map(|c| says(c)).collect::<Vec<_>>(),
+                [
+                    ["models", "List the models it can use", "列出可以用的模型"],
+                    ["model", "The model it uses", "使用的模型"],
+                    ["cancel", "Stop what it’s doing", "停下目前的工作"],
+                    ["reset", "Clear this thread’s conversation", "清空這一串的對話"],
+                ]
+            );
+            let set = &told[1]["options"][0];
+            assert_eq!(says(set), ["set", "Switch model", "換模型"]);
+            assert_eq!((&set["type"], &set["options"][0]["required"]), (&1.into(), &true.into()));
+            assert_eq!(set["options"][0]["name_localizations"]["zh-TW"], "模型");
+        }
+
+        #[tokio::test]
+        async fn one_is_answered_and_any_other_message_is_left() {
+            let dir = tempfile::tempdir().unwrap();
+            let handler = handler(dir.path());
+            let answer = |text: &'static str| handler.typed_command(text, CHANNEL);
+            // Before a conversation there is nothing to change, and nothing begins one.
+            for text in ["/models", "/model set 2", "/cancel", "/reset"] {
+                assert!(answer(text).await.unwrap().starts_with("⚠️"), "{text}");
+            }
+            let pool = handler.router.pool();
+            pool.get_or_create("discord:500", None).await.unwrap();
+            assert!(answer("/models").await.unwrap().contains("1. Model A ✅\n  2. Model B"));
+            for (text, now) in [("/model set 2", "✅ Switched to **Model B**"), ("/cancel", "🛑 Cancel signal sent.")] {
+                assert_eq!(answer(text).await.unwrap(), now);
+            }
+            assert!(answer("/model list").await.unwrap().contains("2. Model B ✅"));
+            // The CLI's own, and words, go to it as before.
+            for text in ["/compact", "/reset now", "what does /reset do", "<@7> /reset", ""] {
+                assert_eq!(answer(text).await, None, "{text}");
+            }
+            assert!(pool.has_active_session("discord:500").await);
+            assert!(answer("/reset").await.unwrap().starts_with("🔄 Session reset."));
+            assert!(!pool.has_active_session("discord:500").await);
+        }
     }
 
     // --- [discord] base_url: Http and gateway guard against a local stub server ---
@@ -5240,6 +5465,28 @@ mod tests {
         assert!(!text.contains("renamer") && !text.contains("alice"));
         // Nothing left to show: no block at all.
         assert!(thread_history_block(ChannelId::new(1), Ok(vec![renamed, stub]), true).is_none());
+    }
+
+    /// fork: what came before the bot's own answer to a typed /reset stays out.
+    #[test]
+    fn thread_history_begins_anew_once_the_bot_was_reset() {
+        let given = |answer: &str, bot: u64| {
+            let messages = vec![
+                history_message(13, "Sam", false, "a new plan"),
+                history_message(12, "helper", true, answer),
+                history_message(11, "Sam", false, "/reset"),
+                history_message(10, "Sam", false, "the old plan"),
+            ];
+            let text = history_text(Ok(since_reset(messages, UserId::new(bot))), false);
+            assert!(text.contains("a new plan"));
+            text.contains("the old plan")
+        };
+        for (session, dropped) in [(true, 0), (true, 2), (false, 2), (false, 0)] {
+            let answer = reset_answer(session, dropped);
+            assert!(!given(&answer, 1012), "{answer}");
+            assert!(given(&answer, 1), "another bot's: {answer}");
+        }
+        assert!(given("on it", 1012));
     }
 
     #[test]
