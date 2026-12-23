@@ -60,7 +60,7 @@ Post nothing, for a message of [the owner's other bots](discord.md#the-owners-ot
 [[no_reply:true]]
 ```
 
-It holds only for a bot's message, and only when nothing else is in the output: a person always gets an answer.
+It holds only for a bot's message, and only as the whole answer, after the last tool call: a person always gets one.
 
 ## Multi-Agent Use Case
 

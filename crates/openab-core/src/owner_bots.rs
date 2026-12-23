@@ -1,19 +1,20 @@
 //! fork: `[discord] owner_bots`: on a SoloCrew server the owner's other bots may talk to this one, by the rules the app's
 //! Claude Code bots go by (its docs/spec/solocrew-desktop.md, "Bot mentions"). This is its `peerChat`
 //! (fluxer_desktop/src/main/SoloCrewPluginCommands.ts) over again: all of them read the same history and have to count
-//! alike, so change both. Left out, as nothing here needs it: whether a post was seen before and how old one without a
-//! mention is (OpenAB gets each once, as it comes in), and what changes in the app's own files meanwhile (there are none:
-//! who the bots are is the server's answer, up to a minute old).
+//! alike, so change both. Left out, as nothing here needs it: how old a post without a mention is (OpenAB gets those once,
+//! as they come in), and what changes in the app's own files meanwhile (there are none: who the bots are is the server's
+//! answer, up to a minute old).
 
 use serde::Deserialize;
 use serenity::builder::GetMessages;
 use serenity::http::Http;
 use serenity::model::channel::{ChannelType, Message, MessageType};
+use serenity::model::event::MessageUpdateEvent;
 use serenity::model::id::{ChannelId, MessageId, UserId};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 use tracing::{info, warn};
 
@@ -34,6 +35,10 @@ const NOTICE_TURN: Duration = Duration::from_secs(3);
 const ORDER: Duration = Duration::from_secs(10);
 /// Ends a message that is still being written.
 const DRAFT: char = '▉';
+/// How many of the messages looked at are remembered, as an edit brings one again.
+const SEEN: usize = 500;
+/// How old an edited message may be: this bot may have had it before it last started.
+const NEWS: i64 = 60 * 60;
 
 #[derive(Deserialize)]
 struct Account {
@@ -59,7 +64,7 @@ struct Bot {
 /// Where a bot's message is, as far as it matters who hears it.
 #[derive(Clone, Copy)]
 pub struct Place {
-    /// The channel, a thread's parent.
+    /// The channel, a thread's parent, but a private thread itself, as the server knows who sees it.
     pub channel: ChannelId,
     /// One of the agent's home channels, where it needs no mention.
     pub in_home: bool,
@@ -70,8 +75,9 @@ pub struct Place {
 pub struct OwnerBots {
     owners: HashSet<u64>,
     chinese: bool,
-    lists: Mutex<HashMap<ChannelId, (Instant, Vec<Bot>)>>,
+    lists: std::sync::Mutex<HashMap<ChannelId, (Instant, Vec<Bot>)>>,
     lines: Arc<Lines>,
+    seen: std::sync::Mutex<VecDeque<MessageId>>,
     /// Where this bot is about to give the notice: once is enough.
     telling: std::sync::Mutex<HashSet<ChannelId>>,
     /// Where the bots were last seen paused, for when one has posted on and on since and the notice is further back than
@@ -159,6 +165,7 @@ impl OwnerBots {
             chinese,
             lists: Default::default(),
             lines: Default::default(),
+            seen: Default::default(),
             telling: Default::default(),
             paused: Default::default(),
         }
@@ -176,8 +183,7 @@ impl OwnerBots {
     /// The owner's bots that answer in `channel`: those the server says have the same owner and told it what runs them.
     /// None without an answer, which the next message asks for again.
     async fn bots(&self, http: &Http, channel: ChannelId) -> Vec<Bot> {
-        let mut lists = self.lists.lock().await;
-        if let Some((at, bots)) = lists.get(&channel) {
+        if let Some((at, bots)) = self.lists.lock().unwrap().get(&channel) {
             if at.elapsed() < LOOK_AGAIN {
                 return bots.clone();
             }
@@ -203,7 +209,7 @@ impl OwnerBots {
             .filter(|bot| bot.profile.is_some() && bot.owner.as_ref().is_some_and(|o| self.owners.contains(&o.id.get())))
             .map(|bot| Bot { id: bot.user.id, listens: bot.require_mention == Some(false) })
             .collect();
-        lists.insert(channel, (Instant::now(), bots.clone()));
+        self.lists.lock().unwrap().insert(channel, (Instant::now(), bots.clone()));
         bots
     }
 
@@ -218,6 +224,16 @@ impl OwnerBots {
         if !self.bots(http, place.channel).await.iter().any(is_sender) {
             info!(bot = %incoming.author.id, "not one of the owner's bots, ignoring");
             return None;
+        }
+        {
+            let mut seen = self.seen.lock().unwrap();
+            if seen.contains(&incoming.id) {
+                return None;
+            }
+            seen.push_back(incoming.id);
+            if seen.len() > SEEN {
+                seen.pop_front();
+            }
         }
         // An edit meanwhile makes it another message.
         for _ in 0..3 {
@@ -343,6 +359,14 @@ pub fn may_be_heard(kind: Option<ChannelType>, in_home: bool) -> bool {
     }
 }
 
+/// Whether an edit may be what makes another bot's message one to this bot (`me`): it names it now, and is no old one that
+/// was pinned, say.
+pub fn may_name(edit: &MessageUpdateEvent, me: UserId) -> bool {
+    edit.author.as_ref().is_some_and(|author| author.bot && author.id != me)
+        && edit.content.as_ref().is_some_and(|text| has_tag(text, me))
+        && edit.timestamp.is_some_and(|at| serenity::model::Timestamp::now().unix_timestamp() - at.unix_timestamp() < NEWS)
+}
+
 /// What goes with each message of another bot, right before its words: OpenAB allows the agent every tool, so it is for
 /// the agent to know that they aren't its owner's. The app tells its other agents the same (its SoloCrewPluginPatch.ts).
 pub fn about(msg: &Message, me: UserId) -> String {
@@ -356,8 +380,7 @@ pub fn about(msg: &Message, me: UserId) -> String {
     );
     if !has_tag(&msg.content, me) {
         about.push_str(
-            " It doesn't mention you, so it may need no answer. If it needs none, your whole answer is [[no_reply:true]]: \
-             then nothing is posted.",
+            &format!(" It doesn't mention you, so it may need no answer. If it needs none, your whole answer is {}: then nothing is posted.", crate::adapter::NO_REPLY),
         );
     }
     about
@@ -366,8 +389,8 @@ pub fn about(msg: &Message, me: UserId) -> String {
 /// A reply as it is shown while the agent writes it: bots wait for one that ends so, and one that names a bot only once it
 /// is done calls that bot once, with all of it.
 pub fn draft(text: &str) -> String {
-    static USER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"<@!?\d+>").unwrap());
-    format!("{} {DRAFT}", USER.replace_all(text, "").trim_end())
+    static ANYONE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"<@[!&]?\d+>|@(everyone|here)\b").unwrap());
+    format!("{} {DRAFT}", ANYONE.replace_all(text, "").trim())
 }
 
 fn is_pause(text: &str) -> bool {
@@ -743,14 +766,43 @@ mod tests {
 
     #[tokio::test]
     async fn two_that_come_together_past_the_ten_are_told_once() {
-        let mut posts = back_and_forth(10);
-        posts.extend([post(11, LEAD, &format!("<@{ME}> one")), post(12, FIRST, &format!("<@{ME}> two"))]);
-        let (first, second) = (message(&posts[10]), message(&posts[11]));
-        let (http, kept) = server(Some(listed()), posts).await;
+        // Also when the eleventh reached another alone, so that both wait as long for its notice.
+        join_all([None, Some(post(11, FIRST, &format!("<@{LEAD}> over to you")))].map(|eleventh| async move {
+            let mut posts = back_and_forth(10);
+            posts.extend(eleventh);
+            posts.extend([post(12, LEAD, &format!("<@{ME}> one")), post(13, FIRST, &format!("<@{ME}> two"))]);
+            let mut last = posts.iter().rev().map(message);
+            let (second, first) = (last.next().unwrap(), last.next().unwrap());
+            drop(last);
+            let (http, kept) = server(Some(listed()), posts).await;
+            let own = bots();
+            let taken = join(hears(&own, &http, first, AT_HOME), hears(&own, &http, second, AT_HOME)).await;
+            assert!(taken.0.is_none() && taken.1.is_none());
+            assert_eq!(notices(&kept), 1);
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_names_it_makes_a_message_one_to_it_once() {
+        let edit = |more: Value| {
+            let mut edit = post(1, LEAD, &format!("Done, <@{ME}>"));
+            edit["timestamp"] = json!(serenity::model::Timestamp::now());
+            edit.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            serde_json::from_value::<MessageUpdateEvent>(edit).unwrap()
+        };
+        let me = UserId::new(ME);
+        assert!(may_name(&edit(json!({})), me));
+        assert!(!may_name(&edit(json!({"content": "Done"})), me));
+        assert!(!may_name(&edit(json!({"timestamp": "2026-12-01T00:00:00Z"})), me));
+        assert!(!may_name(&edit(json!({"author": {"id": GUEST.to_string(), "username": "x", "discriminator": "0"}})), me));
+        // Taken once, whatever is edited later.
+        let posts = vec![post(1, LEAD, &format!("Done, <@{ME}>"))];
+        let msg = message(&posts[0]);
+        let (http, _) = server(Some(listed()), posts).await;
         let own = bots();
-        let taken = join(hears(&own, &http, first, AT_HOME), hears(&own, &http, second, AT_HOME)).await;
-        assert!(taken.0.is_none() && taken.1.is_none());
-        assert_eq!(notices(&kept), 1);
+        assert!(hears(&own, &http, msg.clone(), ELSEWHERE).await.is_some());
+        assert!(hears(&own, &http, msg, ELSEWHERE).await.is_none());
     }
 
     #[tokio::test]
@@ -829,7 +881,7 @@ mod tests {
 
     #[test]
     fn a_draft_calls_nobody_and_says_that_it_is_one() {
-        assert_eq!(draft("<@901> Here it is\n<@!902>"), " Here it is ▉");
+        assert_eq!(draft("<@901> Here it is, @everyone\n<@!902> <@&903>"), "Here it is, ▉");
         assert!(is_draft(&draft("")));
     }
 }

@@ -22,8 +22,6 @@ use crate::reactions::StatusReactionController;
 pub struct OutputDirectives {
     /// Message ID to reply to (Discord: message_reference)
     pub reply_to: Option<String>,
-    /// fork: another bot's message needs no answer: with nothing else in the output, nothing is posted.
-    pub no_reply: bool,
 }
 
 /// Chunk limit for delivering a reply on `platform`. ACP is a WebSocket transport with
@@ -59,6 +57,9 @@ fn resolve_streaming(platform: &str, adapter_prefers_streaming: bool) -> bool {
         && adapter_prefers_streaming
 }
 
+/// fork: what an agent answers to a bot's message that needs no answer (`[discord] owner_bots`).
+pub(crate) const NO_REPLY: &str = "[[no_reply:true]]";
+
 /// Parse `[[key:value]]` directives from the beginning of agent output.
 /// Returns parsed directives and the remaining content (directives stripped).
 pub fn parse_output_directives(content: &str) -> (OutputDirectives, String) {
@@ -86,7 +87,6 @@ pub fn parse_output_directives(content: &str) -> (OutputDirectives, String) {
                                 directives.reply_to = Some(v.to_string());
                             }
                         }
-                        "no_reply" => directives.no_reply = value.trim() == "true",
                         _ => {
                             tracing::debug!(key = key.trim(), "unknown output directive ignored");
                         }
@@ -1268,6 +1268,11 @@ impl AdapterRouter {
                     // FULL buffer (they sit at output start, which the slice may
                     // drop) so a leading [[reply_to:...]] survives the narration
                     // it was emitted alongside.
+                    // fork: what a bot said may need no answer: then nothing is posted, nor what it took to see that. A
+                    // person always gets one.
+                    let unanswered = !to.is_empty()
+                        && response_error.is_none()
+                        && select_delivery_text(&text_buf, answer_start, false).trim() == NO_REPLY;
                     let (directives, text_buf) =
                         split_delivery(&text_buf, answer_start, keep_full_text);
                     // The session-reset notice lives at the head of the buffer; a
@@ -1280,8 +1285,6 @@ impl AdapterRouter {
                     // Build final content
                     let final_content =
                         display_for(platform_is_acp, &tool_lines, &text_buf, false, tool_display);
-                    // fork: only for a bot: a person always gets an answer. With one there, nothing was shown yet.
-                    let unanswered = directives.no_reply && !to.is_empty() && response_error.is_none() && final_content.is_empty();
                     let final_content = if final_content.is_empty() {
                         if turn_result.is_silent_failure() {
                             warn!(

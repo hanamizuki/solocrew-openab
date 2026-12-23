@@ -25,7 +25,7 @@ use serenity::http::{Http, HttpBuilder, LightMethod, Request};
 use serenity::model::application::ButtonStyle;
 use serenity::model::application::{Command, CommandOptionType, ComponentInteractionDataKind, Interaction};
 use serenity::model::channel::{AutoArchiveDuration, Message, MessageType, Reaction, ReactionType};
-use serenity::model::event::ThreadMembersUpdateEvent;
+use serenity::model::event::{MessageUpdateEvent, ThreadMembersUpdateEvent};
 use serenity::model::gateway::Ready;
 use serenity::model::guild::ThreadMember;
 use serenity::model::id::{ChannelId, MessageId, UserId};
@@ -1247,10 +1247,11 @@ impl EventHandler for Handler {
                 if !crate::owner_bots::may_be_heard(kind, in_home) {
                     return;
                 }
+                let private = kind == Some(serenity::model::channel::ChannelType::PrivateThread);
                 let place = crate::owner_bots::Place {
-                    channel: structural_parent_id.map_or(msg.channel_id, ChannelId::new),
+                    channel: structural_parent_id.filter(|_| !private).map_or(msg.channel_id, ChannelId::new),
                     in_home,
-                    private: kind == Some(serenity::model::channel::ChannelType::PrivateThread),
+                    private,
                 };
                 let Some(on_its_way) = &on_its_way else { return };
                 match owner_bots.take(&ctx.http, msg, on_its_way, bot_id, place).await {
@@ -1808,6 +1809,18 @@ impl EventHandler for Handler {
             // fork: its author's next one goes in after it.
             drop(on_its_way);
         });
+    }
+
+    /// fork: another bot may name this one only as it finishes a message, or in one it corrects.
+    async fn message_update(&self, ctx: Context, _: Option<Message>, _: Option<Message>, edit: MessageUpdateEvent) {
+        let me = ctx.cache.current_user().id;
+        if self.owner_bots.is_none() || !crate::owner_bots::may_name(&edit, me) {
+            return;
+        }
+        if let Ok(mut msg) = ctx.http.get_message(edit.channel_id, edit.id).await {
+            msg.guild_id = edit.guild_id;
+            self.message(ctx, msg).await;
+        }
     }
 
     async fn reaction_add(&self, ctx: Context, reaction: Reaction) {

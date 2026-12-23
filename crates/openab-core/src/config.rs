@@ -2557,6 +2557,11 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
             !d.owner_bots || d.message_processing_mode == MessageProcessingMode::Message,
             "discord.owner_bots requires message_processing_mode = \"per-message\""
         );
+        let ambient = &config.ambient;
+        anyhow::ensure!(
+            !(d.owner_bots && ambient.enabled && ambient.discord.allow_bot_messages),
+            "discord.owner_bots requires ambient.discord.allow_bot_messages = false: ambient mode passes on what any bot says"
+        );
     }
     if let Some(ref s) = config.slack {
         anyhow::ensure!(
@@ -4197,6 +4202,10 @@ command = "echo"
         assert!(format!("{err:#}").contains("owner_bots requires message_processing_mode"));
         let one_by_one = toml.replace("per-thread", "per-message");
         assert!(parse_config(&one_by_one, "test").unwrap().discord.unwrap().owner_bots);
+        let ambient = format!("{one_by_one}\n[ambient]\nenabled = true\n");
+        let err = parse_config(&ambient, "test").unwrap_err();
+        assert!(format!("{err:#}").contains("owner_bots requires ambient.discord.allow_bot_messages"));
+        assert!(parse_config(&format!("{ambient}\n[ambient.discord]\nallow_bot_messages = false\n"), "test").is_ok());
         let unset = one_by_one.replace("owner_bots = true", "");
         assert!(!parse_config(&unset, "test").unwrap().discord.unwrap().owner_bots);
     }
