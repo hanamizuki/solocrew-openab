@@ -1720,7 +1720,7 @@ async fn main() -> anyhow::Result<()> {
         };
 
         let (owners, others) = (allowed_users.clone(), trusted_bot_ids.clone());
-        let chinese = discord_cfg.locale.starts_with("zh");
+        let chinese = discord_cfg.locale.to_ascii_lowercase().starts_with("zh");
         let handler = discord::Handler {
             router,
             allow_all_channels,

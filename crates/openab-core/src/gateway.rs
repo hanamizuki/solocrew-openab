@@ -444,9 +444,16 @@ async fn send_fire_and_forget(
 ///   /agent list       — numbered list of available agents
 ///   /agent set <name> — switch by exact name or number
 ///   /agents           — alias of /agent list
-///
-/// fork: `chinese` is the bot's own name where it answers in Chinese (`[discord] locale`).
 pub(crate) async fn handle_config_command(
+    trimmed: &str,
+    router: &AdapterRouter,
+    thread_key: &str,
+) -> Option<String> {
+    answer_config_command(trimmed, router, thread_key, None).await
+}
+
+/// fork: the same in Chinese (`[discord] locale`), where `chinese` is the bot's own name.
+pub(crate) async fn answer_config_command(
     trimmed: &str,
     router: &AdapterRouter,
     thread_key: &str,
@@ -1281,7 +1288,7 @@ pub async fn run_gateway_adapter(
                                     }
                                     {
                                         let thread_key = format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id));
-                                        if let Some(msg) = handle_config_command(trimmed, &router, &thread_key, None).await {
+                                        if let Some(msg) = handle_config_command(trimmed, &router, &thread_key).await {
                                             let _ = send_fire_and_forget(&slash_ws_tx, &channel, &msg).await;
                                             continue;
                                         }
@@ -1729,7 +1736,7 @@ pub async fn process_gateway_event(
     }
     {
         let thread_key = format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id));
-        if let Some(msg) = handle_config_command(trimmed, &ctx.router, &thread_key, None).await {
+        if let Some(msg) = handle_config_command(trimmed, &ctx.router, &thread_key).await {
             let _ = ctx.adapter.send_message(&channel, &msg).await;
             return Ok(false);
         }

@@ -853,6 +853,12 @@ impl SessionPool {
         f(&mut conn).await
     }
 
+    /// fork: whether a turn of the thread's session is under way.
+    pub async fn is_at_work(&self, thread_id: &str) -> bool {
+        let state = self.state.read().await;
+        state.activity.get(thread_id).is_some_and(|activity| activity.in_flight())
+    }
+
     /// Get cached configOptions for a session (e.g. available models).
     pub async fn get_config_options(&self, thread_id: &str) -> Vec<ConfigOption> {
         let state = self.state.read().await;

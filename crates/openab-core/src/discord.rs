@@ -1487,7 +1487,8 @@ impl EventHandler for Handler {
             let starts_thread = route == Route::NewThread;
             let bot = {
                 let me = ctx.cache.current_user();
-                me.global_name.as_ref().unwrap_or(&me.name).clone()
+                let shown = me.global_name.as_ref().filter(|name| !name.is_empty());
+                shown.unwrap_or(&me.name).clone()
             };
             if self
                 .answers_command(&adapter, &here, &text, starts_thread, &bot)
@@ -2332,7 +2333,7 @@ fn is_reset_answer(msg: &Message, bot_id: UserId) -> bool {
         && (said.starts_with("🔄 Session reset.")
             || said.starts_with("⚠️ No active session to reset.")
             || (said.starts_with("🔄 Dropped ") && said.ends_with(" No active session to reset."))
-            || said.starts_with("🔄 這裡的對話清空了，")
+            || (said.starts_with("🔄 這裡的對話清空了，") && said.ends_with("下一則訊息會從頭開始。"))
             || said == "⚠️ 這裡還沒有對話，不用清空。"
             || (said.starts_with("🔄 還在排隊的 ") && said.ends_with("這裡還沒有對話，不用清空。")))
 }
@@ -2666,7 +2667,7 @@ impl Handler {
             _ => {
                 let key = format!("discord:{channel_id}");
                 let chinese = self.chinese.then_some(bot);
-                crate::gateway::handle_config_command(text, &self.router, &key, chinese).await
+                crate::gateway::answer_config_command(text, &self.router, &key, chinese).await
             }
         }
     }
@@ -2674,9 +2675,11 @@ impl Handler {
     /// Stop what the session of a thread or DM is doing, and say how that went.
     async fn cancel(&self, channel_id: &str) -> String {
         let thread_key = format!("discord:{channel_id}");
+        let at_work = self.router.pool().is_at_work(&thread_key).await;
         match self.router.pool().cancel_session(&thread_key).await {
             // fork: in Chinese by `[discord] locale`. Without an I/O error, there is no session.
-            Ok(()) if self.chinese => "🛑 收到，目前的工作會停下來。".to_string(),
+            Ok(()) if self.chinese && at_work => "🛑 收到，目前的工作會停下來。".to_string(),
+            Ok(()) if self.chinese => "⚠️ 這裡沒有進行中的工作。".to_string(),
             Err(e) if self.chinese && !e.is::<std::io::Error>() => "⚠️ 這裡沒有進行中的工作。".to_string(),
             Ok(()) => "🛑 Cancel signal sent.".to_string(),
             Err(e) => format!("⚠️ {e}"),
@@ -4958,6 +4961,9 @@ done"#;
                 ("/model set 3", "⚠️ 沒有這個號碼，請用 1 到 2。"),
                 ("/model set opus", "Writer 的 /model 選單裡沒有 opus。"),
                 ("/model best", "看不懂「best」。傳 /model list 看清單，或傳 /model set 加號碼或名稱。"),
+                ("/cancel", "⚠️ 這裡沒有進行中的工作。"),
+            ];
+            let at_work = [
                 ("/cancel", "🛑 收到，目前的工作會停下來。"),
                 ("/reset", "🔄 這裡的對話清空了，下一則訊息會從頭開始。"),
             ];
@@ -4969,11 +4975,20 @@ done"#;
             pool.get_or_create("discord:500", None).await.unwrap();
             for (text, says) in after {
                 assert_eq!(handler.typed_command(text, "500", "Writer").await.as_deref(), Some(says), "{text}");
+                assert!(!is_reset(says), "{says}");
+            }
+            // The CLI never answers this, so the turn goes on.
+            pool.with_connection("discord:500", |c| Box::pin(async move { c.session_prompt(vec![]).await.map(drop) }))
+                .await
+                .unwrap();
+            for (text, says) in at_work {
+                assert_eq!(handler.typed_command(text, "500", "Writer").await.as_deref(), Some(says), "{text}");
                 assert_eq!(is_reset(says), text == "/reset", "{says}");
             }
             assert!(is_reset("🔄 這裡的對話清空了，還在排隊的 2 則訊息也取消了。下一則訊息會從頭開始。"));
             assert!(is_reset("🔄 還在排隊的 2 則訊息取消了。這裡還沒有對話，不用清空。"));
             assert!(!is_reset("🔄 還在排隊的 2 則訊息都看過了。"));
+            assert!(!is_reset("🔄 這裡的對話清空了，但測試帳號還留著紀錄。"));
         }
     }
 
