@@ -337,6 +337,15 @@ pub struct SenderContext {
     pub receiver_id: Option<String>,
 }
 
+/// fork: the mention that what goes wrong begins with when one of the owner's other bots asked, as it hears only what
+/// names it; empty for a person. On Discord alone `recipient` is such a bot's (`[discord] owner_bots`).
+pub(crate) fn asking_bot(platform: &str, recipient: Option<&(String, String)>) -> String {
+    match recipient {
+        Some((id, _)) if platform == "discord" => format!("<@{id}> "),
+        _ => String::new(),
+    }
+}
+
 // --- ChatAdapter trait ---
 
 /// Handle for a platform-native "agent is working" indicator (e.g. Discord's
@@ -788,6 +797,7 @@ impl AdapterRouter {
         // paths below; only the final-text selection uses `keep_full_text`.
         let keep_full_text = streaming || self.reactions_config.narration_display;
         let native = adapter.uses_native_streaming(other_bot_present);
+        let to = asking_bot(adapter.platform(), recipient.as_ref());
         let assistant_status = adapter.uses_assistant_status();
         // Platforms that render Markdown tables natively (e.g. Slack Block Kit
         // `markdown` blocks / `markdown_text` stream chunks) skip the
@@ -1272,9 +1282,9 @@ impl AdapterRouter {
                                 "agent returned empty turn (0 output tokens) — likely provider/model/auth failure"
                             );
                         }
-                        classify_empty_turn(response_error.as_deref(), &turn_result)
+                        format!("{to}{}", classify_empty_turn(response_error.as_deref(), &turn_result))
                     } else if let Some(err) = response_error {
-                        format!("⚠️ {err}\n\n{final_content}")
+                        format!("{to}⚠️ {err}\n\n{final_content}")
                     } else {
                         final_content
                     };

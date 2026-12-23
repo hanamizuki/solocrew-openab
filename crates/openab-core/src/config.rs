@@ -574,6 +574,13 @@ pub struct DiscordConfig {
     /// changed. Default: false.
     #[serde(default)]
     pub forum_guidelines: bool,
+    /// fork: on a SoloCrew server, the owner's other bots may talk to this one, by the rules its Claude Code bots go by
+    /// (`owner_bots`). `allow_bot_messages`, `trusted_bot_ids` and `max_bot_turns` don't apply then. Default: false.
+    #[serde(default)]
+    pub owner_bots: bool,
+    /// fork: the language of what the bot says by itself, such as `zh-TW`; English for any but Chinese.
+    #[serde(default)]
+    pub locale: String,
     /// Message dispatch mode. Default: per-message (v0.8.2-beta.1 behaviour).
     #[serde(default)]
     pub message_processing_mode: MessageProcessingMode,

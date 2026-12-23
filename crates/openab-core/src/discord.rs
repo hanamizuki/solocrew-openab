@@ -114,7 +114,7 @@ const BASE_URL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// reached directly, never through a system proxy (`HTTP_PROXY`,
 /// `HTTPS_PROXY`, `ALL_PROXY`): the proxy would carry its plaintext, bot
 /// token included, off this machine.
-fn base_url_client(base_url: &str) -> reqwest::Client {
+pub(crate) fn base_url_client(base_url: &str) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .redirect(reqwest::redirect::Policy::none())
@@ -737,6 +737,8 @@ pub struct Handler {
     /// The post guidelines sessions in forum posts are told
     /// (`[discord] forum_guidelines`); `None` when that is off.
     pub forum_guidelines: Option<ForumGuidelines>,
+    /// fork: the owner's other bots, when they may talk to this one (`[discord] owner_bots`).
+    pub owner_bots: Option<crate::owner_bots::OwnerBots>,
     /// Configurable soft limit on bot turns per thread (reset by human message).
     pub max_bot_turns: u32,
     /// Per-thread bot turn tracker. Both counters reset on human msg.
@@ -863,7 +865,8 @@ impl EventHandler for Handler {
         // (including own) count toward the per-thread limit. This means
         // soft_limit=20 = 20 total bot messages in the thread (~10 per bot
         // in a two-bot ping-pong). (#483)
-        {
+        // fork: with `owner_bots`, turns are counted in the server's history instead.
+        if self.owner_bots.is_none() {
             let thread_key = msg.channel_id.to_string();
             let mut tracker = self.bot_turns.lock().await;
             if msg.author.bot {
@@ -979,7 +982,12 @@ impl EventHandler for Handler {
         // Early-gating optimization for bot messages to avoid unnecessary
         // async/HTTP thread detection calls when ambient mode is inactive and
         // the bot would gate it out anyway. (#1197 regression safety)
-        if msg.author.bot && !is_mentioned && self.ambient.is_none() {
+        // fork: with `owner_bots`, what the owner's other bots say goes by rules of its own, below.
+        let from_bot = msg.author.bot && self.owner_bots.is_some();
+        if from_bot && msg.webhook_id.is_some() {
+            return;
+        }
+        if msg.author.bot && !from_bot && !is_mentioned && self.ambient.is_none() {
             match self.allow_bot_messages {
                 AllowBots::Off | AllowBots::Mentions => return,
                 AllowBots::All => {} // fall through — still needs thread detection for normal dispatch
@@ -990,12 +998,14 @@ impl EventHandler for Handler {
         // non-allowed channels. Moved before bot gating so ambient context
         // can be resolved early — bot messages in ambient contexts must bypass
         // discord-level bot gating (#1197).
+        let mut kind = None; // fork
         let (in_thread, bot_owns_thread, thread_parent_id, is_dm, is_structural_thread, structural_parent_id) = match msg
             .channel_id
             .to_channel(&ctx.http)
             .await
         {
             Ok(serenity::model::channel::Channel::Guild(gc)) => {
+                kind = Some(gc.kind);
                 let parent = gc.parent_id.map(|id| id.get().to_string());
                 let has_thread_metadata = gc.thread_metadata.is_some();
                 let parent_u64 = gc.parent_id.map(|id| id.get());
@@ -1120,7 +1130,7 @@ impl EventHandler for Handler {
         // Bot message gating (from upstream #321)
         // NOTE: Bot messages in ambient contexts are handled above and never
         // reach here (unless they @mention this bot).
-        if msg.author.bot {
+        if msg.author.bot && !from_bot {
             // Trusted bot admission override: when a bot listed in `trusted_bot_ids`
             // explicitly @mentions this bot, bypass the entire `allow_bot_messages`
             // mode check. This treats the trusted bot's @mention identically to a
@@ -1215,6 +1225,21 @@ impl EventHandler for Handler {
         if !is_dm && !in_allowed_channel && !in_thread && !in_ambient_context {
             return;
         }
+
+        // fork: one the owner's other bot said to this one is answered as one that mentions it.
+        let (msg, is_mentioned, on_its_way) = match &self.owner_bots {
+            Some(owner_bots) if from_bot => {
+                if !crate::owner_bots::may_be_heard(kind, in_home) {
+                    return;
+                }
+                let place = structural_parent_id.map_or(msg.channel_id, ChannelId::new);
+                match owner_bots.take(&ctx.http, msg, bot_id, place, in_home).await {
+                    Some((msg, on_its_way)) => (msg, true, Some(on_its_way)),
+                    None => return,
+                }
+            }
+            _ => (msg, is_mentioned, None),
+        };
 
         // --- Ambient Mode routing ---
         // Route to ambient when the message belongs to an ambient context:
@@ -1613,6 +1638,13 @@ impl EventHandler for Handler {
             }
         }
 
+        // fork: right before what a bot says, what its word is worth: a conversation begun before is told it as well.
+        if from_bot {
+            extra_blocks.push(ContentBlock::Text {
+                text: crate::owner_bots::about(msg.author.id),
+            });
+        }
+
         // In front of everything else, including a voice transcript, which the loop above
         // inserts at index 0.
         if let Some(block) = thread_history {
@@ -1703,6 +1735,7 @@ impl EventHandler for Handler {
 
             let sender_id = sender.sender_id.clone();
             let sender_name = sender.sender_name.clone();
+            let is_bot = sender.is_bot;
 
             // Shared ingress trust gate (L3 identity). Redundant-but-matching with
             // Discord's own user check that already ran pre-dispatch, so it cannot
@@ -1744,7 +1777,8 @@ impl EventHandler for Handler {
                 arrived_at: std::time::Instant::now(),
                 estimated_tokens,
                 other_bot_present: other_bot_present_flag,
-                recipient: None, // Slack-only (assistant mode); N/A for Discord
+                // fork: a bot hears only what names it, so what goes wrong has to as well.
+                recipient: is_bot.then(|| (sender_id, String::new())),
             };
             if let Err(e) = dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -1752,6 +1786,8 @@ impl EventHandler for Handler {
             {
                 error!("dispatcher submit error: {e}");
             }
+            // fork: its author's next one goes in after it.
+            drop(on_its_way);
         });
     }
 
@@ -4468,6 +4504,7 @@ done"#;
                 session_ttl: std::time::Duration::from_secs(60),
                 thread_history_messages: 0,
                 forum_guidelines: None,
+                owner_bots: None,
                 max_bot_turns: 1,
                 bot_turns: tokio::sync::Mutex::new(BotTurnTracker::new(1)),
                 allow_dm: true,

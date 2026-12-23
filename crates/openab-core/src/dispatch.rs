@@ -649,6 +649,8 @@ async fn dispatch_batch(
     // batch attributes to the most recent sender; None for non-Slack/bot turns.
     let recipient: Option<(String, String)> = batch.last().and_then(|m| m.recipient.clone());
 
+    let to = crate::adapter::asking_bot(adapter.platform(), recipient.as_ref());
+
     // Anchor reactions on the last message in the batch (before consuming).
     let trigger_msg = batch.last().unwrap().trigger_msg.clone();
     let dispatch_channel = ChannelRef {
@@ -674,8 +676,10 @@ async fn dispatch_batch(
     //   4. Only strip prompt and apply title/workspace if created_now == true
     //   5. If created_now == false, the [[...]] text is preserved verbatim
     let mut batch = batch;
+    // fork: where the agent works and what a thread is called are for people to say: from a bot they are words.
     let parse_result = batch
         .first()
+        .filter(|_| to.is_empty())
         .map(|first_msg| crate::directives::parse_directives(&first_msg.prompt));
 
     // Tentatively resolve [[ws:...]] — if resolution fails and the session turns out to
@@ -703,7 +707,7 @@ async fn dispatch_batch(
         Err(e) => {
             let user_msg = format_user_error(&e.to_string());
             let _ = adapter
-                .send_message(&dispatch_channel, &format!("⚠️ {user_msg}"))
+                .send_message(&dispatch_channel, &format!("{to}⚠️ {user_msg}"))
                 .await;
             error!("pool error in dispatch_batch: {e}");
             return;
@@ -804,7 +808,7 @@ async fn dispatch_batch(
 
     if let Err(ref e) = result {
         let _ = adapter
-            .send_message(&dispatch_channel, &format!("⚠️ {e}"))
+            .send_message(&dispatch_channel, &format!("{to}⚠️ {e}"))
             .await;
     }
 
