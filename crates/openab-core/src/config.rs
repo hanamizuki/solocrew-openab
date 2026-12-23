@@ -582,6 +582,10 @@ pub struct DiscordConfig {
     /// fork: the language of what the bot says by itself, such as `zh-TW`; English for any but Chinese.
     #[serde(default)]
     pub locale: String,
+    /// Tell the agent which message a reply answers: its ID, its author and how it begins.
+    /// Default: false (opt-in), as that may be a message the bot itself ignored.
+    #[serde(default)]
+    pub reply_context: bool,
     /// Message dispatch mode. Default: per-message (v0.8.2-beta.1 behaviour).
     #[serde(default)]
     pub message_processing_mode: MessageProcessingMode,

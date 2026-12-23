@@ -208,6 +208,28 @@ To help the LLM know who each UID refers to, provide a UID→name mapping via sy
 
 ---
 
+### Replies
+
+Words like "not this one" say little without the message they answer. To have a reply tell the agent which one that is:
+
+```toml
+[discord]
+reply_context = true   # default: false
+```
+
+`<sender_context>` then has these beside the sender's fields:
+
+| Field | Meaning |
+|---|---|
+| `in_reply_to` | ID of the message it answers. |
+| `in_reply_to_user` | Username of its author, or `you` for the bot's own. |
+| `in_reply_to_user_id` | ID of its author; `receiver_id` for the bot's own. |
+| `in_reply_to_text` | How it begins: up to 200 characters on one line, or `(attachment)` for one that has only files. |
+
+That message may be from someone the bot doesn't answer, such as another bot. Of one that was deleted since, there is only the ID. Messages the bot reads in [ambient mode](ambient.md) have none of these.
+
+---
+
 ## Thread Behavior
 
 When you @mention the bot in a channel, it creates a **thread** from your message and responds there. After that:
