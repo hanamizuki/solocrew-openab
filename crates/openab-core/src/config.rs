@@ -1733,6 +1733,8 @@ struct AgentConfigRaw {
     inherit_env: Vec<String>,
     session_new_meta: Option<serde_json::Value>,
     session_load_meta: Option<serde_json::Value>,
+    #[serde(default)]
+    system_prompt: String,
 }
 
 impl Default for AgentConfigRaw {
@@ -1745,6 +1747,7 @@ impl Default for AgentConfigRaw {
             inherit_env: Vec::new(),
             session_new_meta: None,
             session_load_meta: None,
+            system_prompt: String::new(),
         }
     }
 }
@@ -1766,6 +1769,9 @@ pub struct AgentConfig {
     /// `_meta` settings anew when a session is resumed. Default: none, whatever
     /// `session_new_meta` is.
     pub session_load_meta: Option<serde_json::Value>,
+    /// fork: text the agent adds to its own system prompt, for one that takes ACP's `systemPrompt` with `session/new` and
+    /// `session/load`. Default: empty, and nothing is sent.
+    pub system_prompt: String,
 }
 
 /// True when `meta` (the `[agent].session_new_meta` table) switches on Kiro
@@ -1787,6 +1793,7 @@ impl Default for AgentConfig {
             command_explicit: false,
             session_new_meta: None,
             session_load_meta: None,
+            system_prompt: String::new(),
         }
     }
 }
@@ -1825,6 +1832,7 @@ impl<'de> serde::Deserialize<'de> for AgentConfig {
             command_explicit: cmd_explicit,
             session_new_meta: raw.session_new_meta,
             session_load_meta: raw.session_load_meta,
+            system_prompt: raw.system_prompt,
         })
     }
 }
@@ -2488,6 +2496,7 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
                 command_explicit: true, // synthesized counts as explicit
                 session_new_meta: config.agent.session_new_meta.clone(),
                 session_load_meta: config.agent.session_load_meta.clone(),
+                system_prompt: config.agent.system_prompt.clone(),
             };
         }
     }
