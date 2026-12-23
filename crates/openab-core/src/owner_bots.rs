@@ -834,7 +834,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn what_one_bot_posts_reaches_the_agent_in_order_past_one_unfinished_and_one_taken_back() {
+    async fn what_one_bot_posts_reaches_the_agent_in_order_past_one_unfinished_and_as_it_is_by_then() {
         let posts = vec![post(1, LEAD, "Working on it ▉"), post(2, LEAD, "two"), post(3, LEAD, "three"), post(4, LEAD, "four")];
         let all: Vec<Message> = posts.iter().map(message).collect();
         let (http, kept) = server(Some(listed()), posts).await;
@@ -853,13 +853,14 @@ mod tests {
         let back = async {
             sleep(Duration::from_secs(4)).await;
             kept.lock().unwrap().remove(1);
+            kept.lock().unwrap()[2]["content"] = json!("four, corrected");
             sleep(Duration::from_secs(10)).await;
         };
         tokio::select! {
             _ = join_all(handled) => panic!("the first is never finished"),
             () = back => {}
         }
-        assert_eq!(*order.lock().unwrap(), ["three", "four"]);
+        assert_eq!(*order.lock().unwrap(), ["three", "four, corrected"]);
     }
 
     #[test]
