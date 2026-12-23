@@ -574,6 +574,14 @@ pub struct DiscordConfig {
     /// changed. Default: false.
     #[serde(default)]
     pub forum_guidelines: bool,
+    /// fork: on a SoloCrew server, the owner's other bots may talk to this one, by the rules its Claude Code bots go by
+    /// (`owner_bots`). `allow_bot_messages` and `max_bot_turns` don't apply then, and `trusted_bot_ids` names more of the
+    /// owner's bots. Default: false.
+    #[serde(default)]
+    pub owner_bots: bool,
+    /// fork: the language of what the bot says by itself, such as `zh-TW`; English for any but Chinese.
+    #[serde(default)]
+    pub locale: String,
     /// Message dispatch mode. Default: per-message (v0.8.2-beta.1 behaviour).
     #[serde(default)]
     pub message_processing_mode: MessageProcessingMode,
@@ -2545,6 +2553,16 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
                 || d.message_processing_mode == MessageProcessingMode::Message,
             "discord.thread_history_messages requires message_processing_mode = \"per-message\""
         );
+        // A batch can hold what a person and several bots said, which each go by rules of their own.
+        anyhow::ensure!(
+            !d.owner_bots || d.message_processing_mode == MessageProcessingMode::Message,
+            "discord.owner_bots requires message_processing_mode = \"per-message\""
+        );
+        let ambient = &config.ambient;
+        anyhow::ensure!(
+            !(d.owner_bots && ambient.enabled && ambient.discord.allow_bot_messages),
+            "discord.owner_bots requires ambient.discord.allow_bot_messages = false: ambient mode passes on what any bot says"
+        );
     }
     if let Some(ref s) = config.slack {
         anyhow::ensure!(
@@ -4168,6 +4186,29 @@ command = "echo"
     fn thread_history_messages_defaults_to_off() {
         let cfg = parse_config(MINIMAL_TOML, "test").unwrap();
         assert_eq!(cfg.discord.unwrap().thread_history_messages, 0);
+    }
+
+    #[test]
+    fn owner_bots_are_off_by_default_and_take_no_batches() {
+        let toml = r#"
+[discord]
+bot_token = "t"
+owner_bots = true
+message_processing_mode = "per-thread"
+
+[agent]
+command = "echo"
+"#;
+        let err = parse_config(toml, "test").unwrap_err();
+        assert!(format!("{err:#}").contains("owner_bots requires message_processing_mode"));
+        let one_by_one = toml.replace("per-thread", "per-message");
+        assert!(parse_config(&one_by_one, "test").unwrap().discord.unwrap().owner_bots);
+        let ambient = format!("{one_by_one}\n[ambient]\nenabled = true\n");
+        let err = parse_config(&ambient, "test").unwrap_err();
+        assert!(format!("{err:#}").contains("owner_bots requires ambient.discord.allow_bot_messages"));
+        assert!(parse_config(&format!("{ambient}\n[ambient.discord]\nallow_bot_messages = false\n"), "test").is_ok());
+        let unset = one_by_one.replace("owner_bots = true", "");
+        assert!(!parse_config(&unset, "test").unwrap().discord.unwrap().owner_bots);
     }
 
     #[test]

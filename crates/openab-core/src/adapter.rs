@@ -57,6 +57,12 @@ fn resolve_streaming(platform: &str, adapter_prefers_streaming: bool) -> bool {
         && adapter_prefers_streaming
 }
 
+/// Heads the answer of a session that couldn't be resumed.
+const RESET_NOTICE: &str = "⚠️ _Session expired, starting fresh..._\n\n";
+
+/// fork: what an agent answers to a bot's message that needs no answer (`[discord] owner_bots`).
+pub(crate) const NO_REPLY: &str = "[[no_reply:true]]";
+
 /// Parse `[[key:value]]` directives from the beginning of agent output.
 /// Returns parsed directives and the remaining content (directives stripped).
 pub fn parse_output_directives(content: &str) -> (OutputDirectives, String) {
@@ -337,6 +343,15 @@ pub struct SenderContext {
     pub receiver_id: Option<String>,
 }
 
+/// fork: the mention that what goes wrong begins with when one of the owner's other bots asked, as it hears only what
+/// names it; empty for a person. On Discord alone `recipient` is such a bot's (`[discord] owner_bots`).
+pub(crate) fn asking_bot(platform: &str, recipient: Option<&(String, String)>) -> String {
+    match recipient {
+        Some((id, _)) if platform == "discord" => format!("<@{id}> "),
+        _ => String::new(),
+    }
+}
+
 // --- ChatAdapter trait ---
 
 /// Handle for a platform-native "agent is working" indicator (e.g. Discord's
@@ -487,6 +502,11 @@ pub trait ChatAdapter: Send + Sync + 'static {
     /// not be detected until the next message. This is acceptable: the first
     /// response may stream, but subsequent ones will correctly use send-once.
     fn use_streaming(&self, other_bot_present: bool) -> bool;
+
+    /// fork: a reply as it is shown while the agent still writes it.
+    fn draft(&self, text: String) -> String {
+        text
+    }
 
     /// Whether to send the "…" placeholder message before streaming starts.
     /// Default: true. Platforms using drafts (e.g. Telegram Rich Messages) can
@@ -788,6 +808,7 @@ impl AdapterRouter {
         // paths below; only the final-text selection uses `keep_full_text`.
         let keep_full_text = streaming || self.reactions_config.narration_display;
         let native = adapter.uses_native_streaming(other_bot_present);
+        let to = asking_bot(adapter.platform(), recipient.as_ref());
         let assistant_status = adapter.uses_assistant_status();
         // Platforms that render Markdown tables natively (e.g. Slack Block Kit
         // `markdown` blocks / `markdown_text` stream chunks) skip the
@@ -848,7 +869,7 @@ impl AdapterRouter {
                     let mut answer_start = 0usize;
 
                     if reset {
-                        text_buf.push_str("⚠️ _Session expired, starting fresh..._\n\n");
+                        text_buf.push_str(RESET_NOTICE);
                     }
 
                     // Native streaming: defer stream_begin until first Text event
@@ -1250,6 +1271,11 @@ impl AdapterRouter {
                     // FULL buffer (they sit at output start, which the slice may
                     // drop) so a leading [[reply_to:...]] survives the narration
                     // it was emitted alongside.
+                    // fork: what a bot said may need no answer: then nothing is posted, nor what it took to see that. A
+                    // person always gets one.
+                    let unanswered = !to.is_empty()
+                        && response_error.is_none()
+                        && select_delivery_text(&text_buf, answer_start, false).trim_start_matches(RESET_NOTICE).trim() == NO_REPLY;
                     let (directives, text_buf) =
                         split_delivery(&text_buf, answer_start, keep_full_text);
                     // The session-reset notice lives at the head of the buffer; a
@@ -1272,15 +1298,17 @@ impl AdapterRouter {
                                 "agent returned empty turn (0 output tokens) — likely provider/model/auth failure"
                             );
                         }
-                        classify_empty_turn(response_error.as_deref(), &turn_result)
+                        format!("{to}{}", classify_empty_turn(response_error.as_deref(), &turn_result))
                     } else if let Some(err) = response_error {
-                        format!("⚠️ {err}\n\n{final_content}")
+                        format!("{to}⚠️ {err}\n\n{final_content}")
                     } else {
                         final_content
                     };
 
                     let final_content = markdown::convert_tables(&final_content, table_mode);
-                    let chunks = if adapter.platform() == "discord" {
+                    let chunks = if unanswered {
+                        Vec::new()
+                    } else if adapter.platform() == "discord" {
                         let mentions = extract_mentions(&final_content);
                         let message_limit = adapter.delivery_limit(&final_content).await;
                         let chunks = format::split_message(
@@ -1650,7 +1678,7 @@ async fn publish_stream_update(
         if let Some(slot) = slot {
             if slot.lock().unwrap().is_none() {
                 match adapter
-                    .send_message(channel, &stream_display(&content, limit))
+                    .send_message(channel, &adapter.draft(stream_display(&content, limit)))
                     .await
                 {
                     Ok(msg) => {
@@ -1700,7 +1728,7 @@ fn spawn_lazy_cosmetic_edit_loop(
                 if content != last && !content.is_empty() {
                     let existing = slot.lock().unwrap().clone();
                     if let Some(msg) = existing {
-                        let display = stream_display(&content, limit);
+                        let display = edit_adapter.draft(stream_display(&content, limit));
                         match edit_adapter.edit_message(&msg, &display).await {
                             Ok(_) => {
                                 consecutive_failures = 0;
@@ -2162,6 +2190,15 @@ mod tests {
             parent_id: None,
             origin_event_id: None,
         }
+    }
+
+    /// fork: what goes wrong names the bot that asked, on Discord alone: elsewhere a recipient is a person.
+    #[test]
+    fn what_goes_wrong_names_the_bot_that_asked() {
+        let who = ("901".to_string(), String::new());
+        assert_eq!(asking_bot("discord", Some(&who)), "<@901> ");
+        assert_eq!(asking_bot("discord", None), "");
+        assert_eq!(asking_bot("slack", Some(&who)), "");
     }
 
     #[test]

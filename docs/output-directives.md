@@ -52,6 +52,16 @@ Here is my reply to that specific message.
 }
 ```
 
+### `no_reply`
+
+Post nothing, for a message of [the owner's other bots](discord.md#the-owners-other-bots) that needs no answer:
+
+```
+[[no_reply:true]]
+```
+
+It holds only for a bot's message, and only as the whole answer, after the last tool call: a person always gets one.
+
 ## Multi-Agent Use Case
 
 In a thread with multiple bots, agents can reply to each other's messages:

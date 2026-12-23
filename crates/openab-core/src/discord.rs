@@ -25,7 +25,7 @@ use serenity::http::{Http, HttpBuilder, LightMethod, Request};
 use serenity::model::application::ButtonStyle;
 use serenity::model::application::{Command, CommandOptionType, ComponentInteractionDataKind, Interaction};
 use serenity::model::channel::{AutoArchiveDuration, Message, MessageType, Reaction, ReactionType};
-use serenity::model::event::ThreadMembersUpdateEvent;
+use serenity::model::event::{MessageUpdateEvent, ThreadMembersUpdateEvent};
 use serenity::model::gateway::Ready;
 use serenity::model::guild::ThreadMember;
 use serenity::model::id::{ChannelId, MessageId, UserId};
@@ -114,7 +114,7 @@ const BASE_URL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// reached directly, never through a system proxy (`HTTP_PROXY`,
 /// `HTTPS_PROXY`, `ALL_PROXY`): the proxy would carry its plaintext, bot
 /// token included, off this machine.
-fn base_url_client(base_url: &str) -> reqwest::Client {
+pub(crate) fn base_url_client(base_url: &str) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .redirect(reqwest::redirect::Policy::none())
@@ -286,11 +286,13 @@ fn site_message_limit(site: &serde_json::Value) -> Option<usize> {
 
 pub struct DiscordAdapter {
     http: Arc<Http>,
+    /// fork: other bots read what it posts (`[discord] owner_bots`).
+    owner_bots: bool,
 }
 
 impl DiscordAdapter {
     pub fn new(http: Arc<Http>) -> Self {
-        Self { http }
+        Self { http, owner_bots: false }
     }
 
     /// Resolve the effective Discord channel ID from a ChannelRef.
@@ -403,6 +405,13 @@ impl ChatAdapter for DiscordAdapter {
 
     fn use_streaming(&self, other_bot_present: bool) -> bool {
         !other_bot_present
+    }
+
+    fn draft(&self, text: String) -> String {
+        match self.owner_bots {
+            true => crate::owner_bots::draft(&text),
+            false => text,
+        }
     }
 
     /// Native Discord typing status (`POST /channels/{id}/typing`), refreshed
@@ -737,6 +746,8 @@ pub struct Handler {
     /// The post guidelines sessions in forum posts are told
     /// (`[discord] forum_guidelines`); `None` when that is off.
     pub forum_guidelines: Option<ForumGuidelines>,
+    /// fork: the owner's other bots, when they may talk to this one (`[discord] owner_bots`).
+    pub owner_bots: Option<crate::owner_bots::OwnerBots>,
     /// Configurable soft limit on bot turns per thread (reset by human message).
     pub max_bot_turns: u32,
     /// Per-thread bot turn tracker. Both counters reset on human msg.
@@ -847,6 +858,12 @@ impl EventHandler for Handler {
     async fn message(&self, ctx: Context, msg: Message) {
         let bot_id = ctx.cache.current_user().id;
 
+        // fork: in line as it comes in, before anything is awaited: its author's later ones go to the agent after it.
+        let on_its_way = match &self.owner_bots {
+            Some(owner_bots) if msg.author.bot && msg.author.id != bot_id => Some(owner_bots.arrives(&msg)),
+            _ => None,
+        };
+
         // Early multibot detection: cache that another bot is present.
         // Runs before self-check and bot gating so we always detect other bots. (#481)
         if msg.author.bot && msg.author.id != bot_id {
@@ -863,7 +880,8 @@ impl EventHandler for Handler {
         // (including own) count toward the per-thread limit. This means
         // soft_limit=20 = 20 total bot messages in the thread (~10 per bot
         // in a two-bot ping-pong). (#483)
-        {
+        // fork: with `owner_bots`, turns are counted in the server's history instead.
+        if self.owner_bots.is_none() {
             let thread_key = msg.channel_id.to_string();
             let mut tracker = self.bot_turns.lock().await;
             if msg.author.bot {
@@ -967,7 +985,7 @@ impl EventHandler for Handler {
 
         let adapter = self
             .adapter
-            .get_or_init(|| Arc::new(DiscordAdapter::new(ctx.http.clone())))
+            .get_or_init(|| Arc::new(DiscordAdapter { http: ctx.http.clone(), owner_bots: self.owner_bots.is_some() }))
             .clone();
 
         let channel_id = msg.channel_id.get();
@@ -979,7 +997,12 @@ impl EventHandler for Handler {
         // Early-gating optimization for bot messages to avoid unnecessary
         // async/HTTP thread detection calls when ambient mode is inactive and
         // the bot would gate it out anyway. (#1197 regression safety)
-        if msg.author.bot && !is_mentioned && self.ambient.is_none() {
+        // fork: with `owner_bots`, what the owner's other bots say goes by rules of its own, below.
+        let from_bot = msg.author.bot && self.owner_bots.is_some();
+        if from_bot && msg.webhook_id.is_some() {
+            return;
+        }
+        if msg.author.bot && !from_bot && !is_mentioned && self.ambient.is_none() {
             match self.allow_bot_messages {
                 AllowBots::Off | AllowBots::Mentions => return,
                 AllowBots::All => {} // fall through — still needs thread detection for normal dispatch
@@ -990,12 +1013,14 @@ impl EventHandler for Handler {
         // non-allowed channels. Moved before bot gating so ambient context
         // can be resolved early — bot messages in ambient contexts must bypass
         // discord-level bot gating (#1197).
+        let mut kind = None; // fork
         let (in_thread, bot_owns_thread, thread_parent_id, is_dm, is_structural_thread, structural_parent_id) = match msg
             .channel_id
             .to_channel(&ctx.http)
             .await
         {
             Ok(serenity::model::channel::Channel::Guild(gc)) => {
+                kind = Some(gc.kind);
                 let parent = gc.parent_id.map(|id| id.get().to_string());
                 let has_thread_metadata = gc.thread_metadata.is_some();
                 let parent_u64 = gc.parent_id.map(|id| id.get());
@@ -1120,7 +1145,7 @@ impl EventHandler for Handler {
         // Bot message gating (from upstream #321)
         // NOTE: Bot messages in ambient contexts are handled above and never
         // reach here (unless they @mention this bot).
-        if msg.author.bot {
+        if msg.author.bot && !from_bot {
             // Trusted bot admission override: when a bot listed in `trusted_bot_ids`
             // explicitly @mentions this bot, bypass the entire `allow_bot_messages`
             // mode check. This treats the trusted bot's @mention identically to a
@@ -1215,6 +1240,27 @@ impl EventHandler for Handler {
         if !is_dm && !in_allowed_channel && !in_thread && !in_ambient_context {
             return;
         }
+
+        // fork: one the owner's other bot said to this one is answered as one that mentions it.
+        let (msg, is_mentioned) = match &self.owner_bots {
+            Some(owner_bots) if from_bot => {
+                if !crate::owner_bots::may_be_heard(kind, in_home) {
+                    return;
+                }
+                let private = kind == Some(serenity::model::channel::ChannelType::PrivateThread);
+                let place = crate::owner_bots::Place {
+                    channel: structural_parent_id.filter(|_| !private).map_or(msg.channel_id, ChannelId::new),
+                    in_home,
+                    private,
+                };
+                let Some(on_its_way) = &on_its_way else { return };
+                match owner_bots.take(&ctx.http, msg, on_its_way, bot_id, place).await {
+                    Some(msg) => (msg, true),
+                    None => return,
+                }
+            }
+            _ => (msg, is_mentioned),
+        };
 
         // --- Ambient Mode routing ---
         // Route to ambient when the message belongs to an ambient context:
@@ -1613,6 +1659,13 @@ impl EventHandler for Handler {
             }
         }
 
+        // fork: right before what a bot says, what its word is worth: a conversation begun before is told it as well.
+        if from_bot {
+            extra_blocks.push(ContentBlock::Text {
+                text: crate::owner_bots::about(&msg, bot_id),
+            });
+        }
+
         // In front of everything else, including a voice transcript, which the loop above
         // inserts at index 0.
         if let Some(block) = thread_history {
@@ -1744,7 +1797,8 @@ impl EventHandler for Handler {
                 arrived_at: std::time::Instant::now(),
                 estimated_tokens,
                 other_bot_present: other_bot_present_flag,
-                recipient: None, // Slack-only (assistant mode); N/A for Discord
+                // fork: a bot hears only what names it, so what goes wrong has to as well.
+                recipient: from_bot.then(|| (sender_id, String::new())),
             };
             if let Err(e) = dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -1752,7 +1806,21 @@ impl EventHandler for Handler {
             {
                 error!("dispatcher submit error: {e}");
             }
+            // fork: its author's next one goes in after it.
+            drop(on_its_way);
         });
+    }
+
+    /// fork: another bot may name this one only as it finishes a message, or in one it corrects.
+    async fn message_update(&self, ctx: Context, _: Option<Message>, _: Option<Message>, edit: MessageUpdateEvent) {
+        let me = ctx.cache.current_user().id;
+        if self.owner_bots.is_none() || !crate::owner_bots::may_name(&edit, me) {
+            return;
+        }
+        if let Ok(mut msg) = ctx.http.get_message(edit.channel_id, edit.id).await {
+            msg.guild_id = edit.guild_id;
+            self.message(ctx, msg).await;
+        }
     }
 
     async fn reaction_add(&self, ctx: Context, reaction: Reaction) {
@@ -1810,7 +1878,7 @@ impl EventHandler for Handler {
 
         let adapter = self
             .adapter
-            .get_or_init(|| Arc::new(DiscordAdapter::new(ctx.http.clone())))
+            .get_or_init(|| Arc::new(DiscordAdapter { http: ctx.http.clone(), owner_bots: self.owner_bots.is_some() }))
             .clone();
 
         let channel_id = reaction.channel_id;
@@ -4468,6 +4536,7 @@ done"#;
                 session_ttl: std::time::Duration::from_secs(60),
                 thread_history_messages: 0,
                 forum_guidelines: None,
+                owner_bots: None,
                 max_bot_turns: 1,
                 bot_turns: tokio::sync::Mutex::new(BotTurnTracker::new(1)),
                 allow_dm: true,
