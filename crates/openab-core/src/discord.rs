@@ -4768,6 +4768,34 @@ done"#;
             );
         }
 
+        /// fork: with `owner_bots`, a reply whose ping is off is one to the bot when it answers the bot's own message.
+        #[tokio::test]
+        async fn a_reply_to_the_bot_mentions_it_without_a_ping() {
+            let dir = tempfile::tempdir().unwrap();
+            let owner_bots = crate::owner_bots::OwnerBots::new(HashSet::from([7]), HashSet::new(), false);
+            let with = Handler { owner_bots: Some(owner_bots), ..handler(dir.path()) };
+            let mentioned = |handler: &Handler, kind: u8, to: &str| {
+                let said = |id: &str, by: &str| {
+                    serde_json::json!({
+                        "id": id, "channel_id": "500", "type": 0, "content": "shorter",
+                        "author": {"id": by, "username": "u", "discriminator": "0001", "avatar": null},
+                        "timestamp": "2026-01-01T00:00:00Z", "edited_timestamp": null, "tts": false,
+                        "mention_everyone": false, "mentions": [], "mention_roles": [],
+                        "attachments": [], "embeds": [], "pinned": false
+                    })
+                };
+                let mut msg = said("9", "7");
+                msg["type"] = kind.into();
+                msg["referenced_message"] = said("8", to);
+                handler.is_mentioned(&serde_json::from_value(msg).unwrap(), UserId::new(1))
+            };
+            assert!(mentioned(&with, 19, "1"));
+            // Someone else's message, what a thread begins with, and OpenAB as it comes.
+            assert!(!mentioned(&with, 19, "2"));
+            assert!(!mentioned(&with, 21, "1"));
+            assert!(!mentioned(&handler(dir.path()), 19, "1"));
+        }
+
         #[tokio::test]
         async fn one_is_answered_and_any_other_message_is_left() {
             let dir = tempfile::tempdir().unwrap();
