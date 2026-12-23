@@ -514,6 +514,10 @@ pub struct DiscordConfig {
     pub allow_all_users: Option<bool>,
     #[serde(default)]
     pub allowed_channels: Vec<String>,
+    /// fork: server (guild) IDs: what comes from any other is ignored, whoever sends it. Direct messages aren't affected.
+    /// Empty = every server the bot is in.
+    #[serde(default)]
+    pub allowed_guilds: Vec<String>,
     #[serde(default)]
     pub allowed_users: Vec<String>,
     /// Channel IDs where the bot answers allowed users without an @mention, as

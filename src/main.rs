@@ -1659,6 +1659,7 @@ async fn main() -> anyhow::Result<()> {
         )?;
         allowed_channels.extend(&member_thread_channels);
         allowed_channels.extend(&new_thread_channels);
+        let allowed_guilds = parse_id_set(&discord_cfg.allowed_guilds, "discord.allowed_guilds")?;
         if !allow_all_channels && allowed_channels.is_empty() {
             warn!("allow_all_channels=false with empty allowed_channels for Discord — bot will deny all channels");
         }
@@ -1723,6 +1724,7 @@ async fn main() -> anyhow::Result<()> {
             allow_all_channels,
             allow_all_users,
             allowed_channels,
+            allowed_guilds,
             allowed_users,
             home_channels,
             home_reply: discord_cfg.home_reply,

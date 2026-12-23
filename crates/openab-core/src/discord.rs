@@ -28,7 +28,7 @@ use serenity::model::channel::{AutoArchiveDuration, Message, MessageType, Reacti
 use serenity::model::event::{MessageUpdateEvent, ThreadMembersUpdateEvent};
 use serenity::model::gateway::Ready;
 use serenity::model::guild::ThreadMember;
-use serenity::model::id::{ChannelId, MessageId, UserId};
+use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use serenity::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -703,6 +703,8 @@ pub struct Handler {
     pub allow_all_channels: bool,
     pub allow_all_users: bool,
     pub allowed_channels: HashSet<u64>,
+    /// fork: the servers (guilds) it works in; empty for every one it is in (`[discord] allowed_guilds`).
+    pub allowed_guilds: HashSet<u64>,
     pub allowed_users: HashSet<u64>,
     /// Channels where allowed users don't need to @mention the bot
     /// (`[discord] home_channels`). Also in `allowed_channels`, so their
@@ -769,13 +771,24 @@ pub struct Handler {
 impl Handler {
     /// Whether a message @mentions the bot, itself or by one of its roles.
     fn is_mentioned(&self, msg: &Message, bot_id: UserId) -> bool {
+        // fork: with `owner_bots` a reply to the bot's own message is one with its ping turned off too, as for a Claude Code bot.
+        let answers_it = || {
+            msg.kind == MessageType::InlineReply
+                && msg.referenced_message.as_ref().is_some_and(|original| original.author.id == bot_id)
+        };
         msg.mentions_user_id(bot_id)
             || msg.content.contains(&format!("<@{}>", bot_id))
+            || (self.owner_bots.is_some() && answers_it())
             || (!self.allowed_role_ids.is_empty()
                 && msg
                     .mention_roles
                     .iter()
                     .any(|r| self.allowed_role_ids.contains(&r.get())))
+    }
+
+    /// fork: whether something says it comes from a server the bot doesn't work in (`allowed_guilds`).
+    fn is_elsewhere(&self, guild: Option<GuildId>) -> bool {
+        guild.is_some() && !works_in(&self.allowed_guilds, guild)
     }
 
     /// Check if the bot has participated in a Discord thread, and whether
@@ -858,6 +871,10 @@ impl Handler {
 #[serenity::async_trait]
 impl EventHandler for Handler {
     async fn message(&self, ctx: Context, msg: Message) {
+        // fork: what is said in another server is none of this bot's, whoever says it.
+        if self.is_elsewhere(msg.guild_id) {
+            return;
+        }
         let bot_id = ctx.cache.current_user().id;
 
         // fork: in line as it comes in, before anything is awaited: its author's later ones go to the agent after it.
@@ -1015,14 +1032,14 @@ impl EventHandler for Handler {
         // non-allowed channels. Moved before bot gating so ambient context
         // can be resolved early — bot messages in ambient contexts must bypass
         // discord-level bot gating (#1197).
-        let mut kind = None; // fork
+        let (mut kind, mut guild) = (None, msg.guild_id); // fork
         let (in_thread, bot_owns_thread, thread_parent_id, is_dm, is_structural_thread, structural_parent_id) = match msg
             .channel_id
             .to_channel(&ctx.http)
             .await
         {
             Ok(serenity::model::channel::Channel::Guild(gc)) => {
-                kind = Some(gc.kind);
+                (kind, guild) = (Some(gc.kind), guild.or(Some(gc.guild_id)));
                 let parent = gc.parent_id.map(|id| id.get().to_string());
                 let has_thread_metadata = gc.thread_metadata.is_some();
                 let parent_u64 = gc.parent_id.map(|id| id.get());
@@ -1066,6 +1083,11 @@ impl EventHandler for Handler {
                 (false, false, None, false, false, None)
             }
         };
+
+        // fork: an edit may come without its server, which the channel then says. One neither says is not known to be its own.
+        if !is_dm && !works_in(&self.allowed_guilds, guild) {
+            return;
+        }
 
         // A home channel or thread is never ambient, even under an ambient
         // channel. Only guild messages can be in one (DMs already skip the
@@ -1246,15 +1268,12 @@ impl EventHandler for Handler {
         // fork: one the owner's other bot said to this one is answered as one that mentions it.
         let (msg, is_mentioned) = match &self.owner_bots {
             Some(owner_bots) if from_bot => {
-                if !crate::owner_bots::may_be_heard(kind, in_home) {
+                // Not in a direct message, nor where the channel couldn't be read.
+                if kind.is_none() {
                     return;
                 }
-                let private = kind == Some(serenity::model::channel::ChannelType::PrivateThread);
-                let place = crate::owner_bots::Place {
-                    channel: structural_parent_id.filter(|_| !private).map_or(msg.channel_id, ChannelId::new),
-                    in_home,
-                    private,
-                };
+                let channel = structural_parent_id.map_or(msg.channel_id, ChannelId::new);
+                let place = crate::owner_bots::Place { channel, in_home };
                 let Some(on_its_way) = &on_its_way else { return };
                 match owner_bots.take(&ctx.http, msg, on_its_way, bot_id, place).await {
                     Some(msg) => (msg, true),
@@ -1427,8 +1446,11 @@ impl EventHandler for Handler {
             }
             Route::Deny => {
                 tracing::info!(user_id = %msg.author.id, "denied user, ignoring");
-                let msg_ref = discord_msg_ref(&msg);
-                let _ = adapter.add_reaction(&msg_ref, "🚫").await;
+                // fork: with `owner_bots` it leaves other people's messages alone altogether, as a Claude Code bot does.
+                if self.owner_bots.is_none() {
+                    let msg_ref = discord_msg_ref(&msg);
+                    let _ = adapter.add_reaction(&msg_ref, "🚫").await;
+                }
                 return;
             }
             Route::InPlace | Route::NewThread => {}
@@ -1817,7 +1839,7 @@ impl EventHandler for Handler {
     /// fork: another bot may name this one only as it finishes a message, or in one it corrects.
     async fn message_update(&self, ctx: Context, _: Option<Message>, _: Option<Message>, edit: MessageUpdateEvent) {
         let me = ctx.cache.current_user().id;
-        if self.owner_bots.is_none() || !crate::owner_bots::may_name(&edit, me) {
+        if self.owner_bots.is_none() || self.is_elsewhere(edit.guild_id) || !crate::owner_bots::may_name(&edit, me) {
             return;
         }
         if let Ok(mut msg) = ctx.http.get_message(edit.channel_id, edit.id).await {
@@ -1827,6 +1849,10 @@ impl EventHandler for Handler {
     }
 
     async fn reaction_add(&self, ctx: Context, reaction: Reaction) {
+        // fork: as for a message.
+        if self.is_elsewhere(reaction.guild_id) {
+            return;
+        }
         let bot_id = ctx.cache.current_user().id;
 
         // Ignore bot's own reactions to prevent feedback loops.
@@ -1900,6 +1926,12 @@ impl EventHandler for Handler {
 
         // F3 fix: Use detect_thread helper.
         let (thread_channel, is_thread) = match channel_id.to_channel(&ctx.http).await {
+            // fork: in another server, which the reaction didn't say.
+            Ok(serenity::model::channel::Channel::Guild(gc))
+                if reaction.guild_id.is_none() && self.is_elsewhere(Some(gc.guild_id)) =>
+            {
+                return;
+            }
             Ok(serenity::model::channel::Channel::Guild(gc)) => {
                 let has_thread_metadata = gc.thread_metadata.is_some();
                 let parent = gc.parent_id.map(|p| p.get());
@@ -2188,6 +2220,15 @@ impl EventHandler for Handler {
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
+        // fork: as for a message. One without a server is a direct message's.
+        let guild = match &interaction {
+            Interaction::Command(command) => command.guild_id,
+            Interaction::Component(component) => component.guild_id,
+            _ => None,
+        };
+        if self.is_elsewhere(guild) {
+            return;
+        }
         match interaction {
             Interaction::Command(cmd) if cmd.data.name == "models" => {
                 self.handle_config_command(&ctx, &cmd, "model").await;
@@ -4400,6 +4441,12 @@ fn should_process_user_message(
     }
 }
 
+/// fork: whether the bot works in `guild`, by the ones the settings name (`allowed_guilds`; empty for all). `None` is one
+/// nobody told, which is none of those.
+fn works_in(allowed: &HashSet<u64>, guild: Option<GuildId>) -> bool {
+    allowed.is_empty() || guild.is_some_and(|id| allowed.contains(&id.get()))
+}
+
 /// Pure decision function: should a reaction event be processed?
 /// Returns `true` if the reaction should trigger the mapped prompt.
 ///
@@ -4533,6 +4580,15 @@ mod tests {
         drop(guard);
     }
 
+    /// fork: with none named it works everywhere; with some, not where the server isn't known either.
+    #[test]
+    fn it_works_in_the_servers_named_alone() {
+        let (own, other) = (Some(GuildId::new(1)), Some(GuildId::new(2)));
+        let named = HashSet::from([1]);
+        assert_eq!([own, other, None].map(|guild| works_in(&named, guild)), [true, false, false]);
+        assert_eq!([own, other, None].map(|guild| works_in(&HashSet::new(), guild)), [true; 3]);
+    }
+
     // --- fork: commands typed to the bot on a Discord-compatible server ---
 
     mod typed {
@@ -4580,6 +4636,7 @@ done"#;
                 allow_all_channels: true,
                 allow_all_users: true,
                 allowed_channels: HashSet::new(),
+                allowed_guilds: HashSet::new(),
                 allowed_users: HashSet::new(),
                 home_channels: HashSet::new(),
                 home_reply: HomeReply::default(),
@@ -4709,6 +4766,34 @@ done"#;
                 text("<@1> /model list\nand say which is best", none(), true),
                 None
             );
+        }
+
+        /// fork: with `owner_bots`, a reply whose ping is off is one to the bot when it answers the bot's own message.
+        #[tokio::test]
+        async fn a_reply_to_the_bot_mentions_it_without_a_ping() {
+            let dir = tempfile::tempdir().unwrap();
+            let owner_bots = crate::owner_bots::OwnerBots::new(HashSet::from([7]), HashSet::new(), false);
+            let with = Handler { owner_bots: Some(owner_bots), ..handler(dir.path()) };
+            let mentioned = |handler: &Handler, kind: u8, to: &str| {
+                let said = |id: &str, by: &str| {
+                    serde_json::json!({
+                        "id": id, "channel_id": "500", "type": 0, "content": "shorter",
+                        "author": {"id": by, "username": "u", "discriminator": "0001", "avatar": null},
+                        "timestamp": "2026-01-01T00:00:00Z", "edited_timestamp": null, "tts": false,
+                        "mention_everyone": false, "mentions": [], "mention_roles": [],
+                        "attachments": [], "embeds": [], "pinned": false
+                    })
+                };
+                let mut msg = said("9", "7");
+                msg["type"] = kind.into();
+                msg["referenced_message"] = said("8", to);
+                handler.is_mentioned(&serde_json::from_value(msg).unwrap(), UserId::new(1))
+            };
+            assert!(mentioned(&with, 19, "1"));
+            // Someone else's message, what a thread begins with, and OpenAB as it comes.
+            assert!(!mentioned(&with, 19, "2"));
+            assert!(!mentioned(&with, 21, "1"));
+            assert!(!mentioned(&handler(dir.path()), 19, "1"));
         }
 
         #[tokio::test]

@@ -8,7 +8,7 @@
 use serde::Deserialize;
 use serenity::builder::GetMessages;
 use serenity::http::Http;
-use serenity::model::channel::{ChannelType, Message, MessageType};
+use serenity::model::channel::{Message, MessageType};
 use serenity::model::event::MessageUpdateEvent;
 use serenity::model::id::{ChannelId, MessageId, UserId};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -64,12 +64,11 @@ struct Bot {
 /// Where a bot's message is, as far as it matters who hears it.
 #[derive(Clone, Copy)]
 pub struct Place {
-    /// The channel, a thread's parent, but a private thread itself, as the server knows who sees it.
+    /// The channel, a thread's parent: a bot that isn't in a private thread counts there as well, so bots pause sooner in
+    /// one, never later.
     pub channel: ChannelId,
     /// One of the agent's home channels, where it needs no mention.
     pub in_home: bool,
-    /// A private thread, which fewer people and bots see than its channel.
-    pub private: bool,
 }
 
 pub struct OwnerBots {
@@ -263,8 +262,7 @@ impl OwnerBots {
             if !bots.iter().any(is_sender) {
                 return None;
             }
-            // Fewer bots see a private thread too: there only a mention is known to reach one.
-            let others = bots.iter().filter(|bot| bot.listens && !place.private && bot.id != me).map(|bot| bot.id);
+            let others = bots.iter().filter(|bot| bot.listens && bot.id != me).map(|bot| bot.id);
             let mut listening: Vec<UserId> = others.chain(place.in_home.then_some(me)).collect();
             listening.sort();
             let at = reached(&msg, &bots, me, &listening).iter().position(|id| *id == me)?;
@@ -370,16 +368,6 @@ impl OwnerBots {
         }
         let paused = self.paused.lock().unwrap().contains(&channel);
         Some((if paused { TURNS + 1 } else { turns }, begun))
-    }
-}
-
-/// Whether a bot may be heard in a channel of this `kind` (`None` for one that couldn't be read, or a direct message) at
-/// all. Fewer people see a private thread than its channel: only one of the agent's own (`in_home`) is open to them.
-pub fn may_be_heard(kind: Option<ChannelType>, in_home: bool) -> bool {
-    match kind {
-        None => false,
-        Some(ChannelType::PrivateThread) => in_home,
-        Some(_) => true,
     }
 }
 
@@ -585,8 +573,8 @@ mod tests {
         OwnerBots::new([OWNER].into(), [905].into(), true)
     }
 
-    const AT_HOME: Place = Place { channel: HOME, in_home: true, private: false };
-    const ELSEWHERE: Place = Place { channel: HOME, in_home: false, private: false };
+    const AT_HOME: Place = Place { channel: HOME, in_home: true };
+    const ELSEWHERE: Place = Place { channel: HOME, in_home: false };
 
     /// What the agent (`ME`) is handed of `msg`.
     async fn hears(own: &OwnerBots, http: &Http, msg: Message, place: Place) -> Option<Message> {
@@ -876,12 +864,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn another_that_needs_no_mention_counts_but_not_in_a_private_thread() {
+    async fn another_that_needs_no_mention_counts() {
         // Lead's posts reach this bot; its own answers reach Peer, where Peer sees them.
         let mut posts: Vec<Value> = (0..10).map(|i| if i % 2 == 0 { post(i + 1, LEAD, "more") } else { post(i + 1, ME, "Done") }).collect();
         posts.push(post(11, LEAD, "more"));
-        assert!(!takes(Some(listed_with_peer()), posts.clone(), AT_HOME).await.0);
-        assert!(takes(Some(listed_with_peer()), posts, Place { private: true, ..AT_HOME }).await.0);
+        assert!(!takes(Some(listed_with_peer()), posts, AT_HOME).await.0);
     }
 
     #[tokio::test]
@@ -912,15 +899,6 @@ mod tests {
             () = back => {}
         }
         assert_eq!(*order.lock().unwrap(), ["three", "four, corrected"]);
-    }
-
-    #[test]
-    fn a_direct_message_and_another_channels_private_thread_are_closed_to_bots() {
-        assert!(!may_be_heard(None, false));
-        assert!(!may_be_heard(Some(ChannelType::PrivateThread), false));
-        assert!(may_be_heard(Some(ChannelType::PrivateThread), true));
-        assert!(may_be_heard(Some(ChannelType::PublicThread), false));
-        assert!(may_be_heard(Some(ChannelType::Text), false));
     }
 
     #[test]
