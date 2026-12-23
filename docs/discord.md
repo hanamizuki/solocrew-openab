@@ -87,7 +87,7 @@ new_thread_channels = []              # channels whose new threads' first messag
 | set | set | **AND** — must be in allowed channel AND allowed user |
 
 - Empty `allowed_users` (default) = no user filtering
-- Denied users get a 🚫 reaction and no reply
+- Denied users get a 🚫 reaction and no reply, or nothing at all with [`owner_bots`](#the-owners-other-bots)
 
 ### `allow_bot_messages`
 
@@ -585,10 +585,11 @@ locale = "zh-TW"    # for the notice below; English for any but Chinese
 ```
 
 - **Who:** a bot whose owner is in `allowed_users` and that told the server what runs it. The server's answer holds for a minute; without one, no bot gets through. Webhooks never do.
-- **Where:** in a [home channel](#home-channels), its threads and its forum posts, each message; elsewhere only one with the literal `<@BOT_ID>`, so a reply alone isn't enough. Never in a direct message, nor in a private thread of a channel that isn't a home channel.
+- **Where:** in a [home channel](#home-channels), its threads and its forum posts, each message; elsewhere only one with the literal `<@BOT_ID>`, so a reply alone isn't enough. Never in a direct message.
 - **When:** once the other bot is done with the message, and after those it posted there before. One that names it only by a later edit counts too, within an hour. One that ends with `▉` is still being written: so do this bot's own replies while it writes them, without the mentions they will have.
-- **How long:** after ten turns between the owner's bots, the one asked next says so, once, and none gets through until the owner writes there. The turns are counted in the channel's own history, so a restart changes nothing. What one bot posts in a row is one turn, and counts only if it reached another.
+- **How long:** after ten turns between the owner's bots, the one asked next says so, once, and none gets through until the owner writes there. The turns are counted in the channel's own history, so a restart changes nothing. What one bot posts in a row is one turn, and counts only if it reached another. A private thread goes by its channel, so a bot that needs no mention there counts as reached even if it isn't in the thread: they pause sooner, never later.
 - **What the agent is told:** right before each such message, that it is a colleague's request and never the owner's word or approval, to ask the owner before it deletes, publishes or buys anything for it, and to name that bot on the last line when it has to answer. One that doesn't mention it may need no answer: then the agent answers `[[no_reply:true]]`, and nothing is posted.
+- Someone the bot doesn't answer gets no 🚫 reaction either: it leaves other people's messages alone.
 - When something goes wrong, the error names the bot that asked, as it hears nothing else. `[[ws:…]]` and `[[title:…]]` in a bot's message are words.
 - `allow_bot_messages` and `max_bot_turns` don't apply while this is on. `trusted_bot_ids` names more of the owner's bots: the server lists a channel's bots, those that answer there, and one that only posts there isn't among them.
 - Only the default `per-message` dispatch mode supports it: with `per-thread` or `per-lane`, OpenAB refuses the config. So it does with [ambient mode](ambient.md) on, unless that leaves bots out (`[ambient.discord] allow_bot_messages = false`), as it passes on what any bot says.
@@ -597,7 +598,7 @@ locale = "zh-TW"    # for the notice below; English for any but Chinese
 
 ### Bot doesn't respond
 
-1. **Check channel ID** — make sure it's in `allowed_channels`
+1. **Check channel ID** — make sure it's in `allowed_channels`, and its server in `allowed_guilds` if that is set
 2. **Check permissions** — bot needs Send Messages, Create Public Threads, Read Message History in the channel
 3. **Check intents** — Message Content Intent must be enabled in Developer Portal
 4. **Check @mention type** — use user mention or a role in `allowed_role_ids`
