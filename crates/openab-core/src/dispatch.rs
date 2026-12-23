@@ -55,6 +55,9 @@ pub struct BufferedMessage {
     /// mode's native streaming is active. `None` for non-Slack platforms and
     /// bot-authored turns.
     pub recipient: Option<(String, String)>,
+    /// fork: not from the owner, but from a bot of theirs or someone they let talk to this one: its `[[ws:…]]` and
+    /// `[[title:…]]` are words, as where the agent works and what a thread is called are the owner's to say.
+    pub is_request: bool,
 }
 
 /// How `thread_key` is built for the dispatcher's per-thread map.
@@ -676,10 +679,10 @@ async fn dispatch_batch(
     //   4. Only strip prompt and apply title/workspace if created_now == true
     //   5. If created_now == false, the [[...]] text is preserved verbatim
     let mut batch = batch;
-    // fork: where the agent works and what a thread is called are for people to say: from a bot they are words.
+    // fork: where the agent works and what a thread is called are the owner's to say: in a request they are words.
     let parse_result = batch
         .first()
-        .filter(|first| crate::adapter::asking_bot(adapter.platform(), first.recipient.as_ref()).is_empty())
+        .filter(|first| !first.is_request)
         .map(|first_msg| crate::directives::parse_directives(&first_msg.prompt));
 
     // Tentatively resolve [[ws:...]] — if resolution fails and the session turns out to
@@ -1529,6 +1532,7 @@ mod tests {
             estimated_tokens: tokens,
             other_bot_present: false,
             recipient: None,
+            is_request: false,
         }
     }
 
@@ -1563,14 +1567,14 @@ mod tests {
         mock.calls()
     }
 
-    /// fork: a person's `[[title:…]]` is taken and carried out, a bot's reaches the agent as it is.
+    /// fork: the owner's `[[title:…]]` is taken and carried out, one in a request reaches the agent as it is.
     #[tokio::test]
-    async fn a_bots_directives_are_words() {
-        for (who, words) in [(None, "hi"), (Some(("901".to_string(), String::new())), "[[title:New name]]\nhi")] {
+    async fn directives_in_a_request_are_words() {
+        for (is_request, words) in [(false, "hi"), (true, "[[title:New name]]\nhi")] {
             let mock = Arc::new(MockDispatchTarget::new());
             let target: Arc<dyn DispatchTarget> = mock.clone();
             let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("discord"));
-            let msg = BufferedMessage { recipient: who, ..make_msg("[[title:New name]]\nhi", 1) };
+            let msg = BufferedMessage { is_request, ..make_msg("[[title:New name]]\nhi", 1) };
             dispatch_batch("k", &make_channel("T"), &target, &adapter, vec![msg], false).await;
             assert_eq!(mock.calls()[0].words, words);
         }

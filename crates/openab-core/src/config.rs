@@ -583,6 +583,10 @@ pub struct DiscordConfig {
     /// owner's bots. Default: false.
     #[serde(default)]
     pub owner_bots: bool,
+    /// fork: on a SoloCrew server, whom the bot's owner lets talk to it may do so too, by the server's list, in the guild of
+    /// the bot's own channel but not in direct messages (`talkers`). `allowed_users` names the owner. Default: false.
+    #[serde(default)]
+    pub talkers: bool,
     /// fork: the language of what the bot says by itself, such as `zh-TW`; English for any but Chinese.
     #[serde(default)]
     pub locale: String,
@@ -4226,6 +4230,10 @@ command = "echo"
         assert!(parse_config(&format!("{ambient}\n[ambient.discord]\nallow_bot_messages = false\n"), "test").is_ok());
         let unset = one_by_one.replace("owner_bots = true", "");
         assert!(!parse_config(&unset, "test").unwrap().discord.unwrap().owner_bots);
+        // Whom else the owner lets talk to it is a setting of its own, off by default too.
+        assert!(!parse_config(&one_by_one, "test").unwrap().discord.unwrap().talkers);
+        let others = one_by_one.replace("owner_bots = true", "talkers = true");
+        assert!(parse_config(&others, "test").unwrap().discord.unwrap().talkers);
     }
 
     #[test]
