@@ -202,6 +202,20 @@ To help the LLM know who each UID refers to, provide a UID→name mapping via sy
 
 ---
 
+### Replies
+
+A reply tells the agent which message it answers, in `<sender_context>` beside the sender's fields:
+
+| Field | Meaning |
+|---|---|
+| `in_reply_to` | ID of the message it answers. |
+| `in_reply_to_user` | Username of its author, or `you` for the bot's own. |
+| `in_reply_to_text` | How it begins: up to 200 characters on one line, or `(attachment)` for one that has only files. |
+
+Discord doesn't say more than the ID of a message that was deleted since, so neither does OpenAB.
+
+---
+
 ## Thread Behavior
 
 When you @mention the bot in a channel, it creates a **thread** from your message and responds there. After that:
