@@ -754,6 +754,17 @@ pub struct Handler {
 }
 
 impl Handler {
+    /// Whether a message @mentions the bot, itself or by one of its roles.
+    fn is_mentioned(&self, msg: &Message, bot_id: UserId) -> bool {
+        msg.mentions_user_id(bot_id)
+            || msg.content.contains(&format!("<@{}>", bot_id))
+            || (!self.allowed_role_ids.is_empty()
+                && msg
+                    .mention_roles
+                    .iter()
+                    .any(|r| self.allowed_role_ids.contains(&r.get())))
+    }
+
     /// Check if the bot has participated in a Discord thread, and whether
     /// other bots have also posted in it.
     /// Returns `(involved, other_bot_present)`.
@@ -963,13 +974,7 @@ impl EventHandler for Handler {
         let in_allowed_channel =
             self.allow_all_channels || self.allowed_channels.contains(&channel_id);
 
-        let is_mentioned = msg.mentions_user_id(bot_id)
-            || msg.content.contains(&format!("<@{}>", bot_id))
-            || (!self.allowed_role_ids.is_empty()
-                && msg
-                    .mention_roles
-                    .iter()
-                    .any(|r| self.allowed_role_ids.contains(&r.get())));
+        let is_mentioned = self.is_mentioned(&msg, bot_id);
 
         // Early-gating optimization for bot messages to avoid unnecessary
         // async/HTTP thread detection calls when ambient mode is inactive and
@@ -1383,14 +1388,16 @@ impl EventHandler for Handler {
 
         let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
 
-        // fork: one of the commands registered as typed ones, answered where it was sent.
-        let addressed = is_mentioned || is_dm || in_home;
-        if takes_typed_commands(&ctx.http) && addressed && !msg.author.bot {
-            if let Some(answer) = self.typed_command(&prompt, msg.channel_id).await {
-                let here = in_place_channel(msg.channel_id, thread_parent_id);
-                if let Err(e) = adapter.send_message(&here, &answer).await {
-                    tracing::warn!(error = %e, "failed to answer a typed command");
-                }
+        // fork: a command typed to the bot is answered where it was sent, and one
+        // that ended the session keeps what came before it from the next.
+        let typed = |msg: &Message| {
+            takes_typed_commands(&ctx.http)
+                .then(|| self.typed_text(msg, bot_id, is_dm || in_home))
+                .flatten()
+        };
+        if let Some(text) = typed(&msg) {
+            let here = in_place_channel(msg.channel_id, thread_parent_id.clone());
+            if self.answers_command(&adapter, &here, &text).await {
                 return;
             }
         }
@@ -1401,7 +1408,7 @@ impl EventHandler for Handler {
             &ctx.http,
             self.router.pool(),
             &msg,
-            bot_id,
+            |earlier| typed(earlier).as_deref() == Some("/reset"),
             self.thread_history_messages,
             is_structural_thread,
             // The message a thread was started from lives in the parent channel: show it
@@ -2146,6 +2153,10 @@ impl EventHandler for Handler {
 
 // --- Slash command & interaction handlers ---
 
+/// fork: how soon a typed command that can't be carried out yet says so.
+const TYPED_COMMAND_NOTICE: std::time::Duration = std::time::Duration::from_secs(2);
+const TYPED_COMMAND_WAITS: &str = "⏳ I'll do this once I'm done with what I'm working on.";
+
 /// fork: whether the commands are typed, as a message to the bot: on a
 /// Discord-compatible server (`[discord] base_url`), which has no menus to run
 /// them from.
@@ -2181,25 +2192,6 @@ fn typed_commands() -> Vec<CreateCommand> {
         command("cancel", "Stop what it’s doing", "停下目前的工作"),
         command("reset", "Clear this thread’s conversation", "清空這一串的對話"),
     ]
-}
-
-/// How both answers to `/reset` can be told again: with a session, and without.
-const SESSION_RESET: &str = "🔄 Session reset.";
-const NO_SESSION_TO_RESET: &str = "No active session to reset.";
-
-/// What `/reset` says: whether there was a session, and how many buffered
-/// messages it dropped.
-fn reset_answer(had_session: bool, dropped: usize) -> String {
-    match (had_session, dropped) {
-        (true, 0) => format!("{SESSION_RESET} Start a new conversation!"),
-        (true, n) => {
-            format!("{SESSION_RESET} Dropped {n} buffered message(s). Start a new conversation!")
-        }
-        (false, 0) => format!(
-            "⚠️ {NO_SESSION_TO_RESET} Start a conversation first by @mentioning the bot."
-        ),
-        (false, n) => format!("🔄 Dropped {n} buffered message(s). {NO_SESSION_TO_RESET}"),
-    }
 }
 
 fn config_category_label(category: &str) -> Option<&'static str> {
@@ -2415,8 +2407,60 @@ impl Handler {
         }
     }
 
-    /// What a command typed to the bot did, or `None` for any other message.
-    async fn typed_command(&self, text: &str, channel_id: ChannelId) -> Option<String> {
+    /// fork: what a message says without its @mention of the bot, when it can be a
+    /// command typed to it: one line from someone the bot answers, with nothing
+    /// attached, that @mentions the bot or is in a DM or home channel (`its_own`).
+    /// There a reply to someone else is for them.
+    fn typed_text(&self, msg: &Message, bot_id: UserId, its_own: bool) -> Option<String> {
+        let replied_to = msg.referenced_message.as_ref().map(|m| m.author.id);
+        let for_another = msg.message_reference.is_some() && replied_to != Some(bot_id);
+        let user = msg.author.id.get();
+        let text = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
+        let can_be = matches!(msg.kind, MessageType::Regular | MessageType::InlineReply)
+            && msg.attachments.is_empty()
+            && msg.sticker_items.is_empty()
+            && !text.contains('\n')
+            && !msg.author.bot
+            && !is_denied_user(false, self.allow_all_users, &self.allowed_users, user)
+            && (self.is_mentioned(msg, bot_id) || (its_own && !for_another));
+        can_be.then_some(text)
+    }
+
+    /// fork: carry out a command typed to the bot and answer it in `here`. False
+    /// for any other text, which is left alone.
+    async fn answers_command(
+        &self,
+        adapter: &Arc<dyn ChatAdapter>,
+        here: &ChannelRef,
+        text: &str,
+    ) -> bool {
+        let say = |text: String| async move {
+            let limit = adapter.delivery_limit(&text).await;
+            for part in format::split_message(&text, limit) {
+                if let Err(e) = adapter.send_message(here, &part).await {
+                    tracing::warn!(error = %e, "failed to answer a typed command");
+                }
+            }
+        };
+        let command = self.typed_command(text, &here.channel_id);
+        tokio::pin!(command);
+        // Only one that waits for the session to be free takes this long.
+        let answer = match tokio::time::timeout(TYPED_COMMAND_NOTICE, &mut command).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                say(TYPED_COMMAND_WAITS.to_string()).await;
+                command.await
+            }
+        };
+        let Some(answer) = answer else {
+            return false;
+        };
+        say(answer).await;
+        true
+    }
+
+    /// What a command typed to the bot did, or `None` for any other text.
+    async fn typed_command(&self, text: &str, channel_id: &str) -> Option<String> {
         match text {
             "/cancel" => Some(self.cancel(channel_id).await),
             "/reset" => Some(self.reset(channel_id).await),
@@ -2428,7 +2472,7 @@ impl Handler {
     }
 
     /// Stop what the session of a thread or DM is doing, and say how that went.
-    async fn cancel(&self, channel_id: ChannelId) -> String {
+    async fn cancel(&self, channel_id: &str) -> String {
         let thread_key = format!("discord:{channel_id}");
         match self.router.pool().cancel_session(&thread_key).await {
             Ok(()) => "🛑 Cancel signal sent.".to_string(),
@@ -2439,14 +2483,25 @@ impl Handler {
     /// Clear every lane's buffer in a thread or DM and tear down the shared ACP
     /// session, so the next message there starts a fresh conversation, and say
     /// how that went.
-    async fn reset(&self, channel_id: ChannelId) -> String {
+    async fn reset(&self, channel_id: &str) -> String {
         let session_key = format!("discord:{channel_id}");
         let dropped = self
             .dispatcher
-            .cancel_buffered_thread("discord", &channel_id.to_string());
+            .cancel_buffered_thread("discord", channel_id);
 
-        let result = self.router.pool().reset_session(&session_key).await;
-        reset_answer(result.is_ok(), dropped)
+        match self.router.pool().reset_session(&session_key).await {
+            Ok(()) if dropped > 0 => {
+                format!("🔄 Session reset. Dropped {dropped} buffered message(s). Start a new conversation!")
+            }
+            Ok(()) => "🔄 Session reset. Start a new conversation!".to_string(),
+            Err(_) if dropped > 0 => {
+                format!("🔄 Dropped {dropped} buffered message(s). No active session to reset.")
+            }
+            Err(_) => {
+                "⚠️ No active session to reset. Start a conversation first by @mentioning the bot."
+                    .to_string()
+            }
+        }
     }
 
     async fn handle_cancel_command(
@@ -2454,7 +2509,7 @@ impl Handler {
         ctx: &Context,
         cmd: &serenity::model::application::CommandInteraction,
     ) {
-        let msg = self.cancel(cmd.channel_id).await;
+        let msg = self.cancel(&cmd.channel_id.to_string()).await;
 
         let response = CreateInteractionResponse::Message(
             CreateInteractionResponseMessage::new()
@@ -2506,7 +2561,7 @@ impl Handler {
         ctx: &Context,
         cmd: &serenity::model::application::CommandInteraction,
     ) {
-        let msg = self.reset(cmd.channel_id).await;
+        let msg = self.reset(&cmd.channel_id.to_string()).await;
 
         let response = CreateInteractionResponse::Message(
             CreateInteractionResponseMessage::new()
@@ -3576,7 +3631,7 @@ async fn new_session_thread_history(
     http: &Http,
     pool: &crate::acp::SessionPool,
     msg: &Message,
-    bot_id: UserId,
+    is_reset: impl Fn(&Message) -> bool,
     limit: u8,
     in_existing_thread: bool,
     starter_allowed: bool,
@@ -3602,19 +3657,14 @@ async fn new_session_thread_history(
         .channel_id
         .messages(http, GetMessages::new().before(msg.id).limit(limit))
         .await
-        .map(|messages| since_reset(messages, bot_id));
+        .map(|messages| since_reset(messages, is_reset));
     thread_history_block(msg.channel_id, read, starter_allowed)
 }
 
-/// fork: of a thread's messages (newest first), those since the bot last answered
-/// a `/reset` there, which would forget nothing if the next session were told it
-/// all again. Only a typed one is answered in the thread for all to see.
-fn since_reset(mut messages: Vec<Message>, bot_id: UserId) -> Vec<Message> {
-    let is_answer = |m: &Message| {
-        m.author.id == bot_id
-            && (m.content.starts_with(SESSION_RESET) || m.content.contains(NO_SESSION_TO_RESET))
-    };
-    let since = messages.iter().position(is_answer);
+/// fork: of a thread's messages (newest first), those since the last typed
+/// `/reset`, which would forget nothing if the next session were told it all again.
+fn since_reset(mut messages: Vec<Message>, is_reset: impl Fn(&Message) -> bool) -> Vec<Message> {
+    let since = messages.iter().position(is_reset);
     messages.truncate(since.unwrap_or(messages.len()));
     messages
 }
@@ -4320,8 +4370,6 @@ mod tests {
         use super::*;
         use crate::acp::SessionPool;
 
-        const CHANNEL: ChannelId = ChannelId::new(500);
-
         /// A CLI with two models, that says which one it is on once it is switched.
         const CLI: &str = r#"while IFS= read -r l; do
 id=$(printf '%s' "$l" | sed 's/.*"id":\([0-9]*\).*/\1/')
@@ -4415,11 +4463,70 @@ done"#;
             assert_eq!(set["options"][0]["name_localizations"]["zh-TW"], "模型");
         }
 
+        /// From the one the bot answers (7), told apart from anyone else's.
+        #[tokio::test]
+        async fn only_a_line_to_the_bot_can_be_one() {
+            let dir = tempfile::tempdir().unwrap();
+            let handler = Handler {
+                allow_all_users: false,
+                allowed_users: HashSet::from([7]),
+                ..handler(dir.path())
+            };
+            let bot = UserId::new(1);
+            let message = |text: &str, more: serde_json::Value| -> Message {
+                let mut json = serde_json::json!({
+                    "id": "9", "channel_id": "500", "type": 0, "content": text,
+                    "author": {"id": "7", "username": "sam", "discriminator": "0001", "avatar": null},
+                    "timestamp": "2026-01-01T00:00:00Z", "edited_timestamp": null, "tts": false,
+                    "mention_everyone": false, "mentions": [], "mention_roles": [],
+                    "attachments": [], "embeds": [], "pinned": false
+                });
+                json.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                serde_json::from_value(json).unwrap()
+            };
+            let none = || serde_json::json!({});
+            let reply = |to: u64| {
+                let mut original = serde_json::to_value(message("done", none())).unwrap();
+                original["author"]["id"] = to.to_string().into();
+                let reference = serde_json::json!({"message_id": "8", "channel_id": "500"});
+                serde_json::json!({
+                    "type": 19, "message_reference": reference, "referenced_message": original
+                })
+            };
+            let user = |id: &str, bot: bool| {
+                serde_json::json!({"author": {
+                    "id": id, "username": "u", "discriminator": "0001", "avatar": null, "bot": bot
+                }})
+            };
+            let file = serde_json::json!({"attachments": [{
+                "id": "1", "filename": "a.png", "size": 1, "url": "https://x.example/a.png",
+                "proxy_url": "https://x.example/a.png"
+            }]});
+            let text = |text: &str, more, its_own| {
+                handler.typed_text(&message(text, more), bot, its_own)
+            };
+            let reset = Some("/reset".to_string());
+            // Where the bot is spoken to without an @mention, and where it isn't.
+            assert_eq!(text("/reset", none(), true), reset);
+            assert_eq!(text("/reset", none(), false), None);
+            assert_eq!(text("<@1> /reset", none(), false), reset);
+            // A reply, to the bot and to anyone else.
+            assert_eq!(text("/reset", reply(1), true), reset);
+            assert_eq!(text("/reset", reply(2), true), None);
+            assert_eq!(text("<@1> /reset", reply(2), true), reset);
+            // Someone else's, another bot's, a thread's new name, one with more.
+            assert_eq!(text("<@1> /reset", user("8", false), true), None);
+            assert_eq!(text("<@1> /reset", user("7", true), true), None);
+            assert_eq!(text("<@1> /reset", serde_json::json!({"type": 4}), true), None);
+            assert_eq!(text("<@1> /reset", file, true), None);
+            assert_eq!(text("<@1> /model list\nand say which is best", none(), true), None);
+        }
+
         #[tokio::test]
         async fn one_is_answered_and_any_other_message_is_left() {
             let dir = tempfile::tempdir().unwrap();
             let handler = handler(dir.path());
-            let answer = |text: &'static str| handler.typed_command(text, CHANNEL);
+            let answer = |text: &'static str| handler.typed_command(text, "500");
             // Before a conversation there is nothing to change, and nothing begins one.
             for text in ["/models", "/model set 2", "/cancel", "/reset"] {
                 assert!(answer(text).await.unwrap().starts_with("⚠️"), "{text}");
@@ -5467,26 +5574,22 @@ done"#;
         assert!(thread_history_block(ChannelId::new(1), Ok(vec![renamed, stub]), true).is_none());
     }
 
-    /// fork: what came before the bot's own answer to a typed /reset stays out.
+    /// fork: what came before the last typed /reset stays out.
     #[test]
-    fn thread_history_begins_anew_once_the_bot_was_reset() {
-        let given = |answer: &str, bot: u64| {
+    fn thread_history_begins_anew_after_a_reset() {
+        let given = |reset: &str| {
             let messages = vec![
                 history_message(13, "Sam", false, "a new plan"),
-                history_message(12, "helper", true, answer),
+                history_message(12, "Sam", false, reset),
                 history_message(11, "Sam", false, "/reset"),
                 history_message(10, "Sam", false, "the old plan"),
             ];
-            let text = history_text(Ok(since_reset(messages, UserId::new(bot))), false);
-            assert!(text.contains("a new plan"));
-            text.contains("the old plan")
+            let messages = since_reset(messages, |m| m.content == reset);
+            history_text(Ok(messages), false)
         };
-        for (session, dropped) in [(true, 0), (true, 2), (false, 2), (false, 0)] {
-            let answer = reset_answer(session, dropped);
-            assert!(!given(&answer, 1012), "{answer}");
-            assert!(given(&answer, 1), "another bot's: {answer}");
-        }
-        assert!(given("on it", 1012));
+        assert!(given("/reset").contains("a new plan") && !given("/reset").contains("old plan"));
+        assert!(given("on it").contains("a new plan") && !given("on it").contains("/reset"));
+        assert!(history_text(Ok(vec![history_message(1, "Sam", false, "a plan")]), false).contains("a plan"));
     }
 
     #[test]

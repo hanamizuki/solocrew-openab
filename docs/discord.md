@@ -533,7 +533,7 @@ With `base_url` set, the built-in rate limiter is off, because requests that go 
 
 ### Typed commands
 
-Such a server need not have the menus Discord runs [slash commands](slash-commands.md) from, so there they are sent as a message that holds nothing else:
+Such a server need not have the menus Discord runs [slash commands](slash-commands.md) from, so there they are sent as a message of one line, with nothing attached:
 
 | Message | What it does |
 |---|---|
@@ -543,9 +543,9 @@ Such a server need not have the menus Discord runs [slash commands](slash-comman
 | `/cancel` | Stops what the agent is doing |
 | `/reset` | Ends the session, so the next message starts a new one |
 
-They go for the thread, DM or channel they are sent in, and the answer is a message there. `/models` and the others that need the session wait for an answer under way to end; `/cancel` and `/reset` don't.
+They go for the thread, DM or channel they are sent in, and the answer is a message there. `/models` and the others that need the session wait for an answer under way to end, and say so after two seconds; `/cancel` and `/reset` don't wait.
 
-Only a user the bot answers can send them, with an @mention of it, in a DM or in a [home channel](#home-channels). Elsewhere, a command without an @mention is a message like any other, as is one with anything more in it, one for someone else (`@OtherBot /reset`) and one that isn't listed, such as a command of the agent's own CLI (`/compact`).
+Only a user the bot answers can send them, with an @mention of it, in a DM or in a [home channel](#home-channels). Elsewhere, a command without an @mention is a message like any other, as is one with a file or a second line, one for someone else (`@OtherBot /reset`, or a reply to them without an @mention of this bot) and one that isn't listed, such as a command of the agent's own CLI (`/compact`).
 
 Of these, OpenAB registers `/models`, `/model set`, `/cancel` and `/reset` with the server, for its clients to offer, with their descriptions in English and Traditional Chinese (`zh-TW`), in place of the ones it registers with Discord.
 
