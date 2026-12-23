@@ -1717,7 +1717,7 @@ async fn main() -> anyhow::Result<()> {
             None
         };
 
-        let owners = allowed_users.clone();
+        let (owners, others) = (allowed_users.clone(), trusted_bot_ids.clone());
         let handler = discord::Handler {
             router,
             allow_all_channels,
@@ -1744,7 +1744,7 @@ async fn main() -> anyhow::Result<()> {
             thread_history_messages: discord_cfg.thread_history_messages,
             forum_guidelines: discord_cfg.forum_guidelines.then(Default::default),
             owner_bots: discord_cfg.owner_bots.then(|| {
-                openab_core::owner_bots::OwnerBots::new(owners, discord_cfg.locale.starts_with("zh"))
+                openab_core::owner_bots::OwnerBots::new(owners, others, discord_cfg.locale.starts_with("zh"))
             }),
             max_bot_turns: discord_cfg.max_bot_turns,
             bot_turns: tokio::sync::Mutex::new(bot_turns::BotTurnTracker::new(

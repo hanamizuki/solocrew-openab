@@ -74,9 +74,15 @@ pub struct Place {
 
 pub struct OwnerBots {
     owners: HashSet<u64>,
+    /// More bots of theirs, by the settings (`trusted_bot_ids`): the server lists those that answer in a channel, and one
+    /// that doesn't may still hand this bot work there.
+    others: HashSet<u64>,
     chinese: bool,
     lists: std::sync::Mutex<HashMap<ChannelId, (Instant, Vec<Bot>)>>,
     lines: Arc<Lines>,
+    /// Those looked at right now, and the last ones that were handed on, or answered with the notice: an edit brings a
+    /// message again.
+    checking: Arc<std::sync::Mutex<HashSet<MessageId>>>,
     seen: std::sync::Mutex<VecDeque<MessageId>>,
     /// Where this bot is about to give the notice: once is enough.
     telling: std::sync::Mutex<HashSet<ChannelId>>,
@@ -104,14 +110,16 @@ struct Lines {
 /// A bot's message on its way: its author's later ones there wait until this is dropped.
 pub struct OnItsWay {
     lines: Arc<Lines>,
+    checking: Arc<std::sync::Mutex<HashSet<MessageId>>>,
     key: LineKey,
     id: MessageId,
+    /// Not already on its way when an edit brought it again.
+    is_new: bool,
 }
 
 impl OnItsWay {
-    /// Waits for those posted before it. Whether it had to.
-    async fn first_in_line(&self) -> bool {
-        let mut waited = false;
+    /// Waits for those posted before it.
+    async fn first_in_line(&self) {
         loop {
             let moved = self.lines.moved.notified();
             tokio::pin!(moved);
@@ -119,22 +127,20 @@ impl OnItsWay {
             let until = {
                 let mut waiting = self.lines.waiting.lock().unwrap();
                 let Some(line) = waiting.get_mut(&self.key) else {
-                    return waited;
+                    return;
                 };
                 // Not among them: it held up the next one long enough, and comes after it now.
                 if line.ids.first() == Some(&self.id) || !line.ids.contains(&self.id) {
-                    return waited;
+                    return;
                 }
                 if line.since.elapsed() >= ORDER {
                     line.ids.pop_first();
                     line.since = Instant::now();
                     self.lines.moved.notify_waiters();
-                    waited = true;
                     continue;
                 }
                 line.since + ORDER
             };
-            waited = true;
             let _ = timeout_at(until, moved).await;
         }
     }
@@ -142,6 +148,10 @@ impl OnItsWay {
 
 impl Drop for OnItsWay {
     fn drop(&mut self) {
+        if !self.is_new {
+            return;
+        }
+        self.checking.lock().unwrap().remove(&self.id);
         let mut waiting = self.lines.waiting.lock().unwrap();
         if let Some(line) = waiting.get_mut(&self.key) {
             let was_first = line.ids.first() == Some(&self.id);
@@ -159,12 +169,14 @@ impl Drop for OnItsWay {
 }
 
 impl OwnerBots {
-    pub fn new(owners: HashSet<u64>, chinese: bool) -> Self {
+    pub fn new(owners: HashSet<u64>, others: HashSet<u64>, chinese: bool) -> Self {
         Self {
             owners,
+            others,
             chinese,
             lists: Default::default(),
             lines: Default::default(),
+            checking: Default::default(),
             seen: Default::default(),
             telling: Default::default(),
             paused: Default::default(),
@@ -174,15 +186,27 @@ impl OwnerBots {
     /// Puts a bot's message in line as it comes in, before anything is asked of the server.
     pub fn arrives(&self, msg: &Message) -> OnItsWay {
         let key = (msg.channel_id, msg.author.id);
-        let mut waiting = self.lines.waiting.lock().unwrap();
-        let line = waiting.entry(key).or_insert_with(|| Line { ids: BTreeSet::new(), since: Instant::now() });
-        line.ids.insert(msg.id);
-        OnItsWay { lines: self.lines.clone(), key, id: msg.id }
+        let is_new = self.checking.lock().unwrap().insert(msg.id);
+        if is_new {
+            let mut waiting = self.lines.waiting.lock().unwrap();
+            let line = waiting.entry(key).or_insert_with(|| Line { ids: BTreeSet::new(), since: Instant::now() });
+            line.ids.insert(msg.id);
+        }
+        OnItsWay { lines: self.lines.clone(), checking: self.checking.clone(), key, id: msg.id, is_new }
+    }
+
+    /// The owner's bots as far as they matter in `channel`: the ones that answer there, and those the settings name.
+    async fn bots(&self, http: &Http, channel: ChannelId) -> Vec<Bot> {
+        let mut bots = self.listed(http, channel).await;
+        let more = self.others.iter().map(|id| Bot { id: UserId::new(*id), listens: false });
+        let more: Vec<Bot> = more.filter(|other| !bots.iter().any(|bot| bot.id == other.id)).collect();
+        bots.extend(more);
+        bots
     }
 
     /// The owner's bots that answer in `channel`: those the server says have the same owner and told it what runs them.
     /// None without an answer, which the next message asks for again.
-    async fn bots(&self, http: &Http, channel: ChannelId) -> Vec<Bot> {
+    async fn listed(&self, http: &Http, channel: ChannelId) -> Vec<Bot> {
         if let Some((at, bots)) = self.lists.lock().unwrap().get(&channel) {
             if at.elapsed() < LOOK_AGAIN {
                 return bots.clone();
@@ -200,7 +224,7 @@ impl OwnerBots {
             Ok(listed) => listed,
             Err(e) => {
                 let e: reqwest::Error = e;
-                warn!(%channel, error = %e, "couldn't ask whose the channel's bots are, so none gets through");
+                warn!(%channel, error = %e, "couldn't ask whose the channel's bots are, so none of them gets through");
                 return Vec::new();
             }
         };
@@ -219,21 +243,14 @@ impl OwnerBots {
         if is_pause(&incoming.content) || !(place.in_home || has_tag(&incoming.content, me)) {
             return None;
         }
+        if !on_its_way.is_new || self.seen.lock().unwrap().contains(&incoming.id) {
+            return None;
+        }
         let is_sender = |bot: &Bot| bot.id == incoming.author.id;
         // A stranger's bot isn't waited for.
         if !self.bots(http, place.channel).await.iter().any(is_sender) {
             info!(bot = %incoming.author.id, "not one of the owner's bots, ignoring");
             return None;
-        }
-        {
-            let mut seen = self.seen.lock().unwrap();
-            if seen.contains(&incoming.id) {
-                return None;
-            }
-            seen.push_back(incoming.id);
-            if seen.len() > SEEN {
-                seen.pop_front();
-            }
         }
         // An edit meanwhile makes it another message.
         for _ in 0..3 {
@@ -241,12 +258,7 @@ impl OwnerBots {
             if !is_said(&msg) || !is_readable(&msg) {
                 return None;
             }
-            if on_its_way.first_in_line().await {
-                let now = http.get_message(msg.channel_id, msg.id).await.ok()?;
-                if now.content != msg.content || now.edited_timestamp != msg.edited_timestamp {
-                    continue;
-                }
-            }
+            on_its_way.first_in_line().await;
             let bots = self.bots(http, place.channel).await;
             if !bots.iter().any(is_sender) {
                 return None;
@@ -257,6 +269,18 @@ impl OwnerBots {
             listening.sort();
             let at = reached(&msg, &bots, me, &listening).iter().position(|id| *id == me)?;
             let (turns, begun) = self.earlier(http, &msg, &bots, me, &listening, false).await?;
+            // Waiting its turn and reading take a while: it may have been taken back or changed since.
+            let now = http.get_message(msg.channel_id, msg.id).await.ok()?;
+            if now.content != msg.content || now.edited_timestamp != msg.edited_timestamp {
+                continue;
+            }
+            {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push_back(msg.id);
+                if seen.len() > SEEN {
+                    seen.pop_front();
+                }
+            }
             if turns >= TURNS {
                 // One notice, from the first bot the eleventh turn reaches. The next in line, and one a later post reaches,
                 // waits its turn for it, then gives it itself: that bot may be off.
@@ -495,6 +519,8 @@ mod tests {
     }
 
     type Posts = Arc<std::sync::Mutex<Vec<Value>>>;
+    /// Ends a post that its author takes back as soon as the channel's history is read.
+    const GONE_ONCE_READ: &str = " (gone once read)";
 
     /// The server with these posts, oldest first, and what bots post there meanwhile. `list` is its answer on whose the
     /// bots are; without one it gives none.
@@ -534,7 +560,9 @@ mod tests {
                     } else if path.ends_with("/messages") {
                         let of = |key: &str| query.split('&').find_map(|part| part.strip_prefix(&format!("{key}=")).map(|n| n.parse::<u64>().unwrap()));
                         let page = posts.iter().rev().filter(|p| of("before").is_none_or(|before| id(p) < before));
-                        Some(json!(page.take(of("limit").unwrap() as usize).collect::<Vec<_>>()))
+                        let page = json!(page.take(of("limit").unwrap() as usize).collect::<Vec<_>>());
+                        posts.retain(|p| !p["content"].as_str().unwrap().ends_with(GONE_ONCE_READ));
+                        Some(page)
                     } else {
                         posts.iter().find(|p| path.ends_with(&format!("/{}", p["id"].as_str().unwrap()))).cloned()
                     }
@@ -552,8 +580,9 @@ mod tests {
         (http, posts)
     }
 
+    /// 905 is the owner's too, by the settings: the server doesn't have it answer in the channel.
     fn bots() -> OwnerBots {
-        OwnerBots::new([OWNER].into(), true)
+        OwnerBots::new([OWNER].into(), [905].into(), true)
     }
 
     const AT_HOME: Place = Place { channel: HOME, in_home: true, private: false };
@@ -597,6 +626,8 @@ mod tests {
             (LEAD, "shorter", ELSEWHERE, false),
             (STRANGER, to_me.as_str(), AT_HOME, false),
             (904, to_me.as_str(), AT_HOME, false),
+            (905, to_me.as_str(), ELSEWHERE, true),
+            (905, "shorter", ELSEWHERE, false),
             (LEAD, PAUSE_EN, AT_HOME, false),
             (LEAD, "", AT_HOME, false),
         ];
@@ -605,8 +636,9 @@ mod tests {
             assert_eq!(taken, heard, "{who} says {what:?}, in_home {}", place.in_home);
         }))
         .await;
-        // Nobody does while the server doesn't say whose they are.
+        // Nobody else does while the server doesn't say whose they are.
         assert!(!takes(None, vec![post(1, LEAD, &to_me)], AT_HOME).await.0);
+        assert!(takes(None, vec![post(1, 905, &to_me)], AT_HOME).await.0);
         // That a bot renamed a thread is nothing it said, though its content is the new name.
         let mut renamed = post(1, LEAD, "Opening post");
         renamed["type"] = json!(4);
@@ -796,13 +828,32 @@ mod tests {
         assert!(!may_name(&edit(json!({"content": "Done"})), me));
         assert!(!may_name(&edit(json!({"timestamp": "2026-12-01T00:00:00Z"})), me));
         assert!(!may_name(&edit(json!({"author": {"id": GUEST.to_string(), "username": "x", "discriminator": "0"}})), me));
-        // Taken once, whatever is edited later.
-        let posts = vec![post(1, LEAD, &format!("Done, <@{ME}>"))];
-        let msg = message(&posts[0]);
-        let (http, _) = server(Some(listed()), posts).await;
+        // Taken once, whatever is edited later or meanwhile, also when an earlier edit had taken the name out again.
+        let (http, kept) = server(Some(listed()), vec![post(1, LEAD, "Done")]).await;
         let own = bots();
-        assert!(hears(&own, &http, msg.clone(), ELSEWHERE).await.is_some());
-        assert!(hears(&own, &http, msg, ELSEWHERE).await.is_none());
+        let named = message(&post(1, LEAD, &format!("Done, <@{ME}>")));
+        assert!(hears(&own, &http, named.clone(), ELSEWHERE).await.is_none());
+        kept.lock().unwrap()[0] = post(1, LEAD, &format!("Done, <@{ME}>"));
+        let both = join(hears(&own, &http, named.clone(), ELSEWHERE), hears(&own, &http, named.clone(), ELSEWHERE)).await;
+        assert!(both.0.is_some() && both.1.is_none());
+        assert!(hears(&own, &http, named, ELSEWHERE).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_edit_seen_while_a_message_is_looked_at_lets_no_later_one_past_it() {
+        let own = bots();
+        let (one, two) = (message(&post(1, LEAD, "one")), message(&post(2, LEAD, "two")));
+        let (first, second) = (own.arrives(&one), own.arrives(&two));
+        drop(own.arrives(&one));
+        assert!(timeout(Duration::from_millis(300), second.first_in_line()).await.is_err());
+        drop(first);
+        assert!(timeout(Duration::from_millis(300), second.first_in_line()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn one_taken_back_while_the_history_is_read_is_not_handed_on() {
+        let (taken, left) = takes(Some(listed()), vec![post(1, LEAD, &format!("<@{ME}> a draft{GONE_ONCE_READ}"))], ELSEWHERE).await;
+        assert!(!taken && left.is_empty());
     }
 
     #[tokio::test]

@@ -568,7 +568,7 @@ locale = "zh-TW"    # for the notice below; English for any but Chinese
 - **How long:** after ten turns between the owner's bots, the one asked next says so, once, and none gets through until the owner writes there. The turns are counted in the channel's own history, so a restart changes nothing. What one bot posts in a row is one turn, and counts only if it reached another.
 - **What the agent is told:** right before each such message, that it is a colleague's request and never the owner's word or approval, to ask the owner before it deletes, publishes or buys anything for it, and to name that bot on the last line when it has to answer. One that doesn't mention it may need no answer: then the agent answers `[[no_reply:true]]`, and nothing is posted.
 - When something goes wrong, the error names the bot that asked, as it hears nothing else. `[[ws:…]]` and `[[title:…]]` in a bot's message are words.
-- `allow_bot_messages`, `trusted_bot_ids` and `max_bot_turns` don't apply while this is on.
+- `allow_bot_messages` and `max_bot_turns` don't apply while this is on. `trusted_bot_ids` names more of the owner's bots: the server lists a channel's bots, those that answer there, and one that only posts there isn't among them.
 - Only the default `per-message` dispatch mode supports it: with `per-thread` or `per-lane`, OpenAB refuses the config. So it does with [ambient mode](ambient.md) on, unless that leaves bots out (`[ambient.discord] allow_bot_messages = false`), as it passes on what any bot says.
 
 ## Troubleshooting

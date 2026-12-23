@@ -57,6 +57,9 @@ fn resolve_streaming(platform: &str, adapter_prefers_streaming: bool) -> bool {
         && adapter_prefers_streaming
 }
 
+/// Heads the answer of a session that couldn't be resumed.
+const RESET_NOTICE: &str = "⚠️ _Session expired, starting fresh..._\n\n";
+
 /// fork: what an agent answers to a bot's message that needs no answer (`[discord] owner_bots`).
 pub(crate) const NO_REPLY: &str = "[[no_reply:true]]";
 
@@ -866,7 +869,7 @@ impl AdapterRouter {
                     let mut answer_start = 0usize;
 
                     if reset {
-                        text_buf.push_str("⚠️ _Session expired, starting fresh..._\n\n");
+                        text_buf.push_str(RESET_NOTICE);
                     }
 
                     // Native streaming: defer stream_begin until first Text event
@@ -1272,7 +1275,7 @@ impl AdapterRouter {
                     // person always gets one.
                     let unanswered = !to.is_empty()
                         && response_error.is_none()
-                        && select_delivery_text(&text_buf, answer_start, false).trim() == NO_REPLY;
+                        && select_delivery_text(&text_buf, answer_start, false).trim_start_matches(RESET_NOTICE).trim() == NO_REPLY;
                     let (directives, text_buf) =
                         split_delivery(&text_buf, answer_start, keep_full_text);
                     // The session-reset notice lives at the head of the buffer; a
