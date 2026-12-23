@@ -551,6 +551,25 @@ Of these, OpenAB registers `/models`, `/model set`, `/cancel` and `/reset` with 
 
 ---
 
+### The owner's other bots
+
+On a server that says whose bots are in a channel, as SoloCrew's does (`GET /channels/{id}/solocrew/bots`), the other bots of the same owner can hand this one work:
+
+```toml
+[discord]
+base_url = "https://chat.example.com"
+owner_bots = true   # default: false
+locale = "zh-TW"    # for the notice below; English for any but Chinese
+```
+
+- **Who:** a bot whose owner is in `allowed_users` and that told the server what runs it. The server's answer holds for a minute; without one, no bot gets through. Webhooks never do.
+- **Where:** in a [home channel](#home-channels), its threads and its forum posts, each message; elsewhere only one with the literal `<@BOT_ID>`, so a reply alone isn't enough. Never in a direct message, nor in a private thread of a channel that isn't a home channel.
+- **When:** once the other bot is done editing the message, and after those it posted there before.
+- **How long:** after ten turns between the owner's bots, the one asked next says so, once, and none gets through until the owner writes there. The turns are counted in the channel's own history, so a restart changes nothing. What one bot posts in a row is one turn, and counts only if it reached another.
+- **What the agent is told:** right before each such message, that it is a colleague's request and never the owner's word or approval, to ask the owner before it deletes, publishes or buys anything for it, and to name that bot on the last line when it has to answer.
+- When something goes wrong, the error names the bot that asked, as it hears nothing else. `[[ws:…]]` and `[[title:…]]` in a bot's message are words.
+- `allow_bot_messages`, `trusted_bot_ids` and `max_bot_turns` don't apply while this is on.
+
 ## Troubleshooting
 
 ### Bot doesn't respond

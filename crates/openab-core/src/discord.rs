@@ -1735,7 +1735,6 @@ impl EventHandler for Handler {
 
             let sender_id = sender.sender_id.clone();
             let sender_name = sender.sender_name.clone();
-            let is_bot = sender.is_bot;
 
             // Shared ingress trust gate (L3 identity). Redundant-but-matching with
             // Discord's own user check that already ran pre-dispatch, so it cannot
@@ -1778,7 +1777,7 @@ impl EventHandler for Handler {
                 estimated_tokens,
                 other_bot_present: other_bot_present_flag,
                 // fork: a bot hears only what names it, so what goes wrong has to as well.
-                recipient: is_bot.then(|| (sender_id, String::new())),
+                recipient: from_bot.then(|| (sender_id, String::new())),
             };
             if let Err(e) = dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)

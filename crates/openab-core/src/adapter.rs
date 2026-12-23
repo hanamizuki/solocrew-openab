@@ -2174,6 +2174,15 @@ mod tests {
         }
     }
 
+    /// fork: what goes wrong names the bot that asked, on Discord alone: elsewhere a recipient is a person.
+    #[test]
+    fn what_goes_wrong_names_the_bot_that_asked() {
+        let who = ("901".to_string(), String::new());
+        assert_eq!(asking_bot("discord", Some(&who)), "<@901> ");
+        assert_eq!(asking_bot("discord", None), "");
+        assert_eq!(asking_bot("slack", Some(&who)), "");
+    }
+
     #[test]
     fn a_reply_that_fits_is_not_split_to_make_room_for_its_mentions() {
         let mentions = vec!["<@123>".to_string()];

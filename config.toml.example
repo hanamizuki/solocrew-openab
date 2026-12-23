@@ -25,6 +25,7 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
 # new_thread_channels = []             # the first message of each new thread/forum post here: answered
 #                                      # without @mention (allowed users only); see docs/discord.md
 # forum_guidelines = false             # true = tell the agent the post guidelines of the forum it answers in
+# owner_bots = false                   # true = the owner's other bots can hand this one work (SoloCrew servers)
 
 # [slack]
 # bot_token = "${SLACK_BOT_TOKEN}"     # Bot User OAuth Token (xoxb-...)

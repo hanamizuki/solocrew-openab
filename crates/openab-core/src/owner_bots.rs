@@ -174,11 +174,12 @@ impl OwnerBots {
             info!(bot = %msg.author.id, "not one of the owner's bots, ignoring");
             return None;
         }
+        // What only the gateway says, which the checks after this one and the sender's name go by.
+        let (guild_id, member) = (msg.guild_id, msg.member.clone());
         // This takes a second at least, by when those posted along with it are in line as well.
         let mut msg = settled(http, msg).await?;
         on_its_way.first_in_line().await;
-        // What REST gives back leaves this out, and the checks after this one go by it.
-        msg.guild_id = msg.guild_id.or(Some(1.into()));
+        (msg.guild_id, msg.member) = (guild_id, member);
         let mut listening: Vec<UserId> = bots.iter().filter(|b| b.listens && b.id != me).map(|b| b.id).collect();
         if in_home {
             listening.push(me);
@@ -426,6 +427,18 @@ mod tests {
         futures_util::future::join_all(run).await;
         // Nobody does while the server doesn't say whose they are.
         assert!(!takes(None, vec![post(1, LEAD, &to_me)], true).await.0);
+    }
+
+    #[tokio::test]
+    async fn what_goes_on_is_the_message_as_edited_with_what_only_the_gateway_says() {
+        let (http, _) = server(Some(listed()), vec![post(1, LEAD, "a draft, please, of 800 words")]).await;
+        let mut first = post(1, LEAD, "a draft");
+        first["guild_id"] = json!("100");
+        first["member"] = json!({"nick": "Lead", "roles": [], "joined_at": null, "deaf": false, "mute": false});
+        let (taken, _) = bots().take(&http, message(&first), UserId::new(ME), HOME, true).await.unwrap();
+        assert_eq!(taken.content, "a draft, please, of 800 words");
+        assert_eq!(taken.guild_id.map(|id| id.get()), Some(100));
+        assert_eq!(taken.member.unwrap().nick.as_deref(), Some("Lead"));
     }
 
     #[tokio::test]
