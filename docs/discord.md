@@ -543,7 +543,7 @@ Such a server need not have the menus Discord runs [slash commands](slash-comman
 | `/cancel` | Stops what the agent is doing |
 | `/reset` | Ends the session, so the next message starts a new one |
 
-They go for the thread, DM or channel they are sent in, and the answer is a message there. `/models` and the others that need the session wait for an answer under way to end, and after two seconds say that they aren't done; `/cancel` and `/reset` don't wait. `/model` or `/agent` with anything else after it is answered with how to use it.
+They go for the thread, DM or channel they are sent in, and the answer is a message there. `/models` and the others that need the session wait for an answer under way to end, and after two seconds say that they aren't done; `/cancel` and `/reset` don't wait. `/model` or `/agent` with anything else after it doesn't reach the agent either: once there is a session, it is answered with how to use it.
 
 Only a user the bot answers can send them, with an @mention of it, in a DM or in a [home channel](#home-channels). Elsewhere, a command without an @mention is a message like any other, as is one with a file or a second line, one for someone else (`@OtherBot /reset`, or a reply to them without an @mention of this bot) and one that isn't listed, such as a command of the agent's own CLI (`/compact`).
 

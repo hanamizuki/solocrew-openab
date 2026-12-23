@@ -2162,14 +2162,14 @@ const TYPED_COMMAND_NOTICE: std::time::Duration = std::time::Duration::from_secs
 const TYPED_COMMAND_WAITS: &str =
     "⏳ This isn't done yet. If I'm working on something, it comes right after.";
 
-/// fork: whether a message is the bot's answer to a `/reset`, by how each of
-/// those begins (`Handler::reset`).
+/// fork: whether a message is one of the bot's answers to a `/reset`
+/// (`Handler::reset`).
 fn is_reset_answer(msg: &Message, bot_id: UserId) -> bool {
-    let begins = |with: &str| msg.content.starts_with(with);
+    let said = msg.content.as_str();
     msg.author.id == bot_id
-        && (begins("🔄 Session reset.")
-            || begins("🔄 Dropped ")
-            || begins("⚠️ No active session to reset."))
+        && (said.starts_with("🔄 Session reset.")
+            || said.starts_with("⚠️ No active session to reset.")
+            || (said.starts_with("🔄 Dropped ") && said.ends_with(" No active session to reset.")))
 }
 
 /// fork: whether the commands are typed, as a message to the bot: on a
@@ -4572,6 +4572,8 @@ done"#;
             let reset = answer("/reset").await.unwrap();
             assert!(reset.starts_with("🔄 Session reset."));
             assert!(is_reset(1, &reset) && !is_reset(2, &reset) && !is_reset(1, "/reset"));
+            assert!(is_reset(1, "🔄 Dropped 2 buffered message(s). No active session to reset."));
+            assert!(!is_reset(1, "🔄 Dropped two old dependencies."));
             assert!(!pool.has_active_session("discord:500").await);
         }
     }
