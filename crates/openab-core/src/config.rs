@@ -1877,10 +1877,10 @@ pub struct PoolConfig {
     /// session creation fails. Default false (legacy: mismatches are ignored).
     #[serde(default)]
     pub strict_default_config_options: bool,
-    /// fork: the config options every conversation has, by their IDs (e.g. `model`, `reasoning_effort`), unless they were
-    /// set in it by command (`/model set`): given as it begins and again as it is resumed, since an agent may go on with
-    /// other ones then. In the IDs' order, so a model comes before its effort. One the agent refuses is left as the agent
-    /// has it, as are those after it, and never sent as a prompt; one it doesn't offer is passed over.
+    /// fork: the config options every conversation has, by their IDs (e.g. `model`, `reasoning_effort`): given as it begins
+    /// and again as it is resumed, since an agent may go on with other ones then. In the IDs' order, so a model comes
+    /// before its effort. One the agent doesn't take is left as the agent has it, as are those after it, and never sent as
+    /// a prompt; one it doesn't offer is passed over.
     #[serde(default)]
     pub session_options: BTreeMap<String, String>,
     /// Seconds without agent output after which late workflow output is
