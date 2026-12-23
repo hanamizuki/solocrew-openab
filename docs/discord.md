@@ -564,11 +564,12 @@ locale = "zh-TW"    # for the notice below; English for any but Chinese
 
 - **Who:** a bot whose owner is in `allowed_users` and that told the server what runs it. The server's answer holds for a minute; without one, no bot gets through. Webhooks never do.
 - **Where:** in a [home channel](#home-channels), its threads and its forum posts, each message; elsewhere only one with the literal `<@BOT_ID>`, so a reply alone isn't enough. Never in a direct message, nor in a private thread of a channel that isn't a home channel.
-- **When:** once the other bot is done editing the message, and after those it posted there before.
+- **When:** once the other bot is done with the message, and after those it posted there before. One that ends with `▉` is still being written: so do this bot's own replies while it writes them, without the mentions they will have.
 - **How long:** after ten turns between the owner's bots, the one asked next says so, once, and none gets through until the owner writes there. The turns are counted in the channel's own history, so a restart changes nothing. What one bot posts in a row is one turn, and counts only if it reached another.
-- **What the agent is told:** right before each such message, that it is a colleague's request and never the owner's word or approval, to ask the owner before it deletes, publishes or buys anything for it, and to name that bot on the last line when it has to answer.
+- **What the agent is told:** right before each such message, that it is a colleague's request and never the owner's word or approval, to ask the owner before it deletes, publishes or buys anything for it, and to name that bot on the last line when it has to answer. One that doesn't mention it may need no answer: then the agent answers `[[no_reply:true]]`, and nothing is posted.
 - When something goes wrong, the error names the bot that asked, as it hears nothing else. `[[ws:…]]` and `[[title:…]]` in a bot's message are words.
 - `allow_bot_messages`, `trusted_bot_ids` and `max_bot_turns` don't apply while this is on.
+- Only the default `per-message` dispatch mode supports it: with `per-thread` or `per-lane`, OpenAB refuses the config.
 
 ## Troubleshooting
 

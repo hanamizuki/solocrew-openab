@@ -679,7 +679,7 @@ async fn dispatch_batch(
     // fork: where the agent works and what a thread is called are for people to say: from a bot they are words.
     let parse_result = batch
         .first()
-        .filter(|_| to.is_empty())
+        .filter(|first| crate::adapter::asking_bot(adapter.platform(), first.recipient.as_ref()).is_empty())
         .map(|first_msg| crate::directives::parse_directives(&first_msg.prompt));
 
     // Tentatively resolve [[ws:...]] — if resolution fails and the session turns out to
@@ -1374,6 +1374,8 @@ mod tests {
     #[derive(Clone)]
     struct RecordedDispatch {
         block_count: usize,
+        /// fork: the last text block.
+        words: String,
         other_bot_present: bool,
         dispatch_channel: ChannelRef,
     }
@@ -1442,6 +1444,14 @@ mod tests {
         ) -> Result<()> {
             self.calls.lock().unwrap().push(RecordedDispatch {
                 block_count: content_blocks.len(),
+                words: content_blocks
+                    .iter()
+                    .rev()
+                    .find_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
                 other_bot_present,
                 dispatch_channel: thread_channel.clone(),
             });
@@ -1455,12 +1465,12 @@ mod tests {
     /// Mock `ChatAdapter` — every method is a no-op success. The dispatch loop
     /// invokes `add_reaction` (queued 👀), `platform`, and on the error path
     /// `send_message`; nothing else needs real behavior here.
-    struct MockChatAdapter;
+    struct MockChatAdapter(&'static str);
 
     #[async_trait]
     impl ChatAdapter for MockChatAdapter {
         fn platform(&self) -> &'static str {
-            "mock"
+            self.0
         }
         fn message_limit(&self) -> usize {
             2000
@@ -1530,7 +1540,7 @@ mod tests {
     ) -> Vec<RecordedDispatch> {
         let mock = Arc::new(MockDispatchTarget::new());
         let target: Arc<dyn DispatchTarget> = mock.clone();
-        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("mock"));
         let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(msgs.len().max(1));
         for m in msgs {
             tx.send(m).await.unwrap();
@@ -1550,6 +1560,19 @@ mod tests {
         .await;
 
         mock.calls()
+    }
+
+    /// fork: a person's `[[title:…]]` is taken and carried out, a bot's reaches the agent as it is.
+    #[tokio::test]
+    async fn a_bots_directives_are_words() {
+        for (who, words) in [(None, "hi"), (Some(("901".to_string(), String::new())), "[[title:New name]]\nhi")] {
+            let mock = Arc::new(MockDispatchTarget::new());
+            let target: Arc<dyn DispatchTarget> = mock.clone();
+            let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("discord"));
+            let msg = BufferedMessage { recipient: who, ..make_msg("[[title:New name]]\nhi", 1) };
+            dispatch_batch("k", &make_channel("T"), &target, &adapter, vec![msg], false).await;
+            assert_eq!(mock.calls()[0].words, words);
+        }
     }
 
     #[tokio::test]
@@ -1607,7 +1630,7 @@ mod tests {
     async fn consumer_dispatch_preserves_thread_route_while_refreshing_origin_event_id() {
         let mock = Arc::new(MockDispatchTarget::new());
         let target: Arc<dyn DispatchTarget> = mock.clone();
-        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("mock"));
         let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(1);
 
         let mut msg = make_msg("hi", 10);
@@ -1663,7 +1686,7 @@ mod tests {
         // "all senders dropped" branch.
         let mock = Arc::new(MockDispatchTarget::new());
         let target: Arc<dyn DispatchTarget> = mock.clone();
-        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("mock"));
         let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(1);
         let consumer = tokio::spawn(consumer_loop(
             "mock:T".into(),
@@ -1701,7 +1724,7 @@ mod tests {
             BatchGrouping::Thread,
             DEFAULT_CONSUMER_IDLE_TIMEOUT,
         );
-        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("mock"));
 
         let key = "mock:T".to_string();
         let parked = {

@@ -2552,6 +2552,11 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
                 || d.message_processing_mode == MessageProcessingMode::Message,
             "discord.thread_history_messages requires message_processing_mode = \"per-message\""
         );
+        // A batch can hold what a person and several bots said, which each go by rules of their own.
+        anyhow::ensure!(
+            !d.owner_bots || d.message_processing_mode == MessageProcessingMode::Message,
+            "discord.owner_bots requires message_processing_mode = \"per-message\""
+        );
     }
     if let Some(ref s) = config.slack {
         anyhow::ensure!(
@@ -4175,6 +4180,25 @@ command = "echo"
     fn thread_history_messages_defaults_to_off() {
         let cfg = parse_config(MINIMAL_TOML, "test").unwrap();
         assert_eq!(cfg.discord.unwrap().thread_history_messages, 0);
+    }
+
+    #[test]
+    fn owner_bots_are_off_by_default_and_take_no_batches() {
+        let toml = r#"
+[discord]
+bot_token = "t"
+owner_bots = true
+message_processing_mode = "per-thread"
+
+[agent]
+command = "echo"
+"#;
+        let err = parse_config(toml, "test").unwrap_err();
+        assert!(format!("{err:#}").contains("owner_bots requires message_processing_mode"));
+        let one_by_one = toml.replace("per-thread", "per-message");
+        assert!(parse_config(&one_by_one, "test").unwrap().discord.unwrap().owner_bots);
+        let unset = one_by_one.replace("owner_bots = true", "");
+        assert!(!parse_config(&unset, "test").unwrap().discord.unwrap().owner_bots);
     }
 
     #[test]

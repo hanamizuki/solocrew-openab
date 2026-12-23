@@ -286,11 +286,13 @@ fn site_message_limit(site: &serde_json::Value) -> Option<usize> {
 
 pub struct DiscordAdapter {
     http: Arc<Http>,
+    /// fork: other bots read what it posts (`[discord] owner_bots`).
+    owner_bots: bool,
 }
 
 impl DiscordAdapter {
     pub fn new(http: Arc<Http>) -> Self {
-        Self { http }
+        Self { http, owner_bots: false }
     }
 
     /// Resolve the effective Discord channel ID from a ChannelRef.
@@ -403,6 +405,13 @@ impl ChatAdapter for DiscordAdapter {
 
     fn use_streaming(&self, other_bot_present: bool) -> bool {
         !other_bot_present
+    }
+
+    fn draft(&self, text: String) -> String {
+        match self.owner_bots {
+            true => crate::owner_bots::draft(&text),
+            false => text,
+        }
     }
 
     /// Native Discord typing status (`POST /channels/{id}/typing`), refreshed
@@ -849,6 +858,12 @@ impl EventHandler for Handler {
     async fn message(&self, ctx: Context, msg: Message) {
         let bot_id = ctx.cache.current_user().id;
 
+        // fork: in line as it comes in, before anything is awaited: its author's later ones go to the agent after it.
+        let on_its_way = match &self.owner_bots {
+            Some(owner_bots) if msg.author.bot && msg.author.id != bot_id => Some(owner_bots.arrives(&msg)),
+            _ => None,
+        };
+
         // Early multibot detection: cache that another bot is present.
         // Runs before self-check and bot gating so we always detect other bots. (#481)
         if msg.author.bot && msg.author.id != bot_id {
@@ -970,7 +985,7 @@ impl EventHandler for Handler {
 
         let adapter = self
             .adapter
-            .get_or_init(|| Arc::new(DiscordAdapter::new(ctx.http.clone())))
+            .get_or_init(|| Arc::new(DiscordAdapter { http: ctx.http.clone(), owner_bots: self.owner_bots.is_some() }))
             .clone();
 
         let channel_id = msg.channel_id.get();
@@ -1227,18 +1242,23 @@ impl EventHandler for Handler {
         }
 
         // fork: one the owner's other bot said to this one is answered as one that mentions it.
-        let (msg, is_mentioned, on_its_way) = match &self.owner_bots {
+        let (msg, is_mentioned) = match &self.owner_bots {
             Some(owner_bots) if from_bot => {
                 if !crate::owner_bots::may_be_heard(kind, in_home) {
                     return;
                 }
-                let place = structural_parent_id.map_or(msg.channel_id, ChannelId::new);
-                match owner_bots.take(&ctx.http, msg, bot_id, place, in_home).await {
-                    Some((msg, on_its_way)) => (msg, true, Some(on_its_way)),
+                let place = crate::owner_bots::Place {
+                    channel: structural_parent_id.map_or(msg.channel_id, ChannelId::new),
+                    in_home,
+                    private: kind == Some(serenity::model::channel::ChannelType::PrivateThread),
+                };
+                let Some(on_its_way) = &on_its_way else { return };
+                match owner_bots.take(&ctx.http, msg, on_its_way, bot_id, place).await {
+                    Some(msg) => (msg, true),
                     None => return,
                 }
             }
-            _ => (msg, is_mentioned, None),
+            _ => (msg, is_mentioned),
         };
 
         // --- Ambient Mode routing ---
@@ -1641,7 +1661,7 @@ impl EventHandler for Handler {
         // fork: right before what a bot says, what its word is worth: a conversation begun before is told it as well.
         if from_bot {
             extra_blocks.push(ContentBlock::Text {
-                text: crate::owner_bots::about(msg.author.id),
+                text: crate::owner_bots::about(&msg, bot_id),
             });
         }
 
@@ -1845,7 +1865,7 @@ impl EventHandler for Handler {
 
         let adapter = self
             .adapter
-            .get_or_init(|| Arc::new(DiscordAdapter::new(ctx.http.clone())))
+            .get_or_init(|| Arc::new(DiscordAdapter { http: ctx.http.clone(), owner_bots: self.owner_bots.is_some() }))
             .clone();
 
         let channel_id = reaction.channel_id;

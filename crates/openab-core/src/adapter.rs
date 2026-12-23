@@ -22,6 +22,8 @@ use crate::reactions::StatusReactionController;
 pub struct OutputDirectives {
     /// Message ID to reply to (Discord: message_reference)
     pub reply_to: Option<String>,
+    /// fork: another bot's message needs no answer: with nothing else in the output, nothing is posted.
+    pub no_reply: bool,
 }
 
 /// Chunk limit for delivering a reply on `platform`. ACP is a WebSocket transport with
@@ -84,6 +86,7 @@ pub fn parse_output_directives(content: &str) -> (OutputDirectives, String) {
                                 directives.reply_to = Some(v.to_string());
                             }
                         }
+                        "no_reply" => directives.no_reply = value.trim() == "true",
                         _ => {
                             tracing::debug!(key = key.trim(), "unknown output directive ignored");
                         }
@@ -496,6 +499,11 @@ pub trait ChatAdapter: Send + Sync + 'static {
     /// not be detected until the next message. This is acceptable: the first
     /// response may stream, but subsequent ones will correctly use send-once.
     fn use_streaming(&self, other_bot_present: bool) -> bool;
+
+    /// fork: a reply as it is shown while the agent still writes it.
+    fn draft(&self, text: String) -> String {
+        text
+    }
 
     /// Whether to send the "…" placeholder message before streaming starts.
     /// Default: true. Platforms using drafts (e.g. Telegram Rich Messages) can
@@ -1272,6 +1280,8 @@ impl AdapterRouter {
                     // Build final content
                     let final_content =
                         display_for(platform_is_acp, &tool_lines, &text_buf, false, tool_display);
+                    // fork: only for a bot: a person always gets an answer. With one there, nothing was shown yet.
+                    let unanswered = directives.no_reply && !to.is_empty() && response_error.is_none() && final_content.is_empty();
                     let final_content = if final_content.is_empty() {
                         if turn_result.is_silent_failure() {
                             warn!(
@@ -1290,7 +1300,9 @@ impl AdapterRouter {
                     };
 
                     let final_content = markdown::convert_tables(&final_content, table_mode);
-                    let chunks = if adapter.platform() == "discord" {
+                    let chunks = if unanswered {
+                        Vec::new()
+                    } else if adapter.platform() == "discord" {
                         let mentions = extract_mentions(&final_content);
                         let message_limit = adapter.delivery_limit(&final_content).await;
                         let chunks = format::split_message(
@@ -1660,7 +1672,7 @@ async fn publish_stream_update(
         if let Some(slot) = slot {
             if slot.lock().unwrap().is_none() {
                 match adapter
-                    .send_message(channel, &stream_display(&content, limit))
+                    .send_message(channel, &adapter.draft(stream_display(&content, limit)))
                     .await
                 {
                     Ok(msg) => {
@@ -1710,7 +1722,7 @@ fn spawn_lazy_cosmetic_edit_loop(
                 if content != last && !content.is_empty() {
                     let existing = slot.lock().unwrap().clone();
                     if let Some(msg) = existing {
-                        let display = stream_display(&content, limit);
+                        let display = edit_adapter.draft(stream_display(&content, limit));
                         match edit_adapter.edit_message(&msg, &display).await {
                             Ok(_) => {
                                 consecutive_failures = 0;
