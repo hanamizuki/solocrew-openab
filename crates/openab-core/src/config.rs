@@ -583,6 +583,10 @@ pub struct DiscordConfig {
     /// owner's bots. Default: false.
     #[serde(default)]
     pub owner_bots: bool,
+    /// fork: on a SoloCrew server, whom the bot's owner lets talk to it may do so too, by the server's list, in the guild of
+    /// the bot's own channel but not in direct messages (`talkers`). `allowed_users` names the owner. Default: false.
+    #[serde(default)]
+    pub talkers: bool,
     /// fork: the language of what the bot says by itself, such as `zh-TW`; English for any but Chinese.
     #[serde(default)]
     pub locale: String,
@@ -2580,6 +2584,15 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
             !(d.owner_bots && ambient.enabled && ambient.discord.allow_bot_messages),
             "discord.owner_bots requires ambient.discord.allow_bot_messages = false: ambient mode passes on what any bot says"
         );
+        // With everyone allowed, each of them would be taken for the owner.
+        anyhow::ensure!(
+            !d.talkers || (!d.allowed_users.is_empty() && d.allow_all_users != Some(true)),
+            "discord.talkers requires the bot's owner in allowed_users, without allow_all_users"
+        );
+        anyhow::ensure!(
+            !(d.talkers && ambient.enabled),
+            "discord.talkers requires ambient.enabled = false: ambient mode passes on what anyone says"
+        );
     }
     if let Some(ref s) = config.slack {
         anyhow::ensure!(
@@ -4226,6 +4239,19 @@ command = "echo"
         assert!(parse_config(&format!("{ambient}\n[ambient.discord]\nallow_bot_messages = false\n"), "test").is_ok());
         let unset = one_by_one.replace("owner_bots = true", "");
         assert!(!parse_config(&unset, "test").unwrap().discord.unwrap().owner_bots);
+    }
+
+    #[test]
+    fn talkers_are_off_by_default_and_take_an_owner() {
+        let toml = |more: &str| format!("[discord]\nbot_token = \"t\"\n{more}\n[agent]\ncommand = \"echo\"\n");
+        let refused = |more: &str| format!("{:#}", parse_config(&toml(more), "test").unwrap_err());
+        let set = "talkers = true\nallowed_users = [\"7\"]";
+        assert!(!parse_config(&toml("allowed_users = [\"7\"]"), "test").unwrap().discord.unwrap().talkers);
+        assert!(parse_config(&toml(set), "test").unwrap().discord.unwrap().talkers);
+        // Everyone would be taken for the owner.
+        assert!(refused("talkers = true").contains("talkers requires the bot's owner in allowed_users"));
+        assert!(refused(&format!("{set}\nallow_all_users = true")).contains("talkers requires the bot's owner in allowed_users"));
+        assert!(refused(&format!("{set}\n[ambient]\nenabled = true")).contains("talkers requires ambient.enabled = false"));
     }
 
     #[test]

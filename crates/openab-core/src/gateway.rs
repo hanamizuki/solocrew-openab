@@ -1289,6 +1289,7 @@ pub async fn run_gateway_adapter(
                                             // TODO: implement gateway multibot detection
                                             other_bot_present: false,
                                             recipient: None, // Slack-only (assistant mode); N/A for gateway
+                                            is_request: false,
                                         };
                                         if let Err(e) = dispatcher
                                             .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -1739,6 +1740,7 @@ pub async fn process_gateway_event(
             estimated_tokens,
             other_bot_present: false,
             recipient: None,
+            is_request: false,
         };
         if let Err(e) = dispatcher
             .submit(thread_key, thread_channel, adapter, buf_msg)

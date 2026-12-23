@@ -1748,6 +1748,7 @@ async fn main() -> anyhow::Result<()> {
             owner_bots: discord_cfg.owner_bots.then(|| {
                 openab_core::owner_bots::OwnerBots::new(owners, others, discord_cfg.locale.starts_with("zh"))
             }),
+            talkers: discord_cfg.talkers.then(Default::default),
             max_bot_turns: discord_cfg.max_bot_turns,
             bot_turns: tokio::sync::Mutex::new(bot_turns::BotTurnTracker::new(
                 discord_cfg.max_bot_turns,

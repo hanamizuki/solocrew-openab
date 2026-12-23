@@ -36,6 +36,8 @@ pub mod forum_guidelines;
 #[cfg(feature = "discord")]
 pub mod owner_bots;
 #[cfg(feature = "discord")]
+pub mod talkers;
+#[cfg(feature = "discord")]
 pub mod ambient;
 #[cfg(feature = "slack")]
 pub mod slack;

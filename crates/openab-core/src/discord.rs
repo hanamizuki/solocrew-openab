@@ -750,6 +750,8 @@ pub struct Handler {
     pub forum_guidelines: Option<ForumGuidelines>,
     /// fork: the owner's other bots, when they may talk to this one (`[discord] owner_bots`).
     pub owner_bots: Option<crate::owner_bots::OwnerBots>,
+    /// fork: whom the bot's owner lets talk to it, when it goes by the server's list (`[discord] talkers`).
+    pub talkers: Option<crate::talkers::Talkers>,
     /// Configurable soft limit on bot turns per thread (reset by human message).
     pub max_bot_turns: u32,
     /// Per-thread bot turn tracker. Both counters reset on human msg.
@@ -1352,6 +1354,12 @@ impl EventHandler for Handler {
             &self.allowed_users,
             msg.author.id.get(),
         );
+        // fork: someone the bot's owner lets talk to it is answered as they are, but in direct messages.
+        let by_list = match &self.talkers {
+            Some(talkers) if !user_allowed => talkers.lets(&ctx.http, bot_id, &msg).await,
+            _ => false,
+        };
+        let user_allowed = user_allowed || by_list;
         let home = home_route(
             in_home,
             msg.kind,
@@ -1461,7 +1469,7 @@ impl EventHandler for Handler {
         // fork: a command typed to the bot is answered where it was sent.
         let typed = |msg: &Message| {
             takes_typed_commands(&ctx.http)
-                .then(|| self.typed_text(msg, bot_id, is_dm || in_home))
+                .then(|| self.typed_text(msg, bot_id, is_dm || in_home, by_list))
                 .flatten()
         };
         if let Some(text) = typed(&msg) {
@@ -1684,11 +1692,15 @@ impl EventHandler for Handler {
             }
         }
 
-        // fork: right before what a bot says, what its word is worth: a conversation begun before is told it as well.
-        if from_bot {
-            extra_blocks.push(ContentBlock::Text {
-                text: crate::owner_bots::about(&msg, bot_id),
-            });
+        // fork: right before what a bot says, or someone else the owner lets talk to it, and before what is attached: what
+        // their word is worth. A conversation begun before is told it as well.
+        let worth = if from_bot {
+            Some(crate::owner_bots::about(&msg, bot_id))
+        } else {
+            by_list.then(|| crate::talkers::about(&self.allowed_users))
+        };
+        if let Some(text) = worth {
+            extra_blocks.insert(0, ContentBlock::Text { text });
         }
 
         // In front of everything else, including a voice transcript, which the loop above
@@ -1793,7 +1805,8 @@ impl EventHandler for Handler {
             // Running it on bots would wrongly drop trusted bot-to-bot messages
             // when allow_all_users=false (multi-agent). See PR #1270 review F1.
             // Phase 1c makes this authoritative and removes the scattered check.
-            if l3_gate_applies(sender.is_bot) {
+            // fork: it knows `allowed_users` alone, not whom the server's list has.
+            if l3_gate_applies(sender.is_bot) && !by_list {
                 let decision = gate_router.gate_incoming(
                     "discord",
                     &thread_channel.channel_id,
@@ -1824,6 +1837,7 @@ impl EventHandler for Handler {
                 other_bot_present: other_bot_present_flag,
                 // fork: a bot hears only what names it, so what goes wrong has to as well.
                 recipient: from_bot.then(|| (sender_id, String::new())),
+                is_request: from_bot || by_list,
             };
             if let Err(e) = dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -2089,6 +2103,7 @@ impl EventHandler for Handler {
                 estimated_tokens,
                 other_bot_present,
                 recipient: None,
+                is_request: false,
             };
 
             if let Err(e) = dispatcher
@@ -2549,8 +2564,10 @@ impl Handler {
     /// fork: what a message says without its @mention of the bot, when it can be a
     /// command typed to it: one line from someone the bot answers, with nothing
     /// attached and as it was sent, that @mentions the bot or is in a DM or home
-    /// channel (`its_own`). There a reply to someone else is for them.
-    fn typed_text(&self, msg: &Message, bot_id: UserId, its_own: bool) -> Option<String> {
+    /// channel (`its_own`). There a reply to someone else is for them. `by_list`: its
+    /// owner lets them talk to it, but not choose its mode (`/agent`), which is what it
+    /// may do without asking.
+    fn typed_text(&self, msg: &Message, bot_id: UserId, its_own: bool, by_list: bool) -> Option<String> {
         let replied_to = msg.referenced_message.as_ref().map(|m| m.author.id);
         let for_another = msg.message_reference.is_some() && replied_to != Some(bot_id);
         let user = msg.author.id.get();
@@ -2561,7 +2578,10 @@ impl Handler {
             && msg.edited_timestamp.is_none()
             && !text.contains('\n')
             && !msg.author.bot
-            && !is_denied_user(false, self.allow_all_users, &self.allowed_users, user)
+            && match by_list {
+                true => !text.starts_with("/agent"),
+                false => !is_denied_user(false, self.allow_all_users, &self.allowed_users, user),
+            }
             && (self.is_mentioned(msg, bot_id) || (its_own && !for_another));
         can_be.then_some(text)
     }
@@ -4660,6 +4680,7 @@ done"#;
                 thread_history_messages: 0,
                 forum_guidelines: None,
                 owner_bots: None,
+                talkers: None,
                 max_bot_turns: 1,
                 bot_turns: tokio::sync::Mutex::new(BotTurnTracker::new(1)),
                 allow_dm: true,
@@ -4742,7 +4763,7 @@ done"#;
                 "proxy_url": "https://x.example/a.png"
             }]});
             let text =
-                |text: &str, more, its_own| handler.typed_text(&message(text, more), bot, its_own);
+                |text: &str, more, its_own| handler.typed_text(&message(text, more), bot, its_own, false);
             let reset = Some("/reset".to_string());
             // Where the bot is spoken to without an @mention, and where it isn't.
             assert_eq!(text("/reset", none(), true), reset);
@@ -4754,6 +4775,15 @@ done"#;
             assert_eq!(text("<@1> /reset", reply(2), true), reset);
             // Someone else's, another bot's, a thread's new name, one with more.
             assert_eq!(text("<@1> /reset", user("8", false), true), None);
+            // Unless the bot's owner lets them talk to it.
+            let theirs = message("<@1> /reset", user("8", false));
+            assert_eq!(handler.typed_text(&theirs, bot, false, true), reset);
+            // What the agent may do without asking stays the owner's to choose.
+            for mode in ["/agents", "/agent", "/agent set full-access"] {
+                let theirs = message(mode, user("8", false));
+                assert_eq!(handler.typed_text(&theirs, bot, true, true), None);
+                assert_eq!(text(mode, none(), true), Some(mode.to_string()));
+            }
             assert_eq!(text("<@1> /reset", user("7", true), true), None);
             assert_eq!(
                 text("<@1> /reset", serde_json::json!({"type": 4}), true),
