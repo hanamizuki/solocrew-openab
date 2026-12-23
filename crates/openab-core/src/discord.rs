@@ -1388,8 +1388,7 @@ impl EventHandler for Handler {
 
         let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
 
-        // fork: a command typed to the bot is answered where it was sent, and one
-        // that ended the session keeps what came before it from the next.
+        // fork: a command typed to the bot is answered where it was sent.
         let typed = |msg: &Message| {
             takes_typed_commands(&ctx.http)
                 .then(|| self.typed_text(msg, bot_id, is_dm || in_home))
@@ -1408,7 +1407,12 @@ impl EventHandler for Handler {
             &ctx.http,
             self.router.pool(),
             &msg,
-            |earlier| typed(earlier).as_deref() == Some("/reset"),
+            // fork: what came before a typed `/reset` is forgotten. The answer to it
+            // stands in for one that was edited or deleted since.
+            |earlier| {
+                typed(earlier).as_deref() == Some("/reset")
+                    || (takes_typed_commands(&ctx.http) && is_reset_answer(earlier, bot_id))
+            },
             self.thread_history_messages,
             is_structural_thread,
             // The message a thread was started from lives in the parent channel: show it
@@ -2155,7 +2159,18 @@ impl EventHandler for Handler {
 
 /// fork: how soon a typed command that can't be carried out yet says so.
 const TYPED_COMMAND_NOTICE: std::time::Duration = std::time::Duration::from_secs(2);
-const TYPED_COMMAND_WAITS: &str = "⏳ I'll do this once I'm done with what I'm working on.";
+const TYPED_COMMAND_WAITS: &str =
+    "⏳ This isn't done yet. If I'm working on something, it comes right after.";
+
+/// fork: whether a message is the bot's answer to a `/reset`, by how each of
+/// those begins (`Handler::reset`).
+fn is_reset_answer(msg: &Message, bot_id: UserId) -> bool {
+    let begins = |with: &str| msg.content.starts_with(with);
+    msg.author.id == bot_id
+        && (begins("🔄 Session reset.")
+            || begins("🔄 Dropped ")
+            || begins("⚠️ No active session to reset."))
+}
 
 /// fork: whether the commands are typed, as a message to the bot: on a
 /// Discord-compatible server (`[discord] base_url`), which has no menus to run
@@ -2409,8 +2424,8 @@ impl Handler {
 
     /// fork: what a message says without its @mention of the bot, when it can be a
     /// command typed to it: one line from someone the bot answers, with nothing
-    /// attached, that @mentions the bot or is in a DM or home channel (`its_own`).
-    /// There a reply to someone else is for them.
+    /// attached and as it was sent, that @mentions the bot or is in a DM or home
+    /// channel (`its_own`). There a reply to someone else is for them.
     fn typed_text(&self, msg: &Message, bot_id: UserId, its_own: bool) -> Option<String> {
         let replied_to = msg.referenced_message.as_ref().map(|m| m.author.id);
         let for_another = msg.message_reference.is_some() && replied_to != Some(bot_id);
@@ -2419,6 +2434,7 @@ impl Handler {
         let can_be = matches!(msg.kind, MessageType::Regular | MessageType::InlineReply)
             && msg.attachments.is_empty()
             && msg.sticker_items.is_empty()
+            && msg.edited_timestamp.is_none()
             && !text.contains('\n')
             && !msg.author.bot
             && !is_denied_user(false, self.allow_all_users, &self.allowed_users, user)
@@ -4519,6 +4535,8 @@ done"#;
             assert_eq!(text("<@1> /reset", user("7", true), true), None);
             assert_eq!(text("<@1> /reset", serde_json::json!({"type": 4}), true), None);
             assert_eq!(text("<@1> /reset", file, true), None);
+            let edited = serde_json::json!({"edited_timestamp": "2026-01-01T00:01:00Z"});
+            assert_eq!(text("/reset", edited, true), None);
             assert_eq!(text("<@1> /model list\nand say which is best", none(), true), None);
         }
 
@@ -4527,9 +4545,17 @@ done"#;
             let dir = tempfile::tempdir().unwrap();
             let handler = handler(dir.path());
             let answer = |text: &'static str| handler.typed_command(text, "500");
+            let is_reset = |by: u64, text: &str| {
+                let mut msg = Message::default();
+                msg.author.id = UserId::new(by);
+                msg.content = text.to_string();
+                is_reset_answer(&msg, UserId::new(1))
+            };
             // Before a conversation there is nothing to change, and nothing begins one.
             for text in ["/models", "/model set 2", "/cancel", "/reset"] {
-                assert!(answer(text).await.unwrap().starts_with("⚠️"), "{text}");
+                let answer = answer(text).await.unwrap();
+                assert!(answer.starts_with("⚠️"), "{text}");
+                assert_eq!(is_reset(1, &answer), text == "/reset", "{answer}");
             }
             let pool = handler.router.pool();
             pool.get_or_create("discord:500", None).await.unwrap();
@@ -4543,7 +4569,9 @@ done"#;
                 assert_eq!(answer(text).await, None, "{text}");
             }
             assert!(pool.has_active_session("discord:500").await);
-            assert!(answer("/reset").await.unwrap().starts_with("🔄 Session reset."));
+            let reset = answer("/reset").await.unwrap();
+            assert!(reset.starts_with("🔄 Session reset."));
+            assert!(is_reset(1, &reset) && !is_reset(2, &reset) && !is_reset(1, "/reset"));
             assert!(!pool.has_active_session("discord:500").await);
         }
     }
