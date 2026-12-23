@@ -647,6 +647,7 @@ async fn ambient_consumer_loop(
                 reactions,
                 false, // other_bot_present
                 None,  // no streaming recipient
+                false, // may_go_unanswered (fork)
             )
             .await
         {

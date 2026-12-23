@@ -1700,8 +1700,11 @@ impl EventHandler for Handler {
             }
         }
 
-        // fork: right before its words and what is attached: that it may be for another bot.
-        if let Some(text) = unmentioned.then(|| crate::owner_bots::also_mentions(&msg, bot_id)).flatten() {
+        // fork: right before its words and what is attached: that it may be for another bot. Not where it starts a thread,
+        // which would be left empty when the agent then doesn't answer: there it is answered as any other.
+        let aside = (unmentioned && route == Route::InPlace).then(|| crate::owner_bots::also_mentions(&msg, bot_id)).flatten();
+        let may_go_unanswered = aside.is_some();
+        if let Some(text) = aside {
             extra_blocks.insert(0, ContentBlock::Text { text });
         }
 
@@ -1851,6 +1854,7 @@ impl EventHandler for Handler {
                 // fork: a bot hears only what names it, so what goes wrong has to as well.
                 recipient: from_bot.then(|| (sender_id, String::new())),
                 is_request: from_bot || by_list,
+                may_go_unanswered,
             };
             if let Err(e) = dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -2117,6 +2121,7 @@ impl EventHandler for Handler {
                 other_bot_present,
                 recipient: None,
                 is_request: false,
+                may_go_unanswered: false,
             };
 
             if let Err(e) = dispatcher

@@ -5,7 +5,6 @@
 //! as they come in), and what changes in the app's own files meanwhile (there are none: who the bots are is the server's
 //! answer, up to a minute old).
 
-use crate::acp::ContentBlock;
 use serde::Deserialize;
 use serenity::builder::GetMessages;
 use serenity::http::Http;
@@ -433,12 +432,6 @@ pub fn also_mentions(msg: &Message, me: UserId) -> Option<String> {
             crate::adapter::NO_REPLY
         )
     })
-}
-
-/// Whether the agent is told with a message that it may leave it unanswered, by one of the notes here.
-pub(crate) fn may_go_unanswered(message: &[ContentBlock]) -> bool {
-    let is_note = |text: &str| text.starts_with("The message below ") && text.contains(crate::adapter::NO_REPLY);
-    message.iter().any(|block| matches!(block, ContentBlock::Text { text } if is_note(text)))
 }
 
 /// A reply as it is shown while the agent writes it: bots wait for one that ends so, and one that names a bot only once it
@@ -997,12 +990,6 @@ mod tests {
         let one = told("shorter, as <@901> does it").unwrap();
         assert!(one.starts_with("The message below also mentions <@901>.") && one.ends_with("[[no_reply:true]]: then nothing is posted."), "{one}");
         assert!(told("shorter, as <@901> or <@903> does it").unwrap().contains(" <@901> and <@903>."));
-        // Only where the agent is told so: a person otherwise always gets an answer.
-        let text = |text: &str| ContentBlock::Text { text: text.to_string() };
-        assert!(may_go_unanswered(&[text("{}"), text(&one), text("shorter")]));
-        let bots_note = about(&message(&post(1, LEAD, "a note")), UserId::new(ME));
-        assert!(may_go_unanswered(&[text(&bots_note), text("a note")]));
-        assert!(!may_go_unanswered(&[text("{}"), text("what does [[no_reply:true]] do?")]));
     }
 
     #[test]

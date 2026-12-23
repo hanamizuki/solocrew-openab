@@ -771,6 +771,7 @@ impl AdapterRouter {
             // handle_message path (e.g. cron) is never Slack assistant-mode native
             // streaming, so no per-turn recipient — degrades to post+edit if it were.
             None,
+            false,
         )
         .await
     }
@@ -788,6 +789,7 @@ impl AdapterRouter {
         reactions: Arc<StatusReactionController>,
         other_bot_present: bool,
         recipient: Option<(String, String)>,
+        may_go_unanswered: bool,
     ) -> Result<()> {
         let adapter = adapter.clone();
         let thread_channel = thread_channel.clone();
@@ -796,7 +798,8 @@ impl AdapterRouter {
         // adapter's Telegram flag happens to be. ACP streams append-only deltas
         // (not cosmetic edits); Google Chat / LINE can't sustain in-place edits.
         // See `resolve_streaming`.
-        let streaming = resolve_streaming(
+        // fork: not what may go unanswered: a post that is taken back has been seen, and has notified people.
+        let streaming = !may_go_unanswered && resolve_streaming(
             &thread_channel.platform,
             adapter.use_streaming(other_bot_present),
         );
@@ -809,7 +812,6 @@ impl AdapterRouter {
         let keep_full_text = streaming || self.reactions_config.narration_display;
         let native = adapter.uses_native_streaming(other_bot_present);
         let to = asking_bot(adapter.platform(), recipient.as_ref());
-        let may_go_unanswered = !to.is_empty() || crate::owner_bots::may_go_unanswered(&content_blocks);
         let assistant_status = adapter.uses_assistant_status();
         // Platforms that render Markdown tables natively (e.g. Slack Block Kit
         // `markdown` blocks / `markdown_text` stream chunks) skip the
@@ -1274,7 +1276,7 @@ impl AdapterRouter {
                     // it was emitted alongside.
                     // fork: what a bot said may need no answer: then nothing is posted, nor what it took to see that. A
                     // person always gets one, but where the agent was told that their message may be for another bot.
-                    let unanswered = may_go_unanswered
+                    let unanswered = (may_go_unanswered || !to.is_empty())
                         && response_error.is_none()
                         && select_delivery_text(&text_buf, answer_start, false).trim_start_matches(RESET_NOTICE).trim() == NO_REPLY;
                     let (directives, text_buf) =
@@ -1392,12 +1394,7 @@ impl AdapterRouter {
                             }
                         }
                     } else if let Some(msg) = placeholder_msg {
-                        if unanswered {
-                            // fork: what it showed while it wrote, on the way to seeing that it isn't asked.
-                            if let Err(e) = adapter.delete_message(&msg).await {
-                                tracing::warn!(error = ?e, platform = %thread_channel.platform, message_id = %msg.message_id, "delete placeholder of an unanswered message failed");
-                            }
-                        } else if let Some(ref reply_id) = directives.reply_to {
+                        if let Some(ref reply_id) = directives.reply_to {
                             // reply_to directive: send reply first, then delete placeholder.
                             // Only delete if send succeeds — preserves placeholder on failure.
                             let mut send_ok = false;
