@@ -2,7 +2,7 @@ use crate::acp::connection::{AcpConnection, SessionActivity};
 use crate::acp::protocol::ConfigOption;
 use crate::config::AgentConfig;
 use anyhow::{anyhow, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
@@ -51,6 +51,9 @@ struct PoolState {
     /// idle eviction (ADR control-directives §3.1), and outranks a new `[[ws:...]]` in
     /// `get_or_create`. Only [`SessionPool::reset_session`] (`/reset`) forgets it.
     session_workdirs: HashMap<String, String>,
+    /// fork: the config options set in a thread by command, by their IDs, which it keeps in place of the pool's
+    /// `session_options`. Like its workspace they belong to the thread, and only `/reset` forgets them.
+    chosen_options: HashMap<String, BTreeMap<String, String>>,
 }
 
 pub struct SessionPool {
@@ -65,6 +68,10 @@ pub struct SessionPool {
     default_config_options: HashMap<String, String>,
     /// Fail session creation when a default config option is not applied.
     strict_default_config_options: bool,
+    /// fork: `[pool] session_options`.
+    session_options: BTreeMap<String, String>,
+    /// fork: where [`PoolState::chosen_options`] is kept.
+    options_path: PathBuf,
     #[cfg(feature = "acp-mcp")]
     session_registrar: Option<Arc<dyn crate::acp_mcp::SessionTokenRegistrar>>,
     #[cfg(feature = "acp-mcp")]
@@ -197,6 +204,22 @@ fn purge_session_entries(state: &mut PoolState, key: &str) {
 fn purge_for_reset(state: &mut PoolState, key: &str) {
     purge_session_entries(state, key);
     state.session_workdirs.remove(key);
+    state.chosen_options.remove(key);
+}
+
+/// fork: gives a conversation that just began, or was resumed, the options in `wanted` that it reports otherwise, in their
+/// IDs' order. Stops at one the agent refuses: those after it were chosen to go with it, as an effort with its model.
+async fn apply_session_options(conn: &mut AcpConnection, wanted: &BTreeMap<String, String>) {
+    for (config_id, value) in wanted {
+        let reported = conn.config_options.iter().find(|o| &o.id == config_id);
+        if reported.is_none_or(|o| &o.current_value == value) {
+            continue;
+        }
+        if let Err(e) = conn.set_config_option_reported(config_id, value).await {
+            warn!(config_id, value, error = %e, "the agent refused a session option; it keeps its own");
+            break;
+        }
+    }
 }
 
 /// Escalating kill for a hung agent's process group: wait 10s after the
@@ -315,8 +338,10 @@ impl SessionPool {
         let _ = std::fs::create_dir_all(&openab_dir);
         let mapping_path = openab_dir.join("thread_map.json");
         let meta_path = openab_dir.join("session_meta.json");
+        let options_path = openab_dir.join("session_options.json");
         let suspended = Self::load_mapping(&mapping_path);
         let session_workdirs = Self::load_mapping(&meta_path);
+        let chosen_options = Self::load_mapping(&options_path);
         Self {
             state: RwLock::new(PoolState {
                 active: HashMap::new(),
@@ -329,6 +354,7 @@ impl SessionPool {
                 suspended,
                 creating: HashMap::new(),
                 session_workdirs,
+                chosen_options,
             }),
             config,
             max_sessions,
@@ -337,6 +363,8 @@ impl SessionPool {
             meta_path,
             default_config_options,
             strict_default_config_options: false,
+            session_options: BTreeMap::new(),
+            options_path,
             #[cfg(feature = "acp-mcp")]
             session_registrar: None,
             #[cfg(feature = "acp-mcp")]
@@ -348,6 +376,12 @@ impl SessionPool {
     /// (`[pool] strict_default_config_options`). Default: off.
     pub fn with_strict_default_config_options(mut self, strict: bool) -> Self {
         self.strict_default_config_options = strict;
+        self
+    }
+
+    /// fork: the options every conversation has (`[pool] session_options`). Default: none.
+    pub fn with_session_options(mut self, options: BTreeMap<String, String>) -> Self {
+        self.session_options = options;
         self
     }
 
@@ -377,7 +411,7 @@ impl SessionPool {
         self
     }
 
-    fn load_mapping(path: &Path) -> HashMap<String, String> {
+    fn load_mapping<V: serde::de::DeserializeOwned>(path: &Path) -> HashMap<String, V> {
         match std::fs::read_to_string(path) {
             Ok(data) => serde_json::from_str(&data).unwrap_or_else(|e| {
                 warn!(path = %path.display(), error = %e, "corrupt mapping file, starting fresh");
@@ -416,6 +450,18 @@ impl SessionPool {
             std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, &self.meta_path))
         {
             warn!(path = %self.meta_path.display(), error = %e, "failed to persist session metadata");
+        }
+    }
+
+    /// fork: as [`Self::save_meta`], the options set in threads by command.
+    fn save_options(&self, chosen: &HashMap<String, BTreeMap<String, String>>) {
+        let tmp = self.options_path.with_extension("json.tmp");
+        let saved = serde_json::to_string_pretty(chosen)
+            .map_err(std::io::Error::from)
+            .and_then(|data| std::fs::write(&tmp, data))
+            .and_then(|_| std::fs::rename(&tmp, &self.options_path));
+        if let Err(e) = saved {
+            warn!(path = %self.options_path.display(), error = %e, "failed to persist session options");
         }
     }
 
@@ -695,6 +741,13 @@ impl SessionPool {
             }
         }
 
+        // fork: also of a resumed one, which some agents go on with by their own defaults.
+        let mut wanted = self.session_options.clone();
+        if let Some(chosen) = self.state.read().await.chosen_options.get(thread_id) {
+            wanted.extend(chosen.clone());
+        }
+        apply_session_options(&mut new_conn, &wanted).await;
+
         let cancel_handle = new_conn.cancel_handle();
         let activity_handle = new_conn.activity_handle();
         let child_pgid = new_conn.child_pgid();
@@ -850,8 +903,13 @@ impl SessionPool {
                 .cloned()
                 .ok_or_else(|| anyhow!("no connection for thread {}", crate::redact::redact_session_ids(thread_id)))?
         };
-        let mut conn = conn.lock().await;
-        conn.set_config_option(config_id, value).await
+        let options = conn.lock().await.set_config_option(config_id, value).await?;
+        // fork: the thread's own from here on, also once it is resumed.
+        let mut state = self.state.write().await;
+        let chosen = state.chosen_options.entry(thread_id.to_string()).or_default();
+        chosen.insert(config_id.to_string(), value.to_string());
+        self.save_options(&state.chosen_options);
+        Ok(options)
     }
 
     /// Query account-level usage/billing from the backend agent for a session
@@ -964,6 +1022,7 @@ impl SessionPool {
         revoke_facade_token_for_key(&mut state, thread_id, self.session_registrar.as_ref());
         self.save_mapping(&state.persisted);
         self.save_meta(&state.session_workdirs);
+        self.save_options(&state.chosen_options);
         Ok(had_state)
     }
 
@@ -1180,6 +1239,7 @@ mod tests {
             persisted: HashMap::new(),
             creating: HashMap::new(),
             session_workdirs: HashMap::new(),
+            chosen_options: HashMap::new(),
         }
     }
 
@@ -1459,6 +1519,7 @@ mod tests {
             ]),
             creating: HashMap::from([("hung".to_string(), Arc::new(Mutex::new(())))]),
             session_workdirs: HashMap::from([("hung".to_string(), "/tmp/ws".to_string())]),
+            chosen_options: HashMap::new(),
         };
 
         purge_session_entries(&mut state, "hung");
@@ -1863,6 +1924,98 @@ done"#;
         let meta = serde_json::json!({"roots": ["/r"]});
         assert_eq!(resumed_session(Some(meta)).await, "s-0");
         assert_eq!(resumed_session(None).await, "s-1");
+    }
+
+    /// fork: a pool over an agent that begins and resumes every conversation on its own model and effort, as Codex and
+    /// Antigravity do, refuses the value `gone`, and writes each option it is given, and each prompt, to `asked`.
+    fn options_pool(dir: &std::path::Path, options: &[(&str, &str)]) -> SessionPool {
+        let script = r#"model=own effort=medium
+say() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
+has() { printf '"configOptions":[{"type":"select","id":"model","name":"Model","currentValue":"%s","options":[]},{"type":"select","id":"reasoning_effort","name":"Effort","currentValue":"%s","options":[]}]' "$model" "$effort"; }
+of() { printf %s "$l" | sed "s/.*\"$1\":\"\([^\"]*\)\".*/\1/"; }
+while IFS= read -r l; do
+id=$(printf %s "$l" | sed 's/.*"id":\([0-9]*\).*/\1/')
+case "$l" in
+*'"method":"initialize"'*) say '"result":{"agentInfo":{"name":"mock"},"agentCapabilities":{"loadSession":true}}';;
+*'"method":"session/new"'*) say "\"result\":{\"sessionId\":\"s-1\",$(has)}";;
+*'"method":"session/load"'*) say "\"result\":{$(has)}";;
+*'"method":"session/set_config_option"'*) v=$(of value); echo "$(of configId)=$v" >> "$ASKED"
+  case "$v $(of configId)" in gone*) say '"error":{"code":-32602,"message":"Invalid params"}'; continue;; *' model') model=$v;; *) effort=$v;; esac
+  say "\"result\":{$(has)}";;
+*'"method":"session/prompt"'*) echo prompt >> "$ASKED"; say '"result":{"stopReason":"end_turn"}';;
+esac
+done"#;
+        let asked = dir.join("asked").display().to_string();
+        let agent = AgentConfig {
+            command: "sh".into(),
+            args: mock_agent::args(script.to_string()),
+            working_dir: "/tmp".into(),
+            env: HashMap::from([("ASKED".to_string(), asked)]),
+            ..Default::default()
+        };
+        let options = options.iter().map(|(id, value)| (id.to_string(), value.to_string()));
+        SessionPool::new_in(agent, 4, 60, HashMap::new(), dir.to_path_buf())
+            .with_session_options(options.collect())
+    }
+
+    /// fork: what the agent in `dir` was given since this was last asked.
+    fn asked(dir: &std::path::Path) -> Vec<String> {
+        let log = dir.join("asked");
+        let lines = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(log);
+        lines.lines().map(String::from).collect()
+    }
+
+    #[tokio::test]
+    async fn session_options_are_given_as_a_conversation_begins_and_as_it_is_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        // The effort second, whatever order they are given in: it has to be one of that model's.
+        let begun = options_pool(dir.path(), &[("reasoning_effort", "high"), ("model", "big")]);
+        assert!(begun.get_or_create("t", None).await.unwrap());
+        assert_eq!(asked(dir.path()), ["model=big", "reasoning_effort=high"]);
+        begun.shutdown().await;
+        // Resumed on the agent's own ones, and given only what it has otherwise.
+        let resumed = options_pool(dir.path(), &[("reasoning_effort", "medium"), ("model", "small")]);
+        assert!(!resumed.get_or_create("t", None).await.unwrap());
+        assert_eq!(asked(dir.path()), ["model=small"]);
+        resumed.shutdown().await;
+        let none = options_pool(dir.path(), &[]);
+        assert!(!none.get_or_create("t", None).await.unwrap());
+        assert_eq!(asked(dir.path()), [] as [&str; 0]);
+    }
+
+    #[tokio::test]
+    async fn an_option_set_in_a_thread_stays_its_own_until_it_is_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = [("model", "big"), ("reasoning_effort", "high")];
+        let before = options_pool(dir.path(), &options);
+        before.get_or_create("t", None).await.unwrap();
+        before.set_config_option("t", "model", "mine").await.unwrap();
+        before.shutdown().await;
+        asked(dir.path());
+        let after = options_pool(dir.path(), &options);
+        after.get_or_create("t", None).await.unwrap();
+        assert_eq!(asked(dir.path()), ["model=mine", "reasoning_effort=high"]);
+        after.get_or_create("other", None).await.unwrap();
+        assert_eq!(asked(dir.path()), ["model=big", "reasoning_effort=high"]);
+        after.reset_session("t").await.unwrap();
+        after.shutdown().await;
+        let reset = options_pool(dir.path(), &options);
+        reset.get_or_create("t", None).await.unwrap();
+        assert_eq!(asked(dir.path()), ["model=big", "reasoning_effort=high"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_session_option_is_never_a_prompt_and_leaves_out_those_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = options_pool(dir.path(), &[("model", "gone"), ("reasoning_effort", "high")]);
+        gone.get_or_create("t", None).await.unwrap();
+        assert_eq!(asked(dir.path()), ["model=gone"]);
+        // Nor is one it doesn't offer asked for, as a model without efforts.
+        let dir = tempfile::tempdir().unwrap();
+        let unknown = options_pool(dir.path(), &[("thought_level", "high")]);
+        unknown.get_or_create("t", None).await.unwrap();
+        assert_eq!(asked(dir.path()), [] as [&str; 0]);
     }
 
     #[tokio::test]
