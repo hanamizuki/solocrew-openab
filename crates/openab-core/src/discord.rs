@@ -771,13 +771,24 @@ pub struct Handler {
 impl Handler {
     /// Whether a message @mentions the bot, itself or by one of its roles.
     fn is_mentioned(&self, msg: &Message, bot_id: UserId) -> bool {
+        // fork: with `owner_bots` a reply to the bot's own message is one with its ping turned off too, as for a Claude Code bot.
+        let answers_it = || {
+            msg.kind == MessageType::InlineReply
+                && msg.referenced_message.as_ref().is_some_and(|original| original.author.id == bot_id)
+        };
         msg.mentions_user_id(bot_id)
             || msg.content.contains(&format!("<@{}>", bot_id))
+            || (self.owner_bots.is_some() && answers_it())
             || (!self.allowed_role_ids.is_empty()
                 && msg
                     .mention_roles
                     .iter()
                     .any(|r| self.allowed_role_ids.contains(&r.get())))
+    }
+
+    /// fork: whether something says it comes from a server the bot doesn't work in (`allowed_guilds`).
+    fn is_elsewhere(&self, guild: Option<GuildId>) -> bool {
+        guild.is_some() && !works_in(&self.allowed_guilds, guild)
     }
 
     /// Check if the bot has participated in a Discord thread, and whether
@@ -861,7 +872,7 @@ impl Handler {
 impl EventHandler for Handler {
     async fn message(&self, ctx: Context, msg: Message) {
         // fork: what is said in another server is none of this bot's, whoever says it.
-        if msg.guild_id.is_some() && !works_in(&self.allowed_guilds, msg.guild_id) {
+        if self.is_elsewhere(msg.guild_id) {
             return;
         }
         let bot_id = ctx.cache.current_user().id;
@@ -1028,7 +1039,7 @@ impl EventHandler for Handler {
             .await
         {
             Ok(serenity::model::channel::Channel::Guild(gc)) => {
-                (kind, guild) = (Some(gc.kind), Some(gc.guild_id));
+                (kind, guild) = (Some(gc.kind), guild.or(Some(gc.guild_id)));
                 let parent = gc.parent_id.map(|id| id.get().to_string());
                 let has_thread_metadata = gc.thread_metadata.is_some();
                 let parent_u64 = gc.parent_id.map(|id| id.get());
@@ -1828,7 +1839,7 @@ impl EventHandler for Handler {
     /// fork: another bot may name this one only as it finishes a message, or in one it corrects.
     async fn message_update(&self, ctx: Context, _: Option<Message>, _: Option<Message>, edit: MessageUpdateEvent) {
         let me = ctx.cache.current_user().id;
-        if self.owner_bots.is_none() || !crate::owner_bots::may_name(&edit, me) {
+        if self.owner_bots.is_none() || self.is_elsewhere(edit.guild_id) || !crate::owner_bots::may_name(&edit, me) {
             return;
         }
         if let Ok(mut msg) = ctx.http.get_message(edit.channel_id, edit.id).await {
@@ -1838,6 +1849,10 @@ impl EventHandler for Handler {
     }
 
     async fn reaction_add(&self, ctx: Context, reaction: Reaction) {
+        // fork: as for a message.
+        if self.is_elsewhere(reaction.guild_id) {
+            return;
+        }
         let bot_id = ctx.cache.current_user().id;
 
         // Ignore bot's own reactions to prevent feedback loops.
@@ -1911,8 +1926,10 @@ impl EventHandler for Handler {
 
         // F3 fix: Use detect_thread helper.
         let (thread_channel, is_thread) = match channel_id.to_channel(&ctx.http).await {
-            // fork: in another server, as for a message.
-            Ok(serenity::model::channel::Channel::Guild(gc)) if !works_in(&self.allowed_guilds, Some(gc.guild_id)) => {
+            // fork: in another server, which the reaction didn't say.
+            Ok(serenity::model::channel::Channel::Guild(gc))
+                if reaction.guild_id.is_none() && self.is_elsewhere(Some(gc.guild_id)) =>
+            {
                 return;
             }
             Ok(serenity::model::channel::Channel::Guild(gc)) => {
@@ -2203,13 +2220,13 @@ impl EventHandler for Handler {
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
-        // fork: as for a message.
+        // fork: as for a message. One without a server is a direct message's.
         let guild = match &interaction {
             Interaction::Command(command) => command.guild_id,
             Interaction::Component(component) => component.guild_id,
             _ => None,
         };
-        if guild.is_some() && !works_in(&self.allowed_guilds, guild) {
+        if self.is_elsewhere(guild) {
             return;
         }
         match interaction {

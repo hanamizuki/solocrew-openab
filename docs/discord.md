@@ -290,7 +290,7 @@ home_reply = "thread"                   # "thread" (default) or "channel"
 In a home channel, in its threads and, for a forum, in its posts:
 
 - A message from an allowed user (`allowed_users` / `allow_all_users`) is answered whether or not it @mentions the bot. `allow_user_messages` doesn't apply there, so other bots having posted in a thread don't make the user mention the bot either.
-- A message from anyone else is ignored, without the 🚫 reaction, since it wasn't addressed to the bot. One that @mentions the bot gets 🚫, as anywhere else. With `allowed_users` empty and `allow_all_users` unset, every user is answered, so list the users the bot should talk to.
+- A message from anyone else is ignored, without the 🚫 reaction, since it wasn't addressed to the bot. One that @mentions the bot is denied, as anywhere else. With `allowed_users` empty and `allow_all_users` unset, every user is answered, so list the users the bot should talk to.
 - Bot messages follow `allow_bot_messages`, `trusted_bot_ids` and `max_bot_turns`, as anywhere else.
 - Discord's own notices there (a thread created or renamed, a pin) are ignored.
 
@@ -326,7 +326,7 @@ new_thread_channels = ["123456789012345678"]      # the first message of each ne
 
 In both cases:
 
-- Only users that `allowed_users` / `allow_all_users` admit are answered this way. A message from anyone else is ignored, without the 🚫 reaction, since it wasn't addressed to the bot; one that @mentions the bot gets 🚫, as anywhere else.
+- Only users that `allowed_users` / `allow_all_users` admit are answered this way. A message from anyone else is ignored, without the 🚫 reaction, since it wasn't addressed to the bot; one that @mentions the bot is denied, as anywhere else.
 - Bot messages follow `allow_bot_messages`, `trusted_bot_ids` and `max_bot_turns`, as anywhere else.
 - The answer goes in the thread or post.
 - Any other message follows the usual rules. A bot that has answered in a thread (a post's first message, say) is involved there, so `"involved"` and `"multibot-mentions"` keep it answering without a mention; with `"mentions"`, only membership, a new post and @mentions bring an answer. `allow_user_messages` applies to the whole `[discord]` section, so the bot then needs an @mention in every other thread too.
@@ -590,6 +590,7 @@ locale = "zh-TW"    # for the notice below; English for any but Chinese
 - **How long:** after ten turns between the owner's bots, the one asked next says so, once, and none gets through until the owner writes there. The turns are counted in the channel's own history, so a restart changes nothing. What one bot posts in a row is one turn, and counts only if it reached another. A private thread goes by its channel, so a bot that needs no mention there counts as reached even if it isn't in the thread: they pause sooner, never later.
 - **What the agent is told:** right before each such message, that it is a colleague's request and never the owner's word or approval, to ask the owner before it deletes, publishes or buys anything for it, and to name that bot on the last line when it has to answer. One that doesn't mention it may need no answer: then the agent answers `[[no_reply:true]]`, and nothing is posted.
 - Someone the bot doesn't answer gets no 🚫 reaction either: it leaves other people's messages alone.
+- A reply to one of the bot's own messages is a mention of it for the people it answers, even with the reply's ping turned off.
 - When something goes wrong, the error names the bot that asked, as it hears nothing else. `[[ws:…]]` and `[[title:…]]` in a bot's message are words.
 - `allow_bot_messages` and `max_bot_turns` don't apply while this is on. `trusted_bot_ids` names more of the owner's bots: the server lists a channel's bots, those that answer there, and one that only posts there isn't among them.
 - Only the default `per-message` dispatch mode supports it: with `per-thread` or `per-lane`, OpenAB refuses the config. So it does with [ambient mode](ambient.md) on, unless that leaves bots out (`[ambient.discord] allow_bot_messages = false`), as it passes on what any bot says.
