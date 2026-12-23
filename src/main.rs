@@ -1720,6 +1720,7 @@ async fn main() -> anyhow::Result<()> {
                 discord_cfg.max_bot_turns,
             )),
             allow_dm: discord_cfg.allow_dm,
+            reply_context: discord_cfg.reply_context,
             dispatcher: discord_dispatcher,
             ambient: ambient_dispatcher,
             reminder_store: reminder_store.clone(),
