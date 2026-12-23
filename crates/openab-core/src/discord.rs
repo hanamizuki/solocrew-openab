@@ -1692,15 +1692,15 @@ impl EventHandler for Handler {
             }
         }
 
-        // fork: right before what a bot says, what its word is worth: a conversation begun before is told it as well.
-        if from_bot {
-            extra_blocks.push(ContentBlock::Text {
-                text: crate::owner_bots::about(&msg, bot_id),
-            });
-        } else if by_list {
-            extra_blocks.push(ContentBlock::Text {
-                text: crate::talkers::about(&self.allowed_users),
-            });
+        // fork: right before what a bot says, or someone else the owner lets talk to it, and before what is attached: what
+        // their word is worth. A conversation begun before is told it as well.
+        let worth = if from_bot {
+            Some(crate::owner_bots::about(&msg, bot_id))
+        } else {
+            by_list.then(|| crate::talkers::about(&self.allowed_users))
+        };
+        if let Some(text) = worth {
+            extra_blocks.insert(0, ContentBlock::Text { text });
         }
 
         // In front of everything else, including a voice transcript, which the loop above
@@ -2565,7 +2565,8 @@ impl Handler {
     /// command typed to it: one line from someone the bot answers, with nothing
     /// attached and as it was sent, that @mentions the bot or is in a DM or home
     /// channel (`its_own`). There a reply to someone else is for them. `by_list`: its
-    /// owner lets them talk to it.
+    /// owner lets them talk to it, but not choose its mode (`/agent`), which is what it
+    /// may do without asking.
     fn typed_text(&self, msg: &Message, bot_id: UserId, its_own: bool, by_list: bool) -> Option<String> {
         let replied_to = msg.referenced_message.as_ref().map(|m| m.author.id);
         let for_another = msg.message_reference.is_some() && replied_to != Some(bot_id);
@@ -2577,7 +2578,10 @@ impl Handler {
             && msg.edited_timestamp.is_none()
             && !text.contains('\n')
             && !msg.author.bot
-            && (by_list || !is_denied_user(false, self.allow_all_users, &self.allowed_users, user))
+            && match by_list {
+                true => !text.starts_with("/agent"),
+                false => !is_denied_user(false, self.allow_all_users, &self.allowed_users, user),
+            }
             && (self.is_mentioned(msg, bot_id) || (its_own && !for_another));
         can_be.then_some(text)
     }
@@ -4774,6 +4778,12 @@ done"#;
             // Unless the bot's owner lets them talk to it.
             let theirs = message("<@1> /reset", user("8", false));
             assert_eq!(handler.typed_text(&theirs, bot, false, true), reset);
+            // What the agent may do without asking stays the owner's to choose.
+            for mode in ["/agents", "/agent", "/agent set full-access"] {
+                let theirs = message(mode, user("8", false));
+                assert_eq!(handler.typed_text(&theirs, bot, true, true), None);
+                assert_eq!(text(mode, none(), true), Some(mode.to_string()));
+            }
             assert_eq!(text("<@1> /reset", user("7", true), true), None);
             assert_eq!(
                 text("<@1> /reset", serde_json::json!({"type": 4}), true),
