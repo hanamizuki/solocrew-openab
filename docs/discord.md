@@ -229,7 +229,7 @@ thread_history_messages = 50   # 0 (default) = off, at most 100
 
 OpenAB then reads up to that many messages posted before the triggering one and puts them, oldest first, in one text block in front of it, laid out like `/export-thread` (author, `[bot]` marker, author ID, timestamp, text, attachment links). Joins, renames, pins and other notices are left out. A forum post's opening message is included when it is within the limit. So is the channel message a thread was started from, but only when that channel is allowed too (`allow_all_channels`, or the parent channel in `allowed_channels`) or is an ambient channel. The block is cut to 32 KB, dropping the oldest messages first. Mentioning the bot on its own is then enough: the earlier messages are the turn's content.
 
-- Only a new session gets the block. A thread that already has a session (active or resumable), a thread the bot creates for a message, and DMs get none. After `/reset` the thread has no session, so its next message gets the block again.
+- Only a new session gets the block. A thread that already has a session (active or resumable), a thread the bot creates for a message, and DMs get none. After `/reset` the thread has no session, so its next message gets the block again, after a [typed](#typed-commands) one with only what was said since.
 - If reading fails, the message is sent without the block and a warning is logged. Without the **Read Message History** permission Discord returns no messages, so there is no block.
 - The block holds everything posted in the thread, including messages from users outside `allowed_users` and from other bots. Turn it on only where that is acceptable context for the agent.
 - Only the default `per-message` dispatch mode supports it: with `per-thread` or `per-lane`, OpenAB refuses the config.
@@ -530,6 +530,24 @@ The server must serve:
 Before connecting, OpenAB asks the server for its gateway and refuses to start if that request fails, if the gateway is on a Discord host (`discord.gg`, `discord.com`, `discordapp.com`, `discordapp.net`, `discord.media` or a subdomain), if it is plaintext `ws://` to a host other than loopback, if its URL has a query or fragment, if its URL can't be opened (it is not a valid URL once `?v=10` is appended), or if the gateway the client would actually use is a different one. The last check matters because the Discord library falls back to Discord's own gateway when its gateway lookup fails, and the bot token would be sent there. The startup log names the server and gateway origins, never the token, and a refusal names a gateway by its origin only.
 
 With `base_url` set, the built-in rate limiter is off, because requests that go through it ignore `base_url`. A `429` from the server fails that one request, and it is not retried: that message, edit or reaction is not delivered. OpenAB also does not follow redirects from the server, gives each request 60 seconds, and connects to a loopback server directly rather than through a proxy from `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`.
+
+### Typed commands
+
+Such a server need not have the menus Discord runs [slash commands](slash-commands.md) from, so there they are sent as a message: one line, apart from the @mention, with nothing attached:
+
+| Message | What it does |
+|---|---|
+| `/models` (or `/model list`) | Lists the models, numbered |
+| `/model set <name or number>` | Switches the model |
+| `/agents`, `/agent list`, `/agent set <name or number>` | The same for the agent's modes |
+| `/cancel` | Stops what the agent is doing |
+| `/reset` | Ends the session, so the next message starts a new one |
+
+They go for the thread, DM or channel they are sent in, and the answer is a message there. In a channel where the bot answers each message in a new thread, it says to send them in the thread they are for. `/models` and the others that need the session wait for an answer under way to end, and after two seconds say that they aren't done; `/cancel` and `/reset` don't wait. `/model` or `/agent` with anything else after it doesn't reach the agent either: once there is a session, it is answered with how to use it.
+
+Only a user the bot answers can send them, with an @mention of it, in a DM or in a [home channel](#home-channels). Elsewhere, a command without an @mention is a message like any other, as is one with a file or a second line, one for someone else (`@OtherBot /reset`, or a reply to them without an @mention of this bot) and one that isn't listed, such as a command of the agent's own CLI (`/compact`).
+
+Of these, OpenAB registers `/models`, `/model set`, `/cancel` and `/reset` with the server, for its clients to offer, with their descriptions in English and Traditional Chinese (`zh-TW`), in place of the ones it registers with Discord.
 
 ---
 
