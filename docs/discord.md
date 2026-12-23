@@ -220,7 +220,7 @@ reply_context = true   # default: false
 | `in_reply_to_user_id` | ID of its author; `receiver_id` for the bot's own. |
 | `in_reply_to_text` | How it begins: up to 200 characters on one line, or `(attachment)` for one that has only files. |
 
-That message may be from someone the bot doesn't answer, such as another bot. Of one that was deleted since, there is only the ID.
+That message may be from someone the bot doesn't answer, such as another bot. Of one that was deleted since, there is only the ID. Messages the bot reads in [ambient mode](ambient.md) have none of these.
 
 ---
 
