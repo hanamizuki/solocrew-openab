@@ -1203,6 +1203,7 @@ mod tests {
             command_explicit: true,
             session_new_meta: None,
             session_load_meta: None,
+            system_prompt: String::new(),
         };
         let pool = Arc::new(SessionPool::new(
             agent_cfg,

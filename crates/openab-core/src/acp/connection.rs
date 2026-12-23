@@ -207,6 +207,8 @@ pub struct AcpConnection {
     /// Used to gate agent-specific extension methods.
     pub agent_name: String,
     pub config_options: Vec<ConfigOption>,
+    /// fork: text for the agent to add to its system prompt (`[agent].system_prompt`); empty for none.
+    pub system_prompt: String,
     pub last_active: Instant,
     pub activity: Arc<SessionActivity>,
     pub session_reset: bool,
@@ -597,6 +599,7 @@ impl AcpConnection {
             supports_load_session: false,
             agent_name: String::new(),
             config_options: Vec::new(),
+            system_prompt: String::new(),
             last_active: Instant::now(),
             activity,
             session_reset: false,
@@ -686,11 +689,28 @@ impl AcpConnection {
             load_session = self.supports_load_session,
             "initialized"
         );
+        // fork: ACP has the agent say so when it takes one. Better no conversation than one whose agent never heard this.
+        let takes_prompt = result
+            .and_then(|r| r.pointer("/agentCapabilities/sessionCapabilities/systemPrompt"))
+            .is_some_and(|v| !v.is_null());
+        if !self.system_prompt.is_empty() && !takes_prompt {
+            return Err(anyhow!(
+                "[agent] system_prompt is set, but {agent_name} doesn't say it takes one (ACP's sessionCapabilities.systemPrompt)"
+            ));
+        }
         Ok(())
     }
 
     pub async fn session_new(&mut self, cwd: &str) -> Result<String> {
         self.session_new_with_meta(cwd, None).await
+    }
+
+    /// fork: `params` of `session/new` or `session/load` with `system_prompt`, as ACP's `systemPrompt` has it.
+    fn prompted(&self, mut params: Value) -> Value {
+        if !self.system_prompt.is_empty() {
+            params["systemPrompt"] = json!({"mode": "append", "content": [{"type": "text", "text": self.system_prompt}]});
+        }
+        params
     }
 
     /// `session/new` with an optional `_meta` object (`[agent].session_new_meta`).
@@ -700,7 +720,7 @@ impl AcpConnection {
         meta: Option<&Value>,
     ) -> Result<String> {
         let resp = self
-            .send_request("session/new", Some(build_session_new_params(cwd, meta)))
+            .send_request("session/new", Some(self.prompted(build_session_new_params(cwd, meta))))
             .await?;
 
         let session_id = resp
@@ -976,7 +996,7 @@ impl AcpConnection {
         let resp = self
             .send_request(
                 "session/load",
-                Some(build_session_load_params(session_id, cwd, meta)),
+                Some(self.prompted(build_session_load_params(session_id, cwd, meta))),
             )
             .await?;
         // Accept any non-error response as success

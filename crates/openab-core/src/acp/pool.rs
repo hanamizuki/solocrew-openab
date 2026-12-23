@@ -607,6 +607,7 @@ impl SessionPool {
         )
         .await?;
 
+        new_conn.system_prompt = self.config.system_prompt.clone();
         new_conn.initialize().await?;
 
         let mut resumed = false;
@@ -1673,6 +1674,7 @@ mod config_option_tests {
             command_explicit: true,
             session_new_meta: meta,
             session_load_meta: None,
+            system_prompt: String::new(),
         };
         SessionPool::new_in(
             agent,
@@ -1811,6 +1813,49 @@ done"#;
         let state = pool.state.read().await;
         let conn = state.active["t"].lock().await;
         conn.acp_session_id.clone().unwrap()
+    }
+
+    /// fork: the conversation a mock agent begins (`s-1`) or resumes (`s-0`) once it is told `system_prompt` the way ACP has
+    /// it, `untold` for one that isn't told anything. `takes` is whether the agent says it takes a system prompt.
+    async fn told(saved: &str, system_prompt: &str, takes: bool) -> anyhow::Result<String> {
+        let script = r#"while IFS= read -r l; do
+case "$l" in
+*'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"name":"mock"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{TAKES}}}}';;
+*'"systemPrompt":{"content":[{"text":"Be brief.","type":"text"}],"mode":"append"}'*) case "$l" in
+  *'"method":"session/load"'*) echo '{"jsonrpc":"2.0","id":2,"result":{}}';;
+  *) echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1"}}';; esac;;
+*'"systemPrompt"'*) echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"another shape"}}';;
+*'"method":"session/new"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"untold"}}';;
+esac
+done"#;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("thread_map.json"), saved).unwrap();
+        let agent = AgentConfig {
+            command: "sh".into(),
+            args: mock_agent::args(script.replace("TAKES", if takes { r#""systemPrompt":{}"# } else { "" })),
+            working_dir: "/tmp".into(),
+            system_prompt: system_prompt.into(),
+            ..Default::default()
+        };
+        let pool = SessionPool::new_in(agent, 1, 60, HashMap::new(), dir.path().to_path_buf());
+        pool.get_or_create("t", None).await?;
+        let state = pool.state.read().await;
+        let conn = state.active["t"].lock().await;
+        Ok(conn.acp_session_id.clone().unwrap())
+    }
+
+    #[tokio::test]
+    async fn system_prompt_goes_with_a_conversation_as_it_begins_and_as_it_is_resumed() {
+        assert_eq!(told("{}", "Be brief.", true).await.unwrap(), "s-1");
+        assert_eq!(told(r#"{"t":"s-0"}"#, "Be brief.", true).await.unwrap(), "s-0");
+        assert_eq!(told("{}", "", true).await.unwrap(), "untold");
+    }
+
+    #[tokio::test]
+    async fn system_prompt_is_an_error_with_an_agent_that_takes_none_rather_than_lost() {
+        let lost = told("{}", "Be brief.", false).await.unwrap_err().to_string();
+        assert!(lost.contains("system_prompt") && lost.contains("mock"), "{lost}");
+        assert_eq!(told("{}", "", false).await.unwrap(), "untold");
     }
 
     #[tokio::test]
