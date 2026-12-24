@@ -39,6 +39,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout, Instant};
 use tracing::{info, warn};
 
@@ -52,21 +53,25 @@ const KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How often the agent is given one in all, and how long after it was cut off, times how often it was.
 const TIMES: u32 = 3;
 const AGAIN: Duration = Duration::from_secs(60);
-/// How soon it is tried again when the server didn't answer, or every place was taken after all, and how often in all it is
-/// tried to post something with the bot connected.
+/// How soon it is tried again when the server didn't answer, or every place was taken after all, and how often before others
+/// have their turn. Images hold up the words they come with, so those go without them sooner.
 const SOON: Duration = Duration::from_secs(5);
-const TRIES: u32 = 100;
+const TRIES: u32 = 12;
+const IMAGE_TRIES: u32 = 5;
 /// Serenity's HTTP client has no timeout of its own. The look through the folder waits for a question, so that is given less.
 /// Images have a timeout (`send_images`), within an upload's.
 const QUESTION: Duration = Duration::from_secs(10);
 const REQUEST: Duration = Duration::from_secs(60);
 const UPLOAD: Duration = Duration::from_secs(6 * 60);
+const NO_ANSWER: serenity::Error = serenity::Error::Other("the server didn't answer");
 /// How long a turn may take, and how often it is looked whether the agent is there at all. A chat's ends after
 /// `prompt_hard_timeout_secs`; whoever asks for this one has a limit of its own, and what comes later is still posted.
 const LONGEST: Duration = Duration::from_secs(6 * 60 * 60);
 const ALIVE: Duration = Duration::from_secs(30);
 /// From when on one is late, in seconds.
 const LATE: i64 = 5 * 60;
+/// For how long, in seconds, a report is kept for a server that can't take it.
+const WORTH_POSTING: i64 = 24 * 60 * 60;
 /// The most a post's first message may have, whatever the server takes from others.
 const MOST_IN_POST: usize = 4000;
 const MOST_IN_LINE: usize = 300;
@@ -139,7 +144,7 @@ enum End {
     Over(&'static str, String),
     /// The agent was cut off in the middle, after it was given it that often.
     CutOff(u32),
-    /// The agent never had it: there was no place, or no answer from the server. That doesn't count.
+    /// To be tried again soon, which doesn't count: there was no place, or the server couldn't answer or take the report.
     NotYet,
 }
 
@@ -156,8 +161,9 @@ pub struct Wakes {
     resting: Mutex<HashMap<String, (Instant, &'static str)>>,
     /// What was last said of each, and when.
     said: Mutex<HashMap<String, (String, Instant)>>,
-    /// Held while a report is posted.
-    posting: tokio::sync::Mutex<()>,
+    /// Read by each report that is being posted.
+    posting: tokio::sync::RwLock<()>,
+    tasks: Mutex<JoinSet<()>>,
 }
 
 impl Wakes {
@@ -173,12 +179,18 @@ impl Wakes {
             resting: Default::default(),
             said: Default::default(),
             posting: Default::default(),
+            tasks: Default::default(),
         })
     }
 
-    /// As OpenAB ends: waits for a report that is being posted, or it would be posted again, and lets no other begin.
-    pub async fn rest(&self) {
-        std::mem::forget(timeout(SOON, self.posting.lock()).await);
+    /// As OpenAB ends: waits for the reports that are being posted, or they would be posted again, and lets no other begin.
+    /// What the agent is at has a moment more, as the pool waits for it.
+    pub async fn rest(self: Arc<Self>) {
+        std::mem::forget(timeout(SOON, self.posting.write()).await);
+        tokio::spawn(async move {
+            sleep(SOON).await;
+            self.tasks.lock().unwrap().abort_all();
+        });
     }
 
     /// Looks through the folder for as long as OpenAB runs, whenever the bot is connected.
@@ -286,7 +298,9 @@ impl Wakes {
         self.going.lock().unwrap().insert(id.clone(), its);
         self.tell(&id, "working");
         let wakes = self.clone();
-        tokio::spawn(async move {
+        let mut tasks = self.tasks.lock().unwrap();
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
             let end = wakes.go(&id).await;
             let rest = match end.unwrap_or_else(|e| End::Over("1", plain(&format!("{e:#}")))) {
                 End::Over(how, line) => {
@@ -370,9 +384,13 @@ impl Wakes {
         if is_silent(&report) {
             return Ok(End::Over("0", String::new()));
         }
-        let _posting = self.posting.lock().await;
+        let _posting = self.posting.read().await;
+        let is_fresh = wake
+            .at
+            .is_none_or(|at| Local::now().timestamp() - at < WORTH_POSTING);
         match self.post(id, &mut wake, &report).await {
             Err(e) if is_shut(&e) => Ok(End::Over("shut", String::new())),
+            Err(e) if passes(&e) && is_fresh => Ok(End::NotYet),
             posted => posted.map(|()| End::Over("0", first_line(&taken_apart(&report).1))),
         }
     }
@@ -408,7 +426,9 @@ impl Wakes {
             false => (report, Vec::new()),
         };
         let place = self
-            .surely(REQUEST, || async { Ok(self.place(&wake.channel).await?) })
+            .surely(REQUEST, TRIES, || async {
+                Ok(self.place(&wake.channel).await?)
+            })
             .await?;
         let place = place.ok_or_else(|| anyhow!(Shut))?;
         if wake.messages.is_empty() {
@@ -422,7 +442,7 @@ impl Wakes {
         }
         if wake.thread.is_none() {
             let thread = self
-                .surely(REQUEST, || self.open(&place, wake, tag))
+                .surely(REQUEST, TRIES, || self.open(&place, wake, tag))
                 .await?;
             wake.thread = Some(thread);
             wake.sent = usize::from(place.is_board);
@@ -477,7 +497,7 @@ impl Wakes {
     }
 
     async fn say(&self, to: &ChannelRef, text: &str) -> Result<()> {
-        self.surely(REQUEST, || self.adapter.send_message(to, text))
+        self.surely(REQUEST, TRIES, || self.adapter.send_message(to, text))
             .await
             .map(|_| ())
     }
@@ -485,7 +505,7 @@ impl Wakes {
     /// Says something with images, or without them and which those were.
     async fn say_with(&self, to: &ChannelRef, text: &str, images: &[OutboundImage]) -> Result<()> {
         let Err(e) = self
-            .surely(UPLOAD, || {
+            .surely(UPLOAD, IMAGE_TRIES, || {
                 self.adapter.send_images(to, text, images.to_vec(), None)
             })
             .await
@@ -499,25 +519,24 @@ impl Wakes {
         self.say(to, &outbound_images::unsent(images)).await
     }
 
-    /// Asks the server for something until it is done or refused, however long the bot isn't connected meanwhile.
+    /// Asks the server for something until it is done or refused, so often while the bot is connected, however long it isn't.
     async fn surely<T, F: Future<Output = Result<T>>>(
         &self,
         longest: Duration,
+        tries: u32,
         what: impl Fn() -> F,
     ) -> Result<T> {
-        let mut tries = 0;
+        let mut tried = 0;
         loop {
-            let e = match timeout(longest, what()).await {
-                Ok(Err(e)) if passes(&e) => e,
-                Ok(done) => return done,
-                Err(e) => e.into(),
-            };
-            tries += 1;
-            if tries == TRIES {
-                return Err(e);
-            }
-            if tries == 1 {
-                warn!(error = %e, "couldn't reach the server with what a schedule came to, trying until it goes");
+            tried += 1;
+            let done = timeout(longest, what()).await;
+            match done.unwrap_or(Err(NO_ANSWER.into())) {
+                Err(e) if passes(&e) && tried < tries => {
+                    if tried == 1 {
+                        warn!(error = %e, "couldn't reach the server with what a schedule came to, trying again");
+                    }
+                }
+                done => return done,
             }
             sleep(SOON).await;
             while !self.is_connected().await {
@@ -532,8 +551,7 @@ impl Wakes {
             return Ok(None);
         };
         let read = timeout(QUESTION, self.http.get_channel(id)).await;
-        let channel = match read.unwrap_or(Err(serenity::Error::Other("the server didn't answer")))
-        {
+        let channel = match read.unwrap_or(Err(NO_ANSWER)) {
             Ok(Channel::Guild(channel)) => channel,
             Ok(_) => return Ok(None),
             Err(e) if may_pass(&e) => return Err(e),
@@ -852,7 +870,8 @@ fn account_problem(why: &str) -> Option<&'static str> {
     let says = |words: &[&str]| words.iter().any(|word| why.contains(word));
     if says(&[
         "authentication required",
-        "unauthorized (401)",
+        "unauthorized",
+        "sign in again",
         "not logged in",
     ]) {
         Some("signed-out")
