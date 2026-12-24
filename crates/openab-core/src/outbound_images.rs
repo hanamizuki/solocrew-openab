@@ -33,6 +33,15 @@ pub struct OutboundImage {
     pub bytes: Vec<u8>,
 }
 
+/// What an answer says when its images were refused: which those were.
+pub fn unsent(images: &[OutboundImage]) -> String {
+    let lines: String = images
+        .iter()
+        .map(|image| format!("\n{}", image.line))
+        .collect();
+    format!("⚠️ The images of this answer couldn't be sent:{lines}")
+}
+
 /// Takes the lines that name images out of `text`, each image once however often it is named. A line whose image can't go
 /// stays as it is written, with why in the log.
 pub async fn take(text: &str) -> (String, Vec<OutboundImage>) {

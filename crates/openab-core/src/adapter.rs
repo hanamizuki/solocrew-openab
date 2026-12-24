@@ -1365,7 +1365,7 @@ impl AdapterRouter {
                     if !images.is_empty() {
                         let first = chunks.first().map_or("", String::as_str);
                         let reply_to = directives.reply_to.as_deref();
-                        let named: String = images.iter().map(|image| format!("\n{}", image.line)).collect();
+                        let notice = outbound_images::unsent(&images);
                         match adapter.send_images(&thread_channel, first, images, reply_to).await {
                             Ok(_) => {
                                 chunks.drain(..1.min(chunks.len()));
@@ -1380,7 +1380,6 @@ impl AdapterRouter {
                                 tracing::warn!(error = ?e, platform = %thread_channel.platform, "sending an answer's images failed; its text goes without them");
                                 // Images alone leave no text.
                                 chunks.retain(|chunk| !chunk.trim().is_empty());
-                                let notice = format!("⚠️ The images of this answer couldn't be sent:{named}");
                                 chunks.extend(format::split_message(&notice, message_limit));
                             }
                         }

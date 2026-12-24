@@ -757,7 +757,9 @@ impl SessionPool {
 
         if state.active.len() >= self.max_sessions {
             if let Some((key, expected_conn, _, sid)) = eviction_candidate {
-                if remove_if_same_handle(&mut state.active, &key, &expected_conn).is_some() {
+                // fork: a turn may have begun in it while this one's CLI started.
+                let is_idle = expected_conn.try_lock().is_ok();
+                if is_idle && remove_if_same_handle(&mut state.active, &key, &expected_conn).is_some() {
                     state.cancel_handles.remove(&key);
                     state.activity.remove(&key);
                     state.pgids.remove(&key);
@@ -872,7 +874,7 @@ impl SessionPool {
         self.max_sessions
     }
 
-    /// fork: has a conversation go by another thread from now on, in the middle of a turn too.
+    /// fork: has a conversation go by another thread from now on, unless that has one.
     pub async fn move_session(&self, from: &str, to: &str) {
         fn moved<T>(all: &mut HashMap<String, T>, from: &str, to: &str) {
             if let Some(its) = all.remove(from) {
@@ -880,6 +882,9 @@ impl SessionPool {
             }
         }
         let mut state = self.state.write().await;
+        if state.active.contains_key(to) || state.persisted.contains_key(to) {
+            return;
+        }
         moved(&mut state.active, from, to);
         moved(&mut state.cancel_handles, from, to);
         #[cfg(feature = "acp-mcp")]
@@ -2006,13 +2011,17 @@ done"#;
         assert!(pool.get_or_create("discord:wake-1", None).await.unwrap());
         pool.move_session("discord:wake-1", "discord:7").await;
         assert!(!pool.get_or_create("discord:7", None).await.unwrap());
-        assert_eq!(asked(dir.path()), ["new"]);
+        // What is there already stays.
+        assert!(pool.get_or_create("discord:wake-2", None).await.unwrap());
+        pool.move_session("discord:wake-2", "discord:7").await;
+        assert!(!pool.get_or_create("discord:wake-2", None).await.unwrap());
+        pool.discard_session("discord:wake-2").await.unwrap();
         pool.shutdown().await;
         // Also once OpenAB is started again, and nothing goes by the other name any more.
         let again = options_pool(dir.path(), &[]);
         assert!(!again.get_or_create("discord:7", None).await.unwrap());
         assert!(again.get_or_create("discord:wake-1", None).await.unwrap());
-        assert_eq!(asked(dir.path()), ["load s-1", "new"]);
+        assert_eq!(asked(dir.path()), ["new", "new", "load s-1", "new"]);
     }
 
     #[tokio::test]

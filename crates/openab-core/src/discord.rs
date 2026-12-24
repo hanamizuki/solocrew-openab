@@ -419,9 +419,10 @@ impl ChatAdapter for DiscordAdapter {
             .send()
             .await?;
         let status = answer.status();
-        if !status.is_success() {
+        let refused = answer.error_for_status_ref().err();
+        if let Some(e) = refused {
             let why: String = answer.text().await.unwrap_or_default().chars().take(500).collect();
-            anyhow::bail!("{status}: {why}");
+            return Err(anyhow::Error::from(e).context(format!("{status}: {why}")));
         }
         let sent: serde_json::Value = answer.json().await?;
         Ok(MessageRef {

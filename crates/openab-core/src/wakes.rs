@@ -3,14 +3,15 @@
 //! reads them for both (the app's fluxer_desktop/src/main/SoloCrewPluginWakes.ts), so change both.
 //!
 //! Each has files by its ID there: `.json`, what is asked for, which whoever asks takes away to call it off; `.taken` in its
-//! place from when the agent has it, kept for a week; and `.state`, a line on how it stands, written again and again while
-//! the bot is connected. Whoever asks touches the first two as long as it is wanted. `lock` is there once an OpenAB that can
-//! do all this was connected.
+//! place from when the agent has it, for a week; and `.state`, a line on how it stands, written again and again while the bot
+//! is connected. Whoever asks touches the first two as long as it is wanted, so they are left as they are: what became of
+//! one is in `.kept`. `lock` is there once an OpenAB that can do all this was connected.
 //!
 //! Each is a conversation of its own, so it is never mixed up with what the agent is at. That gets a thread, or a post on a
 //! board, only once there is something to tell, and is that thread's from then on, for the owner to go on with. A run with
 //! nothing to tell leaves nothing behind. One that was cut off is given to the agent once more, to go on where it was.
 
+use crate::acp::connection::AcpConnection;
 use crate::acp::pool::WAKE_KEY;
 use crate::acp::protocol::{JsonRpcError, JsonRpcMessage};
 use crate::acp::{classify_notification, AcpEvent, ContentBlock, SessionPool};
@@ -21,6 +22,7 @@ use crate::markdown::{convert_tables, TableMode};
 use crate::outbound_images::{self, OutboundImage};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Local};
+use futures_util::future::join_all;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -43,7 +45,7 @@ use tracing::{info, warn};
 /// How often the folder is looked through, and after how long it is said again how one stands: whoever asks takes it after
 /// 60 seconds that the bot is gone.
 const LOOK: Duration = Duration::from_secs(1);
-const SAY: Duration = Duration::from_secs(15);
+const SAY: Duration = Duration::from_secs(8);
 /// How long whoever asks may be silent before one isn't wanted any more: they gave it up, or the Mac was shut down.
 const WANTED: Duration = Duration::from_secs(2 * 60);
 const KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -76,6 +78,8 @@ pub struct Setup {
     /// The bot's owner (`allowed_users`).
     pub owners: HashSet<u64>,
     pub allowed_guilds: HashSet<u64>,
+    /// Where the bot works; none for everywhere.
+    pub allowed_channels: Option<HashSet<u64>>,
     pub chinese: bool,
     pub forum_guidelines: bool,
     pub tables: TableMode,
@@ -107,13 +111,16 @@ struct Wake {
     /// What the agent said in the end. From then on it is only to be posted, never done again.
     #[serde(default)]
     report: Option<String>,
+    /// The report's messages, where they are, and how many are there.
+    #[serde(default)]
+    messages: Vec<String>,
     #[serde(default)]
     thread: Option<ChannelId>,
-    /// How many of the report's messages are there.
     #[serde(default)]
     sent: usize,
+    /// The line that says how it ended.
     #[serde(default)]
-    over: bool,
+    over: Option<String>,
 }
 
 /// Where one reports, which the bot may.
@@ -130,8 +137,8 @@ struct Place {
 enum End {
     /// It is over: how (the app's SCHEDULE_RUN_ENDS), and the line to say of it.
     Over(&'static str, String),
-    /// The agent was cut off in the middle.
-    CutOff,
+    /// The agent was cut off in the middle, after it was given it that often.
+    CutOff(u32),
     /// The agent never had it: there was no place, or no answer from the server. That doesn't count.
     NotYet,
 }
@@ -145,10 +152,12 @@ pub struct Wakes {
     adapter: DiscordAdapter,
     /// Those under way, each by what tells its schedule: two of one never go on at once.
     going: Mutex<HashMap<String, (String, String)>>,
-    /// Until when one that was cut off, or couldn't begin, is left alone.
-    resting: Mutex<HashMap<String, Instant>>,
+    /// Until when one that was cut off, or couldn't begin, is left alone, and how it stands meanwhile.
+    resting: Mutex<HashMap<String, (Instant, &'static str)>>,
     /// What was last said of each, and when.
     said: Mutex<HashMap<String, (String, Instant)>>,
+    /// Held while a report is posted.
+    posting: tokio::sync::Mutex<()>,
 }
 
 impl Wakes {
@@ -163,7 +172,13 @@ impl Wakes {
             going: Default::default(),
             resting: Default::default(),
             said: Default::default(),
+            posting: Default::default(),
         })
+    }
+
+    /// As OpenAB ends: waits for a report that is being posted, or it would be posted again, and lets no other begin.
+    pub async fn rest(&self) {
+        std::mem::forget(timeout(SOON, self.posting.lock()).await);
     }
 
     /// Looks through the folder for as long as OpenAB runs, whenever the bot is connected.
@@ -199,9 +214,13 @@ impl Wakes {
     }
 
     async fn look(self: &Arc<Self>) -> io::Result<()> {
+        let mut checks = Vec::new();
         // What the agent had already goes first: OpenAB was started again in the middle, or it was cut off.
         for (kind, has_it) in [("taken", true), ("json", false)] {
             for id in self.ids(kind)? {
+                if self.has_ended(&id) {
+                    continue;
+                }
                 let is_wanted = self.is_wanted(&id, kind);
                 if self.going.lock().unwrap().contains_key(&id) {
                     if is_wanted {
@@ -209,29 +228,35 @@ impl Wakes {
                     }
                     continue;
                 }
-                let Some(wake) = self.read(&id, kind).filter(|wake| !wake.over) else {
+                let Some(wake) = self.read(&id, kind) else {
                     continue;
                 };
+                if let Some(line) = wake.over {
+                    // From before OpenAB was started again. Whoever still waits may not have heard of it.
+                    match is_wanted {
+                        true => self.tell(&id, &line),
+                        false => _ = self.said.lock().unwrap().insert(id, (line, Instant::now())),
+                    }
+                    continue;
+                }
                 // What it came to is still told, however late.
                 if !is_wanted && wake.report.is_none() {
                     continue;
                 }
                 match wake.check {
-                    true => self.answer(&id, &wake).await,
+                    true => checks.push(self.answer(id, wake.channel)),
                     false => self.see_to(id, wake, has_it).await,
                 }
             }
         }
+        join_all(checks).await;
         Ok(())
     }
 
     /// Only says whether the bot could be woken for it.
-    async fn answer(&self, id: &str, wake: &Wake) {
-        if self.said.lock().unwrap().contains_key(id) {
-            return;
-        }
-        match self.place(&wake.channel).await {
-            Ok(place) => self.is_over(id, if place.is_some() { "0" } else { "shut" }, ""),
+    async fn answer(&self, id: String, channel: String) {
+        match self.place(&channel).await {
+            Ok(place) => self.is_over(&id, if place.is_some() { "0" } else { "shut" }, ""),
             Err(e) => {
                 warn!(id, error = %e, "couldn't see whether the bot may report there, trying again")
             }
@@ -240,14 +265,9 @@ impl Wakes {
 
     /// Begins with one, or goes on with it, if it is its turn.
     async fn see_to(self: &Arc<Self>, id: String, wake: Wake, has_it: bool) {
-        let rests = self
-            .resting
-            .lock()
-            .unwrap()
-            .get(&id)
-            .is_some_and(|until| *until > Instant::now());
-        if rests {
-            return self.tell(&id, "working");
+        let rests = self.resting.lock().unwrap().get(&id).copied();
+        if let Some((_, how)) = rests.filter(|(until, _)| *until > Instant::now()) {
+            return self.tell(&id, how);
         }
         let its = (wake.name, wake.channel);
         let is_at_work = self
@@ -267,11 +287,8 @@ impl Wakes {
         self.tell(&id, "working");
         let wakes = self.clone();
         tokio::spawn(async move {
-            let end = wakes
-                .go(&id)
-                .await
-                .unwrap_or_else(|e| End::Over("1", plain(&format!("{e:#}"))));
-            let rest = match end {
+            let end = wakes.go(&id).await;
+            let rest = match end.unwrap_or_else(|e| End::Over("1", plain(&format!("{e:#}")))) {
                 End::Over(how, line) => {
                     wakes.is_over(&id, how, &line);
                     // One that has a thread is that thread's by now.
@@ -280,15 +297,11 @@ impl Wakes {
                     }
                     None
                 }
-                End::CutOff => Some(AGAIN * wakes.read(&id, "taken").map_or(1, |wake| wake.times)),
-                End::NotYet => Some(SOON),
+                End::CutOff(times) => Some((Instant::now() + AGAIN * times, "working")),
+                End::NotYet => Some((Instant::now() + SOON, "busy")),
             };
             if let Some(rest) = rest {
-                wakes
-                    .resting
-                    .lock()
-                    .unwrap()
-                    .insert(id.clone(), Instant::now() + rest);
+                wakes.resting.lock().unwrap().insert(id.clone(), rest);
             }
             wakes.going.lock().unwrap().remove(&id);
         });
@@ -302,11 +315,13 @@ impl Wakes {
     }
 
     /// Has the agent do it, unless that is done, and posts what it came to.
-    async fn go(&self, id: &str) -> Result<End> {
-        let mut wake = self
-            .read(id, "taken")
-            .ok_or_else(|| anyhow!("What is asked for can't be read"))?;
+    async fn go(self: &Arc<Self>, id: &str) -> Result<End> {
+        let wake = self.read(id, "taken");
+        let mut wake = wake.ok_or_else(|| anyhow!("What is asked for can't be read"))?;
         if wake.report.is_none() {
+            if wake.times >= TIMES {
+                return Ok(End::Over("1", wake.why));
+            }
             let place = match self.place(&wake.channel).await {
                 Ok(Some(place)) => place,
                 Ok(None) => return Ok(End::Over("shut", String::new())),
@@ -315,15 +330,13 @@ impl Wakes {
                     return Ok(End::NotYet);
                 }
             };
-            if wake.times >= TIMES {
-                return Ok(End::Over("1", wake.why));
-            }
-            let key = format!("{WAKE_KEY}{id}");
-            let ready = self.pool.get_or_create(&key, None).await;
-            if ready
-                .as_ref()
-                .is_err_and(|e| e.to_string().starts_with("pool exhausted"))
-            {
+            let ready = self
+                .pool
+                .get_or_create(&format!("{WAKE_KEY}{id}"), None)
+                .await;
+            let is_full = |e: &anyhow::Error| e.to_string().starts_with("pool exhausted");
+            // Its CLI took a while to start.
+            if ready.as_ref().is_err_and(is_full) || !self.is_wanted(id, "taken") {
                 return Ok(End::NotYet);
             }
             let now = Local::now();
@@ -334,75 +347,54 @@ impl Wakes {
             wake.why = "OpenAB was ended in the middle".into();
             self.keep(id, &wake)?;
             info!(id, schedule = %wake.name, times = wake.times, "a schedule has the agent do its work");
-            let said = match ready {
-                Ok(_) => self.turn(&key, blocks).await,
+            let done = match ready {
+                Ok(_) => self.turn(id, wake.clone(), blocks).await,
                 Err(e) => Err(e),
             };
-            match said {
-                Ok(report) => wake.report = Some(report),
+            match done {
+                Ok(done) => wake = done,
                 Err(e) => {
-                    let why = format!("{e:#}");
-                    warn!(id, error = %why, "what a schedule has the agent do was cut off");
-                    if let Some(problem) = account_problem(&why) {
-                        return Ok(End::Over("account", problem.into()));
-                    }
-                    wake.why = plain(&why);
+                    wake.why = plain(&format!("{e:#}"));
+                    self.keep(id, &wake)?;
                 }
             }
-            self.keep(id, &wake)?;
         }
-        match wake.report.clone() {
-            Some(report) if is_silent(&report) => Ok(End::Over("0", String::new())),
-            Some(report) => match self.post(id, &mut wake, &report).await {
-                Err(e) if is_shut(&e) => Ok(End::Over("shut", String::new())),
-                posted => posted.map(|()| End::Over("0", first_line(&taken_apart(&report).1))),
-            },
-            None if wake.times >= TIMES => Ok(End::Over("1", wake.why)),
-            None => Ok(End::CutOff),
+        let Some(report) = wake.report.clone() else {
+            warn!(id, error = %wake.why, "what a schedule has the agent do was cut off");
+            return Ok(match account_problem(&wake.why) {
+                Some(problem) => End::Over("account", problem.into()),
+                None if wake.times >= TIMES => End::Over("1", wake.why),
+                None => End::CutOff(wake.times),
+            });
+        };
+        if is_silent(&report) {
+            return Ok(End::Over("0", String::new()));
+        }
+        let _posting = self.posting.lock().await;
+        match self.post(id, &mut wake, &report).await {
+            Err(e) if is_shut(&e) => Ok(End::Over("shut", String::new())),
+            posted => posted.map(|()| End::Over("0", first_line(&taken_apart(&report).1))),
         }
     }
 
-    /// One turn of its conversation: what the agent said last in it.
-    async fn turn(&self, key: &str, blocks: Vec<ContentBlock>) -> Result<String> {
+    /// One turn of its conversation. What it came to is kept before the conversation is let go of, as OpenAB ends once all of
+    /// them are: it would be done over.
+    async fn turn(
+        self: &Arc<Self>,
+        id: &str,
+        mut wake: Wake,
+        blocks: Vec<ContentBlock>,
+    ) -> Result<Wake> {
+        let (wakes, id, key) = (self.clone(), id.to_string(), format!("{WAKE_KEY}{id}"));
         self.pool
-            .with_connection(key, |conn| {
+            .with_connection(&key, |conn| {
                 Box::pin(async move {
-                    // That its conversation had to begin anew is for people to know.
-                    conn.session_reset = false;
-                    let mut heard = Heard {
-                        is_codex: conn.agent_name.contains("codex-acp"),
-                        ..Default::default()
-                    };
-                    let (mut rx, request) = conn.session_prompt(blocks).await?;
-                    let began = Instant::now();
-                    let end = loop {
-                        let next = match timeout(ALIVE, rx.recv()).await {
-                            Ok(Some(next)) => next,
-                            Ok(None) => break Err(anyhow!("Agent process exited unexpectedly")),
-                            Err(_) if !conn.alive() => break Err(anyhow!("Agent process died")),
-                            Err(_) if began.elapsed() < LONGEST => continue,
-                            Err(_) => {
-                                conn.abandon_request(request).await;
-                                break Err(anyhow!(
-                                    "The agent took over {} hours",
-                                    LONGEST.as_secs() / 3600
-                                ));
-                            }
-                        };
-                        match &next.id {
-                            None => heard.take(&next),
-                            // Of an earlier one that was given up.
-                            Some(id) if id.as_u64() != Some(request) => {}
-                            Some(_) => {
-                                break match &next.error {
-                                    Some(e) => Err(anyhow!(in_its_words(e))),
-                                    None => heard.end(),
-                                }
-                            }
-                        }
-                    };
-                    conn.prompt_done().await;
-                    end
+                    match hear(conn, blocks).await {
+                        Ok(report) => wake.report = Some(report),
+                        Err(e) => wake.why = plain(&format!("{e:#}")),
+                    }
+                    wakes.keep(&id, &wake)?;
+                    Ok(wake)
                 })
             })
             .await
@@ -415,18 +407,24 @@ impl Wakes {
             true => outbound_images::take(&report).await,
             false => (report, Vec::new()),
         };
-        let text = convert_tables(&text, self.setup.tables);
-        let mut messages = self.messages(wake, &text).await;
         let place = self
             .surely(REQUEST, || async { Ok(self.place(&wake.channel).await?) })
             .await?;
         let place = place.ok_or_else(|| anyhow!(Shut))?;
+        if wake.messages.is_empty() {
+            wake.messages = self
+                .messages(wake, &convert_tables(&text, self.setup.tables))
+                .await;
+            // A post begins with its first message, which has no files with it: they come right after.
+            if place.is_board && !images.is_empty() {
+                wake.messages.insert(1, String::new());
+            }
+        }
         if wake.thread.is_none() {
-            wake.thread = Some(
-                self.surely(REQUEST, || self.open(&place, wake, &messages[0], tag))
-                    .await?,
-            );
-            // A post begins with its first message.
+            let thread = self
+                .surely(REQUEST, || self.open(&place, wake, tag))
+                .await?;
+            wake.thread = Some(thread);
             wake.sent = usize::from(place.is_board);
             self.keep(id, wake)?;
         }
@@ -442,15 +440,12 @@ impl Wakes {
             parent_id: None,
             origin_event_id: None,
         };
-        // They go with a thread's first message, and right after a post's, which has no files with it.
-        let with_images = usize::from(place.is_board);
-        if place.is_board && !images.is_empty() {
-            messages.insert(1, String::new());
-        }
-        for (index, message) in messages.iter().enumerate().skip(wake.sent) {
-            match index == with_images && !images.is_empty() {
-                true => self.say_with(&to, message, &images).await?,
-                false => self.say(&to, message).await?,
+        for index in wake.sent..wake.messages.len() {
+            let message = &wake.messages[index];
+            if index == usize::from(place.is_board) && !images.is_empty() {
+                self.say_with(&to, message, &images).await?;
+            } else if !message.is_empty() {
+                self.say(&to, message).await?;
             }
             wake.sent = index + 1;
             self.keep(id, wake)?;
@@ -462,13 +457,13 @@ impl Wakes {
     /// is hears of what is said there. Being mentioned brings them in.
     async fn messages(&self, wake: &Wake, text: &str) -> Vec<String> {
         let late = late_line(wake, self.setup.chinese);
-        let owners = self
+        let owners: Vec<String> = self
             .setup
             .owners
             .iter()
             .map(|id| format!("<@{id}>"))
-            .filter(|owner| !text.contains(owner.as_str()));
-        let owners = owners.collect::<Vec<_>>().join(" ");
+            .collect();
+        let owners = owners.join(" ");
         let limit = self.adapter.delivery_limit(text).await.min(MOST_IN_POST);
         let besides = late.chars().count() + owners.chars().count() + "\n\n\n\n".len();
         let mut parts = crate::format::split_message(text.trim(), limit.saturating_sub(besides));
@@ -501,15 +496,7 @@ impl Wakes {
         if !text.is_empty() {
             self.say(to, text).await?;
         }
-        let named: String = images
-            .iter()
-            .map(|image| format!("\n{}", image.line))
-            .collect();
-        self.say(
-            to,
-            &format!("⚠️ The images of this answer couldn't be sent:{named}"),
-        )
-        .await
+        self.say(to, &outbound_images::unsent(images)).await
     }
 
     /// Asks the server for something until it is done or refused, however long the bot isn't connected meanwhile.
@@ -575,7 +562,10 @@ impl Wakes {
             let me = guild.members.get(&self.cache.current_user().id);
             me.is_some_and(|me| guild.user_permissions_in(&channel, me).contains(needs))
         };
-        if !may || !works_in(&self.setup.allowed_guilds, Some(channel.guild_id)) {
+        let its_channels = self.setup.allowed_channels.as_ref();
+        let works_there = works_in(&self.setup.allowed_guilds, Some(channel.guild_id))
+            && its_channels.is_none_or(|all| all.contains(&id.get()));
+        if !may || !works_there {
             return Ok(None);
         }
         let is_board = channel.kind == ChannelType::Forum;
@@ -596,21 +586,15 @@ impl Wakes {
         }))
     }
 
-    /// Opens a thread, or a post that begins with `first`.
-    async fn open(
-        &self,
-        place: &Place,
-        wake: &Wake,
-        first: &str,
-        tag: Option<&str>,
-    ) -> Result<ChannelId> {
+    /// Opens a thread, or a post, which begins with the first message.
+    async fn open(&self, place: &Place, wake: &Wake, tag: Option<&str>) -> Result<ChannelId> {
         #[derive(Deserialize)]
         struct Made {
             id: ChannelId,
         }
         let mut thread = json!({"name": title_of(wake, self.setup.chinese)});
         match place.is_board {
-            true => thread["message"] = json!({"content": first}),
+            true => thread["message"] = json!({"content": wake.messages[0]}),
             false => thread["type"] = json!(11),
         }
         if let Some(tags) = &place.tags {
@@ -656,15 +640,12 @@ impl Wakes {
     }
 
     fn read(&self, id: &str, kind: &str) -> Option<Wake> {
-        serde_json::from_slice(&fs::read(self.file(id, kind)).ok()?).ok()
+        let read = |kind| serde_json::from_slice(&fs::read(self.file(id, kind)).ok()?).ok();
+        read("kept").or_else(|| read(kind))
     }
 
-    /// Writes what became of one. When it was last asked for stays as it is: one that was given up, and tells something late,
-    /// would look as if it were wanted again, and be done over once OpenAB is started anew.
     fn keep(&self, id: &str, wake: &Wake) -> io::Result<()> {
-        let file = self.file(id, "taken");
-        let asked = fs::metadata(&file)?.modified()?;
-        write_whole(&file, &serde_json::to_string(wake)?, Some(asked))
+        write_whole(&self.file(id, "kept"), &serde_json::to_string(wake)?)
     }
 
     /// Whether whoever asked for it still waits. For a moment nobody does, as the Mac wakes from sleep.
@@ -673,16 +654,22 @@ impl Wakes {
         touched.is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago < WANTED) || at > SystemTime::now())
     }
 
+    fn has_ended(&self, id: &str) -> bool {
+        let said = self.said.lock().unwrap();
+        said.get(id)
+            .is_some_and(|(last, _)| last.starts_with("over"))
+    }
+
     /// Says how one stands, for whoever asks for it.
     fn tell(&self, id: &str, line: &str) {
         let mut said = self.said.lock().unwrap();
-        // How it ended stays so.
-        if said.get(id).is_some_and(|(last, at)| {
-            last.starts_with("over") || (last == line && at.elapsed() < SAY)
-        }) {
+        if said
+            .get(id)
+            .is_some_and(|(last, at)| last == line && at.elapsed() < SAY)
+        {
             return;
         }
-        match write_whole(&self.file(id, "state"), &format!("{line}\n"), None) {
+        match write_whole(&self.file(id, "state"), &format!("{line}\n")) {
             Ok(()) => _ = said.insert(id.into(), (line.into(), Instant::now())),
             Err(e) => warn!(id, error = %e, "couldn't say how a schedule's run stands"),
         }
@@ -690,25 +677,21 @@ impl Wakes {
 
     /// It is over, `how` as the app has it, and the line to say of it.
     fn is_over(&self, id: &str, how: &str, line: &str) {
-        let mut thread = None;
-        if let Some(mut wake) = self.read(id, "taken") {
-            wake.over = true;
-            thread = wake.thread;
+        let wake = self.read(id, "taken");
+        let thread = wake.as_ref().and_then(|wake| wake.thread);
+        let thread = thread.map_or("-".into(), |thread| thread.to_string());
+        let line = if line.is_empty() { "-" } else { line };
+        let line = ["over", how, &thread, line].join("\t");
+        if let Some(mut wake) = wake {
+            wake.over = Some(line.clone());
             if let Err(e) = self.keep(id, &wake) {
                 warn!(id, error = %e, "couldn't note that a schedule's run is over");
             }
         }
-        let thread = thread.map_or("-".into(), |thread| thread.to_string());
-        self.tell(
-            id,
-            &[
-                "over",
-                how,
-                &thread,
-                if line.is_empty() { "-" } else { line },
-            ]
-            .join("\t"),
-        );
+        self.tell(id, &line);
+        if let Err(e) = clear(&self.setup.folder) {
+            warn!(error = %e, "couldn't clear away old runs of schedules");
+        }
     }
 }
 
@@ -723,6 +706,47 @@ impl std::fmt::Display for Shut {
 }
 
 impl std::error::Error for Shut {}
+
+/// One turn of a conversation: what the agent said last in it.
+async fn hear(conn: &mut AcpConnection, blocks: Vec<ContentBlock>) -> Result<String> {
+    // That its conversation had to begin anew is for people to know.
+    conn.session_reset = false;
+    let is_codex = conn.agent_name.contains("codex-acp");
+    let mut heard = Heard {
+        is_codex,
+        ..Default::default()
+    };
+    let (mut rx, request) = conn.session_prompt(blocks).await?;
+    let began = Instant::now();
+    let end = loop {
+        if began.elapsed() > LONGEST {
+            conn.abandon_request(request).await;
+            break Err(anyhow!(
+                "The agent took over {} hours",
+                LONGEST.as_secs() / 3600
+            ));
+        }
+        let next = match timeout(ALIVE, rx.recv()).await {
+            Ok(Some(next)) => next,
+            Ok(None) => break Err(anyhow!("Agent process exited unexpectedly")),
+            Err(_) if conn.alive() => continue,
+            Err(_) => break Err(anyhow!("Agent process died")),
+        };
+        match &next.id {
+            None => heard.take(&next),
+            // Of an earlier one that was given up.
+            Some(id) if id.as_u64() != Some(request) => {}
+            Some(_) => {
+                break match &next.error {
+                    Some(e) => Err(anyhow!(in_its_words(e))),
+                    None => heard.end(next.result.as_ref()),
+                }
+            }
+        }
+    };
+    conn.prompt_done().await;
+    end
+}
 
 /// What the agent says in a turn, and what its CLI does by itself.
 #[derive(Default)]
@@ -778,7 +802,7 @@ impl Heard {
     }
 
     /// What it came to, as its turn ended.
-    fn end(&self) -> Result<String> {
+    fn end(&self, result: Option<&Value>) -> Result<String> {
         if self.has_failed {
             let why = self
                 .aside
@@ -788,6 +812,10 @@ impl Heard {
             return Err(anyhow!(why
                 .unwrap_or("The agent's turn failed")
                 .to_string()));
+        }
+        let reason = result.and_then(|result| result.get("stopReason")?.as_str());
+        if let Some(reason) = reason.filter(|reason| *reason != "end_turn") {
+            return Err(anyhow!("The agent's turn ended with {reason}"));
         }
         // A turn may end with a tool. One without a tool or a word didn't get to its model, whatever its CLI says of it.
         let said = if self.now.trim().is_empty() {
@@ -822,7 +850,11 @@ fn in_its_words(e: &JsonRpcError) -> String {
 fn account_problem(why: &str) -> Option<&'static str> {
     let why = why.to_lowercase();
     let says = |words: &[&str]| words.iter().any(|word| why.contains(word));
-    if says(&["authentication required", "unauthorized", "not logged in"]) {
+    if says(&[
+        "authentication required",
+        "unauthorized (401)",
+        "not logged in",
+    ]) {
         Some("signed-out")
     } else if says(&[
         "usage limit",
@@ -846,17 +878,24 @@ fn status_of(e: &serenity::Error) -> Option<u16> {
     }
 }
 
+/// Whether a server that answers so may do it later.
+fn is_passing(status: u16) -> bool {
+    status >= 500 || matches!(status, 408 | 429)
+}
+
 /// Whether what went wrong is the network, or a server that can't answer right now.
 fn may_pass(e: &serenity::Error) -> bool {
     match e {
         serenity::Error::Http(HttpError::Request(_)) | serenity::Error::Other(_) => true,
-        e => status_of(e).is_some_and(|status| status >= 500 || matches!(status, 408 | 429)),
+        e => status_of(e).is_some_and(is_passing),
     }
 }
 
 fn passes(e: &anyhow::Error) -> bool {
-    // An upload that is refused says so in words alone.
-    e.downcast_ref().is_some_and(may_pass) || e.downcast_ref::<reqwest::Error>().is_some()
+    // Images go without Serenity.
+    let upload: Option<&reqwest::Error> = e.downcast_ref();
+    e.downcast_ref().is_some_and(may_pass)
+        || upload.is_some_and(|e| e.status().is_none_or(|status| is_passing(status.as_u16())))
 }
 
 fn is_shut(e: &anyhow::Error) -> bool {
@@ -875,31 +914,28 @@ fn begin(folder: &Path) -> io::Result<Option<File>> {
         .write(true)
         .open(folder.join("lock"))?;
     match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(None),
-        Err(TryLockError::Error(e)) => return Err(e),
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
     }
+}
+
+/// Takes away what is older than a week.
+fn clear(folder: &Path) -> io::Result<()> {
     for each in fs::read_dir(folder)? {
         let each = each?;
-        let is_old = each
-            .metadata()?
-            .modified()?
-            .elapsed()
-            .is_ok_and(|ago| ago > KEPT);
-        if is_old && each.file_name() != "lock" {
+        let touched = each.metadata()?.modified()?;
+        if touched.elapsed().is_ok_and(|ago| ago > KEPT) && each.file_name() != "lock" {
             fs::remove_file(each.path())?;
         }
     }
-    Ok(Some(lock))
+    Ok(())
 }
 
 /// Whole at once, for whoever reads it any moment.
-fn write_whole(file: &Path, text: &str, modified: Option<SystemTime>) -> io::Result<()> {
+fn write_whole(file: &Path, text: &str) -> io::Result<()> {
     let mut whole = tempfile::NamedTempFile::new_in(file.parent().unwrap_or(Path::new(".")))?;
     whole.write_all(text.as_bytes())?;
-    if let Some(modified) = modified {
-        whole.as_file().set_modified(modified)?;
-    }
     whole.persist(file)?;
     Ok(())
 }
@@ -1105,7 +1141,7 @@ mod tests {
             ..Default::default()
         };
         all.iter().for_each(|msg| heard.take(msg));
-        heard.end()
+        heard.end(Some(&json!({"stopReason": "end_turn"})))
     }
 
     #[test]
@@ -1231,6 +1267,13 @@ mod tests {
             "All sorted."
         );
         assert!(heard(false, &[]).is_err());
+        let half = Heard {
+            now: "All sor".into(),
+            ..Default::default()
+        };
+        assert!(half
+            .end(Some(&json!({"stopReason": "max_turn_requests"})))
+            .is_err());
     }
 
     /// As codex-acp 2.13.0 and Grok 1.0.50 did it with a model that failed so.
@@ -1387,21 +1430,22 @@ mod tests {
     }
 
     #[test]
-    fn only_one_openab_sees_to_a_folder_and_it_clears_what_is_old() {
+    fn only_one_openab_sees_to_a_folder_and_what_is_a_week_old_goes() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("wakes");
         let lock = begin(&folder).unwrap();
         assert!(lock.is_some() && begin(&folder).unwrap().is_none());
-        let old = SystemTime::now() - KEPT - Duration::from_secs(60);
-        for (name, at) in [
-            ("1.taken", old),
-            ("2.taken", SystemTime::now()),
-            ("3.state", old),
-        ] {
-            write_whole(&folder.join(name), "{}", Some(at)).unwrap();
-        }
         drop(lock);
         assert!(begin(&folder).unwrap().is_some());
+        for (name, age) in [
+            ("1.taken", KEPT + SOON),
+            ("2.taken", KEPT / 2),
+            ("3.kept", KEPT + SOON),
+        ] {
+            let file = File::create(folder.join(name)).unwrap();
+            file.set_modified(SystemTime::now() - age).unwrap();
+        }
+        clear(&folder).unwrap();
         let mut left: Vec<_> = fs::read_dir(&folder)
             .unwrap()
             .map(|each| each.unwrap().file_name().into_string().unwrap())
