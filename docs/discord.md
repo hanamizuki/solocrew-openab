@@ -567,6 +567,8 @@ Such a server need not have the menus Discord runs [slash commands](slash-comman
 
 They go for the thread, DM or channel they are sent in, and the answer is a message there. In a channel where the bot answers each message in a new thread, it says to send them in the thread they are for. `/models` and the others that need the session wait for an answer under way to end, and after two seconds say that they aren't done; `/cancel` and `/reset` don't wait. `/model` or `/agent` with anything else after it doesn't reach the agent either: once there is a session, it is answered with how to use it.
 
+The answers are in English, or in Traditional Chinese with a Chinese `locale` (`locale = "zh-TW"` in `[discord]`). Why something failed is told as it comes, whatever the language.
+
 Only a user the bot answers can send them, with an @mention of it, in a DM or in a [home channel](#home-channels). Elsewhere, a command without an @mention is a message like any other, as is one with a file or a second line, one for someone else (`@OtherBot /reset`, or a reply to them without an @mention of this bot) and one that isn't listed, such as a command of the agent's own CLI (`/compact`).
 
 Of these, OpenAB registers `/models`, `/model set`, `/cancel` and `/reset` with the server, for its clients to offer, with their descriptions in English and Traditional Chinese (`zh-TW`), in place of the ones it registers with Discord.
@@ -581,7 +583,7 @@ On a server that says whose bots are in a channel, as SoloCrew's does (`GET /cha
 [discord]
 base_url = "https://chat.example.com"
 owner_bots = true   # default: false
-locale = "zh-TW"    # for the notice below; English for any but Chinese
+locale = "zh-TW"    # for the notice below, and for typed commands; English for any but Chinese
 ```
 
 - **Who:** a bot whose owner is in `allowed_users` and that told the server what runs it. The server's answer holds for a minute; without one, no bot gets through. Webhooks never do.

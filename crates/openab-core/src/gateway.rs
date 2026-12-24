@@ -449,6 +449,16 @@ pub(crate) async fn handle_config_command(
     router: &AdapterRouter,
     thread_key: &str,
 ) -> Option<String> {
+    answer_config_command(trimmed, router, thread_key, None).await
+}
+
+/// fork: the same in Chinese (`[discord] locale`), where `chinese` is the bot's own name.
+pub(crate) async fn answer_config_command(
+    trimmed: &str,
+    router: &AdapterRouter,
+    thread_key: &str,
+    chinese: Option<&str>,
+) -> Option<String> {
     // Parse command: /model <action> <arg> or /models (alias)
     let (category, label, action, arg) = if trimmed == "/models" {
         ("model", "model", "list", "")
@@ -470,6 +480,12 @@ pub(crate) async fn handle_config_command(
         return None;
     };
 
+    let say = |english: String, in_chinese: String| match chinese {
+        Some(_) => in_chinese,
+        None => english,
+    };
+    let called = if category == "agent" { "模式" } else { "模型" };
+
     // Support both "agent" and "mode" categories (kiro-cli vs cursor-agent)
     let categories: &[&str] = if category == "agent" {
         &["agent", "mode"]
@@ -488,8 +504,9 @@ pub(crate) async fn handle_config_command(
         .collect();
 
     if filtered.is_empty() {
-        return Some(format!(
-            "⚠️ No {label} options available. Start a conversation first."
+        return Some(say(
+            format!("⚠️ No {label} options available. Start a conversation first."),
+            format!("⚠️ 現在還列不出{called}，先跟我說句話，再試一次。"),
         ));
     }
 
@@ -508,17 +525,26 @@ pub(crate) async fn handle_config_command(
 
     match action {
         "list" => {
-            let mut lines = vec![format!("🔧 Available {label}s:")];
+            let mut lines = vec![say(
+                format!("🔧 Available {label}s:"),
+                format!("🔧 可以用的{called}："),
+            )];
             for (i, (_, _, name, is_current)) in all_values.iter().enumerate() {
                 let marker = if *is_current { " ✅" } else { "" };
                 lines.push(format!("  {}. {}{}", i + 1, name, marker));
             }
-            lines.push(format!("\nUsage: /{label} set <number or name>"));
+            lines.push(say(
+                format!("\nUsage: /{label} set <number or name>"),
+                format!("\n要換的話，傳 /{label} set 加號碼或名稱。"),
+            ));
             Some(lines.join("\n"))
         }
         "set" => {
             if arg.is_empty() {
-                return Some(format!("Usage: /{label} set <number or name>"));
+                return Some(say(
+                    format!("Usage: /{label} set <number or name>"),
+                    format!("要換的話，傳 /{label} set 加號碼或名稱。"),
+                ));
             }
             // Try number first
             if let Ok(num) = arg.parse::<usize>() {
@@ -529,11 +555,20 @@ pub(crate) async fn handle_config_command(
                         .set_config_option(thread_key, config_id, value)
                         .await
                     {
-                        Ok(_) => Some(format!("✅ Switched to **{name}**")),
-                        Err(e) => Some(format!("❌ Failed to switch: {e}")),
+                        Ok(_) => Some(say(
+                            format!("✅ Switched to **{name}**"),
+                            format!("✅ 換成 **{name}** 了。"),
+                        )),
+                        Err(e) => Some(say(
+                            format!("❌ Failed to switch: {e}"),
+                            format!("❌ 沒換成：{e}"),
+                        )),
                     };
                 } else {
-                    return Some(format!("⚠️ Invalid number. Use 1–{}.", all_values.len()));
+                    return Some(say(
+                        format!("⚠️ Invalid number. Use 1–{}.", all_values.len()),
+                        format!("⚠️ 沒有這個號碼，請用 1 到 {}。", all_values.len()),
+                    ));
                 }
             }
             // Exact match on value or name
@@ -545,17 +580,26 @@ pub(crate) async fn handle_config_command(
                         .set_config_option(thread_key, config_id, value)
                         .await
                     {
-                        Ok(_) => Some(format!("✅ Switched to **{name}**")),
-                        Err(e) => Some(format!("❌ Failed to switch: {e}")),
+                        Ok(_) => Some(say(
+                            format!("✅ Switched to **{name}**"),
+                            format!("✅ 換成 **{name}** 了。"),
+                        )),
+                        Err(e) => Some(say(
+                            format!("❌ Failed to switch: {e}"),
+                            format!("❌ 沒換成：{e}"),
+                        )),
                     };
                 }
             }
-            Some(format!(
-                "⚠️ No {label} matching \"{arg}\". Use /{label} list to see options."
-            ))
+            Some(match chinese {
+                // Word for word what SoloCrew's Claude Code bots say then.
+                Some(bot) => format!("{bot} 的 /{label} 選單裡沒有 {arg}。"),
+                None => format!("⚠️ No {label} matching \"{arg}\". Use /{label} list to see options."),
+            })
         }
-        _ => Some(format!(
-            "Unknown action \"{action}\". Usage: /{label} list | /{label} set <name>"
+        _ => Some(say(
+            format!("Unknown action \"{action}\". Usage: /{label} list | /{label} set <name>"),
+            format!("看不懂「{action}」。傳 /{label} list 看清單，或傳 /{label} set 加號碼或名稱。"),
         )),
     }
 }

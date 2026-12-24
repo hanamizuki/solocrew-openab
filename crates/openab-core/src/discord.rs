@@ -752,6 +752,8 @@ pub struct Handler {
     pub owner_bots: Option<crate::owner_bots::OwnerBots>,
     /// fork: whom the bot's owner lets talk to it, when it goes by the server's list (`[discord] talkers`).
     pub talkers: Option<crate::talkers::Talkers>,
+    /// fork: whether it answers commands in Chinese (`[discord] locale`).
+    pub chinese: bool,
     /// Configurable soft limit on bot turns per thread (reset by human message).
     pub max_bot_turns: u32,
     /// Per-thread bot turn tracker. Both counters reset on human msg.
@@ -1483,8 +1485,13 @@ impl EventHandler for Handler {
         if let Some(text) = typed(&msg) {
             let here = in_place_channel(msg.channel_id, thread_parent_id.clone());
             let starts_thread = route == Route::NewThread;
+            let bot = {
+                let me = ctx.cache.current_user();
+                let shown = me.global_name.as_ref().filter(|name| !name.is_empty());
+                shown.unwrap_or(&me.name).clone()
+            };
             if self
-                .answers_command(&adapter, &here, &text, starts_thread)
+                .answers_command(&adapter, &here, &text, starts_thread, &bot)
                 .await
             {
                 return;
@@ -2310,19 +2317,25 @@ impl EventHandler for Handler {
 const TYPED_COMMAND_NOTICE: std::time::Duration = std::time::Duration::from_secs(2);
 const TYPED_COMMAND_WAITS: &str =
     "⏳ This isn't done yet. If I'm working on something, it comes right after.";
+/// Word for word what SoloCrew's Claude Code bots say then.
+const TYPED_COMMAND_WAITS_ZH: &str = "排在目前的工作後面，它做完這段就會執行。";
 
 /// fork: what a typed command is answered with where each message gets a thread.
 const TYPED_COMMAND_IN_A_THREAD: &str =
     "⚠️ Each conversation here has a thread of its own. Send this in the one it's for.";
+const TYPED_COMMAND_IN_A_THREAD_ZH: &str = "⚠️ 這裡每段對話各有自己的討論串，請到那一串裡傳。";
 
 /// fork: whether a message is one of the bot's answers to a `/reset`
-/// (`Handler::reset`).
+/// (`Handler::reset`), in either language, as `locale` may have changed since.
 fn is_reset_answer(msg: &Message, bot_id: UserId) -> bool {
     let said = msg.content.as_str();
     msg.author.id == bot_id
         && (said.starts_with("🔄 Session reset.")
             || said.starts_with("⚠️ No active session to reset.")
-            || (said.starts_with("🔄 Dropped ") && said.ends_with(" No active session to reset.")))
+            || (said.starts_with("🔄 Dropped ") && said.ends_with(" No active session to reset."))
+            || (said.starts_with("🔄 這裡的對話清空了，") && said.ends_with("下一則訊息會從頭開始。"))
+            || said == "⚠️ 這裡還沒有對話，不用清空。"
+            || (said.starts_with("🔄 還在排隊的 ") && said.ends_with("這裡還沒有對話，不用清空。")))
 }
 
 /// fork: whether the commands are typed, as a message to the bot: on a
@@ -2606,13 +2619,14 @@ impl Handler {
 
     /// fork: carry out a command typed to the bot and answer it in `here`. False
     /// for any other text, which is left alone. Where a message starts a thread
-    /// (`starts_thread`) there is no conversation to go for.
+    /// (`starts_thread`) there is no conversation to go for. `bot`: its own name.
     async fn answers_command(
         &self,
         adapter: &Arc<dyn ChatAdapter>,
         here: &ChannelRef,
         text: &str,
         starts_thread: bool,
+        bot: &str,
     ) -> bool {
         let say = |text: String| async move {
             let limit = adapter.delivery_limit(&text).await;
@@ -2622,36 +2636,38 @@ impl Handler {
                 }
             }
         };
-        let command = self.typed_command(text, &here.channel_id);
+        let command = self.typed_command(text, &here.channel_id, bot);
         tokio::pin!(command);
         // Only one that waits for the session to be free takes this long.
         let answer = match tokio::time::timeout(TYPED_COMMAND_NOTICE, &mut command).await {
             Ok(answer) => answer,
             Err(_) => {
-                say(TYPED_COMMAND_WAITS.to_string()).await;
+                let waits = if self.chinese { TYPED_COMMAND_WAITS_ZH } else { TYPED_COMMAND_WAITS };
+                say(waits.to_string()).await;
                 command.await
             }
         };
         let Some(answer) = answer else {
             return false;
         };
-        say(if starts_thread {
-            TYPED_COMMAND_IN_A_THREAD.to_string()
-        } else {
-            answer
+        say(match starts_thread {
+            true if self.chinese => TYPED_COMMAND_IN_A_THREAD_ZH.to_string(),
+            true => TYPED_COMMAND_IN_A_THREAD.to_string(),
+            false => answer,
         })
         .await;
         true
     }
 
     /// What a command typed to the bot did, or `None` for any other text.
-    async fn typed_command(&self, text: &str, channel_id: &str) -> Option<String> {
+    async fn typed_command(&self, text: &str, channel_id: &str, bot: &str) -> Option<String> {
         match text {
             "/cancel" => Some(self.cancel(channel_id).await),
             "/reset" => Some(self.reset(channel_id).await),
             _ => {
                 let key = format!("discord:{channel_id}");
-                crate::gateway::handle_config_command(text, &self.router, &key).await
+                let chinese = self.chinese.then_some(bot);
+                crate::gateway::answer_config_command(text, &self.router, &key, chinese).await
             }
         }
     }
@@ -2659,7 +2675,12 @@ impl Handler {
     /// Stop what the session of a thread or DM is doing, and say how that went.
     async fn cancel(&self, channel_id: &str) -> String {
         let thread_key = format!("discord:{channel_id}");
+        let at_work = self.router.pool().is_at_work(&thread_key).await;
         match self.router.pool().cancel_session(&thread_key).await {
+            // fork: in Chinese by `[discord] locale`. Without an I/O error, there is no session.
+            Ok(()) if self.chinese && at_work => "🛑 收到，目前的工作會停下來。".to_string(),
+            Ok(()) if self.chinese => "⚠️ 這裡沒有進行中的工作。".to_string(),
+            Err(e) if self.chinese && !e.is::<std::io::Error>() => "⚠️ 這裡沒有進行中的工作。".to_string(),
             Ok(()) => "🛑 Cancel signal sent.".to_string(),
             Err(e) => format!("⚠️ {e}"),
         }
@@ -2675,6 +2696,15 @@ impl Handler {
             .cancel_buffered_thread("discord", channel_id);
 
         match self.router.pool().reset_session(&session_key).await {
+            // fork: in Chinese by `[discord] locale`. `is_reset_answer` has to know each of them.
+            Ok(()) if self.chinese && dropped > 0 => {
+                format!("🔄 這裡的對話清空了，還在排隊的 {dropped} 則訊息也取消了。下一則訊息會從頭開始。")
+            }
+            Ok(()) if self.chinese => "🔄 這裡的對話清空了，下一則訊息會從頭開始。".to_string(),
+            Err(_) if self.chinese && dropped > 0 => {
+                format!("🔄 還在排隊的 {dropped} 則訊息取消了。這裡還沒有對話，不用清空。")
+            }
+            Err(_) if self.chinese => "⚠️ 這裡還沒有對話，不用清空。".to_string(),
             Ok(()) if dropped > 0 => {
                 format!("🔄 Session reset. Dropped {dropped} buffered message(s). Start a new conversation!")
             }
@@ -4699,6 +4729,7 @@ done"#;
                 forum_guidelines: None,
                 owner_bots: None,
                 talkers: None,
+                chinese: false,
                 max_bot_turns: 1,
                 bot_turns: tokio::sync::Mutex::new(BotTurnTracker::new(1)),
                 allow_dm: true,
@@ -4848,7 +4879,7 @@ done"#;
         async fn one_is_answered_and_any_other_message_is_left() {
             let dir = tempfile::tempdir().unwrap();
             let handler = handler(dir.path());
-            let answer = |text: &'static str| handler.typed_command(text, "500");
+            let answer = |text: &'static str| handler.typed_command(text, "500", "Writer");
             let is_reset = |by: u64, text: &str| {
                 let mut msg = Message::default();
                 msg.author.id = UserId::new(by);
@@ -4897,6 +4928,67 @@ done"#;
             ));
             assert!(!is_reset(1, "🔄 Dropped two old dependencies."));
             assert!(!pool.has_active_session("discord:500").await);
+        }
+
+        /// fork: `[discord] locale = "zh-TW"`.
+        #[tokio::test]
+        async fn one_is_answered_in_chinese_where_the_settings_say_so() {
+            let dir = tempfile::tempdir().unwrap();
+            let handler = Handler {
+                chinese: true,
+                ..handler(dir.path())
+            };
+            let is_reset = |text: &str| {
+                let mut msg = Message::default();
+                msg.author.id = UserId::new(1);
+                msg.content = text.to_string();
+                is_reset_answer(&msg, UserId::new(1))
+            };
+            let nothing_yet = "⚠️ 現在還列不出模型，先跟我說句話，再試一次。";
+            let before = [
+                ("/models", nothing_yet),
+                ("/model set 2", nothing_yet),
+                ("/agents", "⚠️ 現在還列不出模式，先跟我說句話，再試一次。"),
+                ("/cancel", "⚠️ 這裡沒有進行中的工作。"),
+                ("/reset", "⚠️ 這裡還沒有對話，不用清空。"),
+            ];
+            let list = "🔧 可以用的模型：\n  1. Model A\n  2. Model B ✅\n\n要換的話，傳 /model set 加號碼或名稱。";
+            let after = [
+                ("/model set 2", "✅ 換成 **Model B** 了。"),
+                ("/model set model b", "✅ 換成 **Model B** 了。"),
+                ("/models", list),
+                ("/model set", "要換的話，傳 /model set 加號碼或名稱。"),
+                ("/model set 3", "⚠️ 沒有這個號碼，請用 1 到 2。"),
+                ("/model set opus", "Writer 的 /model 選單裡沒有 opus。"),
+                ("/model best", "看不懂「best」。傳 /model list 看清單，或傳 /model set 加號碼或名稱。"),
+                ("/cancel", "⚠️ 這裡沒有進行中的工作。"),
+            ];
+            let at_work = [
+                ("/cancel", "🛑 收到，目前的工作會停下來。"),
+                ("/reset", "🔄 這裡的對話清空了，下一則訊息會從頭開始。"),
+            ];
+            for (text, says) in before {
+                assert_eq!(handler.typed_command(text, "500", "Writer").await.as_deref(), Some(says), "{text}");
+                assert_eq!(is_reset(says), text == "/reset", "{says}");
+            }
+            let pool = handler.router.pool();
+            pool.get_or_create("discord:500", None).await.unwrap();
+            for (text, says) in after {
+                assert_eq!(handler.typed_command(text, "500", "Writer").await.as_deref(), Some(says), "{text}");
+                assert!(!is_reset(says), "{says}");
+            }
+            // The CLI never answers this, so the turn goes on.
+            pool.with_connection("discord:500", |c| Box::pin(async move { c.session_prompt(vec![]).await.map(drop) }))
+                .await
+                .unwrap();
+            for (text, says) in at_work {
+                assert_eq!(handler.typed_command(text, "500", "Writer").await.as_deref(), Some(says), "{text}");
+                assert_eq!(is_reset(says), text == "/reset", "{says}");
+            }
+            assert!(is_reset("🔄 這裡的對話清空了，還在排隊的 2 則訊息也取消了。下一則訊息會從頭開始。"));
+            assert!(is_reset("🔄 還在排隊的 2 則訊息取消了。這裡還沒有對話，不用清空。"));
+            assert!(!is_reset("🔄 還在排隊的 2 則訊息都看過了。"));
+            assert!(!is_reset("🔄 這裡的對話清空了，但測試帳號還留著紀錄。"));
         }
     }
 
