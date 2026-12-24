@@ -8,6 +8,8 @@ use crate::acp::{
     classify_notification, is_foreign_session_update, parse_turn_result, AcpEvent, ContentBlock,
     SessionPool, TurnResult,
 };
+use crate::acp::protocol::JsonRpcMessage;
+use crate::at_work::AtWork;
 use crate::config::{ReactionsConfig, ToolDisplay};
 use crate::error_display::{format_coded_error, format_user_error};
 use crate::format;
@@ -357,17 +359,39 @@ pub(crate) fn asking_bot(platform: &str, recipient: Option<&(String, String)>) -
 
 /// Handle for a platform-native "agent is working" indicator (e.g. Discord's
 /// typing status). Dropping it stops the indicator.
-pub struct TypingGuard(Option<tokio::task::JoinHandle<()>>);
+pub struct TypingGuard {
+    task: Option<tokio::task::JoinHandle<()>>,
+    /// fork: set where the indicator says what the agent is at.
+    pub(crate) at_work: Option<AtWork>,
+}
 
 impl TypingGuard {
     pub fn new(task: tokio::task::JoinHandle<()>) -> Self {
-        Self(Some(task))
+        Self {
+            task: Some(task),
+            at_work: None,
+        }
+    }
+
+    /// fork: an indicator that says what the agent is at, by the clone of `at_work` that `task` has.
+    pub fn telling(task: tokio::task::JoinHandle<()>, at_work: AtWork) -> Self {
+        Self {
+            task: Some(task),
+            at_work: Some(at_work),
+        }
+    }
+
+    /// fork: hands it a notification of the turn's.
+    fn observe(&self, notification: &JsonRpcMessage) {
+        if let Some(at_work) = &self.at_work {
+            at_work.observe(notification);
+        }
     }
 }
 
 impl Drop for TypingGuard {
     fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
+        if let Some(task) = self.task.take() {
             task.abort();
         }
     }
@@ -1031,6 +1055,10 @@ impl AdapterRouter {
                                 continue;
                             }
                             wf_state.observe(&notification, sid);
+                        }
+
+                        if let Some(typing) = &typing {
+                            typing.observe(&notification);
                         }
 
                         if let Some(event) = classify_notification(&notification) {

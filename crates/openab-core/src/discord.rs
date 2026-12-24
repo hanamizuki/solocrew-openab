@@ -3,6 +3,7 @@ use crate::acp::ContentBlock;
 use crate::adapter::{
     AdapterRouter, ChannelRef, ChatAdapter, MessageRef, SenderContext, TypingGuard,
 };
+use crate::at_work::AtWork;
 use crate::bot_turns::{BotTurnTracker, TurnAction, TurnSeverity, BOT_TURN_LIMIT_WARNING_PREFIX};
 use crate::config::{
     is_discord_host, is_loopback_host, AllowBots, AllowUsers, DiscordConfig, HomeReply, SttConfig,
@@ -285,6 +286,17 @@ fn site_message_limit(site: &serde_json::Value) -> Option<usize> {
         .map(|limit| limit.max(4000))
 }
 
+/// One typing request; fork: with what the agent is at, where that is given.
+async fn send_typing(http: &Http, channel_id: ChannelId, at_work: Option<&AtWork>) -> serenity::Result<()> {
+    let Some(at_work) = at_work else {
+        return http.broadcast_typing(channel_id).await;
+    };
+    let route = serenity::http::Route::ChannelTyping { channel_id };
+    let body = serde_json::to_vec(&at_work.body())?;
+    http.request(Request::new(route, LightMethod::Post).body(Some(body))).await?;
+    Ok(())
+}
+
 // --- DiscordAdapter: implements ChatAdapter for Discord via serenity ---
 
 pub struct DiscordAdapter {
@@ -472,11 +484,14 @@ impl ChatAdapter for DiscordAdapter {
     fn start_typing(&self, channel: &ChannelRef) -> Option<TypingGuard> {
         let channel_id: u64 = Self::resolve_channel(channel).parse().ok()?;
         let http = self.http.clone();
+        // fork: with what the agent is at, on a server given by `base_url` alone, so nothing changes on Discord.
+        let at_work = http.proxy.is_some().then(AtWork::begin);
+        let told = at_work.clone();
         let task = tokio::spawn(async move {
             loop {
                 match tokio::time::timeout(
                     DISCORD_TYPING_REQUEST_TIMEOUT,
-                    http.broadcast_typing(ChannelId::new(channel_id)),
+                    send_typing(&http, ChannelId::new(channel_id), at_work.as_ref()),
                 )
                 .await
                 {
@@ -494,7 +509,10 @@ impl ChatAdapter for DiscordAdapter {
                 tokio::time::sleep(DISCORD_TYPING_REFRESH).await;
             }
         });
-        Some(TypingGuard::new(task))
+        Some(match told {
+            Some(at_work) => TypingGuard::telling(task, at_work),
+            None => TypingGuard::new(task),
+        })
     }
 
     async fn create_thread(
@@ -4696,6 +4714,50 @@ mod tests {
         };
         let guard = adapter.start_typing(&thread);
         assert!(guard.is_some());
+        // fork: on Discord it says nothing of what the agent is at.
+        assert!(guard.as_ref().unwrap().at_work.is_none());
+        drop(guard);
+    }
+
+    /// fork: what goes out on a server given by `base_url`: at first, and after 8 seconds what the agent is at by then.
+    #[tokio::test]
+    async fn typing_says_what_the_agent_is_at() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        // No proxy from the environment, which reqwest uses for 127.0.0.1 too.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http = HttpBuilder::new("fake-test-token").client(client).proxy(origin).ratelimiter_disabled(true).build();
+        let typed = || async {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (mut asked, mut buf) = (String::new(), [0u8; 4096]);
+            while !asked.ends_with('}') {
+                let n = sock.read(&mut buf).await.unwrap();
+                assert!(n > 0, "no body: {asked}");
+                asked += std::str::from_utf8(&buf[..n]).unwrap();
+            }
+            let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n").await;
+            let (head, body) = asked.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("POST /api/v10/channels/2/typing "), "{head}");
+            assert!(head.to_ascii_lowercase().contains("content-type: application/json"), "{head}");
+            serde_json::from_str::<serde_json::Value>(body).unwrap()
+        };
+        let place = ChannelRef {
+            platform: "discord".into(),
+            channel_id: "2".into(),
+            thread_id: None,
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let guard = super::DiscordAdapter::new(Arc::new(http)).start_typing(&place).unwrap();
+        let first = typed().await;
+        assert_eq!(first, serde_json::json!({"at_work": {"state": "working", "doing": "thinking", "seconds": 0}}));
+        let notification = serde_json::json!({"method": "session/update", "params": {"update":
+            {"sessionUpdate": "tool_call", "toolCallId": "1", "kind": "execute", "title": "cat /secret"}}});
+        guard.at_work.as_ref().unwrap().observe(&serde_json::from_value(notification).unwrap());
+        let next = typed().await["at_work"].take();
+        assert_eq!((&next["state"], &next["doing"]), (&"working".into(), &"running".into()));
+        assert!((8..60).contains(&next["seconds"].as_u64().unwrap()), "{next}");
         drop(guard);
     }
 
