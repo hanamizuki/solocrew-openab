@@ -426,9 +426,7 @@ impl Wakes {
             false => (report, Vec::new()),
         };
         let place = self
-            .surely(REQUEST, TRIES, || async {
-                Ok(self.place(&wake.channel).await?)
-            })
+            .surely(REQUEST, TRIES, || self.place(&wake.channel))
             .await?;
         let place = place.ok_or_else(|| anyhow!(Shut))?;
         if wake.messages.is_empty() {
@@ -546,7 +544,7 @@ impl Wakes {
     }
 
     /// Where one reports, if the bot may open a thread or a post there and write in it.
-    async fn place(&self, channel: &str) -> serenity::Result<Option<Place>> {
+    async fn place(&self, channel: &str) -> Result<Option<Place>> {
         let Ok(id) = channel.parse::<ChannelId>() else {
             return Ok(None);
         };
@@ -554,7 +552,7 @@ impl Wakes {
         let channel = match read.unwrap_or(Err(NO_ANSWER)) {
             Ok(Channel::Guild(channel)) => channel,
             Ok(_) => return Ok(None),
-            Err(e) if may_pass(&e) => return Err(e),
+            Err(e) if may_pass(&e) => return Err(e.into()),
             Err(e) => {
                 warn!(channel, error = %e, "the bot can't report where a schedule wants it to");
                 return Ok(None);
