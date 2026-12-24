@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod adapter;
+pub mod at_work;
 #[cfg(feature = "acp-mcp")]
 pub mod acp_mcp;
 pub mod redact;
