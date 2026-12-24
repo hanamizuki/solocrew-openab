@@ -12,6 +12,7 @@ use crate::config::{ReactionsConfig, ToolDisplay};
 use crate::error_display::{format_coded_error, format_user_error};
 use crate::format;
 use crate::markdown::{self, TableMode};
+use crate::outbound_images::{self, OutboundImage};
 use crate::reactions::StatusReactionController;
 
 // --- Output directive parsing ---
@@ -390,6 +391,22 @@ pub trait ChatAdapter: Send + Sync + 'static {
 
     /// Send a new message, returns a reference to the sent message.
     async fn send_message(&self, channel: &ChannelRef, content: &str) -> Result<MessageRef>;
+
+    /// fork: whether images an answer names by a path on this machine go with it (`outbound_images`).
+    fn takes_images(&self) -> bool {
+        false
+    }
+
+    /// fork: send a new message with `images`, in reply to `reply_to` when there is one. Called only where `takes_images`.
+    async fn send_images(
+        &self,
+        channel: &ChannelRef,
+        content: &str,
+        _images: Vec<OutboundImage>,
+        _reply_to: Option<&str>,
+    ) -> Result<MessageRef> {
+        self.send_message(channel, content).await
+    }
 
     /// Create a thread from a trigger message, returns the thread channel ref.
     async fn create_thread(
@@ -1279,7 +1296,7 @@ impl AdapterRouter {
                     let unanswered = (may_go_unanswered || !to.is_empty())
                         && response_error.is_none()
                         && select_delivery_text(&text_buf, answer_start, false).trim_start_matches(RESET_NOTICE).trim() == NO_REPLY;
-                    let (directives, text_buf) =
+                    let (mut directives, text_buf) =
                         split_delivery(&text_buf, answer_start, keep_full_text);
                     // The session-reset notice lives at the head of the buffer; a
                     // tool advancing answer_start past it would drop it from the
@@ -1308,8 +1325,15 @@ impl AdapterRouter {
                         final_content
                     };
 
+                    // fork: images the answer names go with it, and what names them is taken out. Before the tables are
+                    // rewritten, as a line right below one would be a row of it.
+                    let (final_content, images) = if adapter.takes_images() && !unanswered {
+                        outbound_images::take(&final_content).await
+                    } else {
+                        (final_content, Vec::new())
+                    };
                     let final_content = markdown::convert_tables(&final_content, table_mode);
-                    let chunks = if unanswered {
+                    let mut chunks = if unanswered {
                         Vec::new()
                     } else if adapter.platform() == "discord" {
                         let mentions = extract_mentions(&final_content);
@@ -1334,8 +1358,33 @@ impl AdapterRouter {
                     // Lazy streams publish their message through the slot once
                     // the first content arrives; `None` means nothing was ever
                     // created, so the send-once branch below delivers the turn.
-                    let placeholder_msg: Option<MessageRef> =
+                    let mut placeholder_msg: Option<MessageRef> =
                         placeholder_slot.and_then(|slot| slot.lock().unwrap().take());
+                    // fork: images go with the first of its messages, a new one: whoever is asked something with them hears
+                    // of that then, which an edit doesn't tell them. The rest goes out below, the text alone if this fails.
+                    if !images.is_empty() {
+                        let first = chunks.first().map_or("", String::as_str);
+                        let reply_to = directives.reply_to.as_deref();
+                        let named: String = images.iter().map(|image| format!("\n{}", image.line)).collect();
+                        match adapter.send_images(&thread_channel, first, images, reply_to).await {
+                            Ok(_) => {
+                                chunks.drain(..1.min(chunks.len()));
+                                directives.reply_to = None;
+                                if let Some(msg) = placeholder_msg.take() {
+                                    if let Err(e) = adapter.delete_message(&msg).await {
+                                        tracing::warn!(error = ?e, platform = %thread_channel.platform, message_id = %msg.message_id, "delete placeholder failed; placeholder will remain visible");
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = ?e, platform = %thread_channel.platform, "sending an answer's images failed; its text goes without them");
+                                // Images alone leave no text.
+                                chunks.retain(|chunk| !chunk.trim().is_empty());
+                                let notice = format!("⚠️ The images of this answer couldn't be sent:{named}");
+                                chunks.extend(format::split_message(&notice, message_limit));
+                            }
+                        }
+                    }
                     if native {
                         if let Some(msg) = &native_msg {
                             if !native_pending.is_empty() {
