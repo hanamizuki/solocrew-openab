@@ -1808,6 +1808,7 @@ async fn handle_message(
         other_bot_present,
         recipient: stream_recipient,
         is_request: false,
+        may_go_unanswered: false,
     };
     if let Err(e) = dispatcher
         .submit(thread_key, thread_channel, adapter_dyn, buf_msg)

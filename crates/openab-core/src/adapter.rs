@@ -60,7 +60,7 @@ fn resolve_streaming(platform: &str, adapter_prefers_streaming: bool) -> bool {
 /// Heads the answer of a session that couldn't be resumed.
 const RESET_NOTICE: &str = "⚠️ _Session expired, starting fresh..._\n\n";
 
-/// fork: what an agent answers to a bot's message that needs no answer (`[discord] owner_bots`).
+/// fork: what an agent answers to a message that needs no answer, a bot's or one for another bot (`[discord] owner_bots`).
 pub(crate) const NO_REPLY: &str = "[[no_reply:true]]";
 
 /// Parse `[[key:value]]` directives from the beginning of agent output.
@@ -771,6 +771,7 @@ impl AdapterRouter {
             // handle_message path (e.g. cron) is never Slack assistant-mode native
             // streaming, so no per-turn recipient — degrades to post+edit if it were.
             None,
+            false,
         )
         .await
     }
@@ -788,6 +789,7 @@ impl AdapterRouter {
         reactions: Arc<StatusReactionController>,
         other_bot_present: bool,
         recipient: Option<(String, String)>,
+        may_go_unanswered: bool,
     ) -> Result<()> {
         let adapter = adapter.clone();
         let thread_channel = thread_channel.clone();
@@ -796,7 +798,8 @@ impl AdapterRouter {
         // adapter's Telegram flag happens to be. ACP streams append-only deltas
         // (not cosmetic edits); Google Chat / LINE can't sustain in-place edits.
         // See `resolve_streaming`.
-        let streaming = resolve_streaming(
+        // fork: not what may go unanswered: a post that is taken back has been seen, and has notified people.
+        let streaming = !may_go_unanswered && resolve_streaming(
             &thread_channel.platform,
             adapter.use_streaming(other_bot_present),
         );
@@ -1272,8 +1275,8 @@ impl AdapterRouter {
                     // drop) so a leading [[reply_to:...]] survives the narration
                     // it was emitted alongside.
                     // fork: what a bot said may need no answer: then nothing is posted, nor what it took to see that. A
-                    // person always gets one.
-                    let unanswered = !to.is_empty()
+                    // person always gets one, but where the agent was told that their message may be for another bot.
+                    let unanswered = (may_go_unanswered || !to.is_empty())
                         && response_error.is_none()
                         && select_delivery_text(&text_buf, answer_start, false).trim_start_matches(RESET_NOTICE).trim() == NO_REPLY;
                     let (directives, text_buf) =

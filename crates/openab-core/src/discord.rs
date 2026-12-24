@@ -1100,6 +1100,14 @@ impl EventHandler for Handler {
         let in_home = msg.guild_id.is_some()
             && in_home_channel(channel_id, structural_parent_id, &self.home_channels);
 
+        // fork: with `owner_bots`, what a person says to another bot there is that one's to answer. One that speaks of another
+        // further on may still be for this one: it comes with a note (`also_mentions`, below).
+        let unmentioned = in_home && !is_mentioned && self.owner_bots.is_some() && !msg.author.bot;
+        if unmentioned && crate::owner_bots::is_for_another(&msg, bot_id) {
+            tracing::debug!(channel_id = %msg.channel_id, "home channel message said to another bot, ignoring");
+            return;
+        }
+
         // Check if message is in an ambient context (resolved early so bot
         // messages destined for ambient can bypass discord-level bot gating).
         let in_ambient_context = !in_home
@@ -1692,6 +1700,14 @@ impl EventHandler for Handler {
             }
         }
 
+        // fork: right before its words and what is attached: that it may be for another bot. Not where it starts a thread,
+        // which would be left empty when the agent then doesn't answer: there it is answered as any other.
+        let aside = (unmentioned && route == Route::InPlace).then(|| crate::owner_bots::also_mentions(&msg, bot_id)).flatten();
+        let may_go_unanswered = aside.is_some();
+        if let Some(text) = aside {
+            extra_blocks.insert(0, ContentBlock::Text { text });
+        }
+
         // fork: right before what a bot says, or someone else the owner lets talk to it, and before what is attached: what
         // their word is worth. A conversation begun before is told it as well.
         let worth = if from_bot {
@@ -1838,6 +1854,7 @@ impl EventHandler for Handler {
                 // fork: a bot hears only what names it, so what goes wrong has to as well.
                 recipient: from_bot.then(|| (sender_id, String::new())),
                 is_request: from_bot || by_list,
+                may_go_unanswered,
             };
             if let Err(e) = dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -2104,6 +2121,7 @@ impl EventHandler for Handler {
                 other_bot_present,
                 recipient: None,
                 is_request: false,
+                may_go_unanswered: false,
             };
 
             if let Err(e) = dispatcher

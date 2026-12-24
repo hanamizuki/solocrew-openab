@@ -1290,6 +1290,7 @@ pub async fn run_gateway_adapter(
                                             other_bot_present: false,
                                             recipient: None, // Slack-only (assistant mode); N/A for gateway
                                             is_request: false,
+                                            may_go_unanswered: false,
                                         };
                                         if let Err(e) = dispatcher
                                             .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -1741,6 +1742,7 @@ pub async fn process_gateway_event(
             other_bot_present: false,
             recipient: None,
             is_request: false,
+            may_go_unanswered: false,
         };
         if let Err(e) = dispatcher
             .submit(thread_key, thread_channel, adapter, buf_msg)

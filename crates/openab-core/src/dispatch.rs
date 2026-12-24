@@ -58,6 +58,8 @@ pub struct BufferedMessage {
     /// fork: not from the owner, but from a bot of theirs or someone they let talk to this one: its `[[ws:…]]` and
     /// `[[title:…]]` are words, as where the agent works and what a thread is called are the owner's to say.
     pub is_request: bool,
+    /// fork: the agent was told that this may be for another bot, and how to leave it unanswered then (`NO_REPLY`).
+    pub may_go_unanswered: bool,
 }
 
 /// How `thread_key` is built for the dispatcher's per-thread map.
@@ -152,6 +154,7 @@ pub trait DispatchTarget: Send + Sync + 'static {
         reactions: Arc<StatusReactionController>,
         other_bot_present: bool,
         recipient: Option<(String, String)>,
+        may_go_unanswered: bool,
     ) -> Result<()>;
 }
 
@@ -186,6 +189,7 @@ impl DispatchTarget for AdapterRouter {
         reactions: Arc<StatusReactionController>,
         other_bot_present: bool,
         recipient: Option<(String, String)>,
+        may_go_unanswered: bool,
     ) -> Result<()> {
         AdapterRouter::stream_prompt_blocks(
             self,
@@ -196,6 +200,7 @@ impl DispatchTarget for AdapterRouter {
             reactions,
             other_bot_present,
             recipient,
+            may_go_unanswered,
         )
         .await
     }
@@ -653,6 +658,7 @@ async fn dispatch_batch(
     let recipient: Option<(String, String)> = batch.last().and_then(|m| m.recipient.clone());
 
     let to = crate::adapter::asking_bot(adapter.platform(), recipient.as_ref());
+    let may_go_unanswered = batch.last().is_some_and(|m| m.may_go_unanswered); // fork
 
     // Anchor reactions on the last message in the batch (before consuming).
     let trigger_msg = batch.last().unwrap().trigger_msg.clone();
@@ -784,6 +790,7 @@ async fn dispatch_batch(
             reactions.clone(),
             other_bot_present,
             recipient,
+            may_go_unanswered,
         )
         .await;
 
@@ -1381,6 +1388,7 @@ mod tests {
         /// fork: the last text block.
         words: String,
         other_bot_present: bool,
+        may_go_unanswered: bool,
         dispatch_channel: ChannelRef,
     }
 
@@ -1445,6 +1453,7 @@ mod tests {
             _reactions: Arc<StatusReactionController>,
             other_bot_present: bool,
             _recipient: Option<(String, String)>,
+            may_go_unanswered: bool,
         ) -> Result<()> {
             self.calls.lock().unwrap().push(RecordedDispatch {
                 block_count: content_blocks.len(),
@@ -1457,6 +1466,7 @@ mod tests {
                     })
                     .unwrap_or_default(),
                 other_bot_present,
+                may_go_unanswered,
                 dispatch_channel: thread_channel.clone(),
             });
             if let Some(msg) = self.stream_err.lock().unwrap().take() {
@@ -1533,6 +1543,7 @@ mod tests {
             other_bot_present: false,
             recipient: None,
             is_request: false,
+            may_go_unanswered: false,
         }
     }
 
@@ -1577,6 +1588,15 @@ mod tests {
             let msg = BufferedMessage { is_request, ..make_msg("[[title:New name]]\nhi", 1) };
             dispatch_batch("k", &make_channel("T"), &target, &adapter, vec![msg], false).await;
             assert_eq!(mock.calls()[0].words, words);
+        }
+    }
+
+    /// fork: only a message the agent was told so of may go unanswered, whatever its words are.
+    #[tokio::test]
+    async fn the_turn_knows_whether_its_message_may_go_unanswered() {
+        for may_go_unanswered in [true, false] {
+            let msg = BufferedMessage { may_go_unanswered, ..make_msg("what does [[no_reply:true]] do?", 1) };
+            assert_eq!(run_consumer_with_messages(vec![msg], 10, 24_000).await[0].may_go_unanswered, may_go_unanswered);
         }
     }
 

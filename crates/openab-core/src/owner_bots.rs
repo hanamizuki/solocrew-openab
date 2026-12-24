@@ -404,6 +404,36 @@ pub fn about(msg: &Message, me: UserId) -> String {
     about
 }
 
+/// The other bots a message mentions.
+fn others_named(msg: &Message, me: UserId) -> Vec<UserId> {
+    msg.mentions.iter().filter(|user| user.bot && user.id != me).map(|user| user.id).collect()
+}
+
+/// Whether a person's message that doesn't mention this bot (`me`) is said to another one: it begins with that one's
+/// mention, after no more than others, or replies to its message. A webhook has nobody to hear a reply.
+pub fn is_for_another(msg: &Message, me: UserId) -> bool {
+    static BEGINS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^(?:\s*(?:<@[!&]?\d+>|@(?:everyone|here)\b))+").unwrap());
+    let begins = BEGINS.find(&msg.content).map_or("", |mentions| mentions.as_str());
+    let answered = msg.referenced_message.as_deref().filter(|original| original.webhook_id.is_none());
+    others_named(msg, me).into_iter().any(|id| has_tag(begins, id))
+        || answered.is_some_and(|original| original.author.bot && original.author.id != me)
+}
+
+/// What goes with a person's message that speaks of another bot, right before its words: it may be for this one, whose
+/// channel it is in, all the same.
+pub fn also_mentions(msg: &Message, me: UserId) -> Option<String> {
+    let others: Vec<String> = others_named(msg, me).iter().map(|id| format!("<@{id}>")).collect();
+    (!others.is_empty()).then(|| {
+        format!(
+            "The message below also mentions {}. It is in your channel, so take it as said to you, unless it is plainly \
+             for them alone. If it is, your whole answer is {}: then nothing is posted.",
+            others.join(" and "),
+            crate::adapter::NO_REPLY
+        )
+    })
+}
+
 /// A reply as it is shown while the agent writes it: bots wait for one that ends so, and one that names a bot only once it
 /// is done calls that bot once, with all of it.
 pub fn draft(text: &str) -> String {
@@ -913,6 +943,53 @@ mod tests {
         assert!(named.contains("never as your owner's word") && named.contains("<@901>") && !named.contains("no_reply"));
         let said = about(&message(&post(1, LEAD, "a note")), UserId::new(ME));
         assert!(said.starts_with(&named) && said.ends_with("[[no_reply:true]]: then nothing is posted."));
+    }
+
+    /// A person's message where this bot needs no mention, `to` whose message it replies to.
+    fn asks(content: &str, to: Option<Value>) -> Message {
+        let mut msg = post(1, OWNER, content);
+        if let Some(original) = to {
+            msg["type"] = 19.into();
+            msg["referenced_message"] = original;
+        }
+        message(&msg)
+    }
+
+    #[test]
+    fn what_begins_with_another_bots_mention_or_replies_to_it_is_for_that_one() {
+        let mut hook = post(2, 805, "a ticket");
+        hook["webhook_id"] = "805".into();
+        let said = |by: u64| Some(post(2, by, "a draft"));
+        for (what, msg, expected) in [
+            ("nobody is named", asks("a draft, please", None), false),
+            ("it begins so", asks("<@901> a draft, please", None), true),
+            ("after white space", asks(" \n<@901> a draft, please", None), true),
+            ("with a nickname's mention", asks("<@!901> a draft, <@901>", None), true),
+            ("after a person's", asks("<@500> <@901> a draft, please", None), true),
+            ("after everyone's and a role's", asks("@everyone <@&7><@901> a draft, please", None), true),
+            ("it is all there is", asks("<@901>", None), true),
+            ("a stranger's bot", asks("<@902> a draft, please", None), true),
+            ("a person", asks("<@500> says it is too long", None), false),
+            ("a bot that is spoken of", asks("shorter, as <@901> does it", None), false),
+            ("a bot at the end", asks("a draft, please <@901>", None), false),
+            ("a person, then a bot that is spoken of", asks("<@500> says to do it as <@901> does", None), false),
+            ("a reply to another bot", asks("shorter", said(LEAD)), true),
+            ("a reply to this one", asks("shorter", said(ME)), false),
+            ("a reply to a person", asks("shorter", said(OWNER)), false),
+            ("a reply to a webhook, which nobody is behind", asks("shorter", Some(hook)), false),
+        ] {
+            assert_eq!(is_for_another(&msg, UserId::new(ME)), expected, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_message_that_speaks_of_another_bot_may_be_left_unanswered() {
+        let told = |content: &str| also_mentions(&asks(content, None), UserId::new(ME));
+        assert_eq!(told("a draft, please"), None);
+        assert_eq!(told("as <@500> says"), None);
+        let one = told("shorter, as <@901> does it").unwrap();
+        assert!(one.starts_with("The message below also mentions <@901>.") && one.ends_with("[[no_reply:true]]: then nothing is posted."), "{one}");
+        assert!(told("shorter, as <@901> or <@903> does it").unwrap().contains(" <@901> and <@903>."));
     }
 
     #[test]
