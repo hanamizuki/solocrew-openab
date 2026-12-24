@@ -20,6 +20,8 @@ use crate::utils;
 enum ImageHashInner {
     Normal { hash: [u8; 16], is_animated: bool },
     Clyde,
+    /// fork: any other text, as it came. A SoloCrew server's have 8 digits.
+    Other(ArrayString<34>),
 }
 
 /// An image hash returned from the Discord API.
@@ -55,11 +57,27 @@ impl ImageHash {
                 is_animated, ..
             } => *is_animated,
             ImageHashInner::Clyde => true,
+            ImageHashInner::Other(text) => text.starts_with("a_"),
         }
+    }
+
+    /// fork: as much of it as there is room for.
+    fn other(text: &str) -> Self {
+        let mut kept = ArrayString::new();
+        for letter in text.chars() {
+            if kept.try_push(letter).is_err() {
+                break;
+            }
+        }
+        Self(ImageHashInner::Other(kept))
     }
 
     #[must_use]
     fn into_arraystring(self) -> ArrayString<34> {
+        if let ImageHashInner::Other(text) = self.0 {
+            return text;
+        }
+
         let ImageHashInner::Normal {
             hash,
             is_animated,
@@ -97,7 +115,8 @@ impl serde::Serialize for ImageHash {
 
 impl<'de> serde::Deserialize<'de> for ImageHash {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let helper = ArrayString::<34>::deserialize(deserializer)?;
+        // fork: of any length, as an error here drops the whole message or guild that the image is in.
+        let helper = String::deserialize(deserializer)?;
         Self::from_str(&helper).map_err(serde::de::Error::custom)
     }
 }
@@ -138,8 +157,11 @@ impl std::str::FromStr for ImageHash {
         } else if s == "clyde" {
             return Ok(Self(ImageHashInner::Clyde));
         } else {
-            return Err(Self::Err::InvalidLength(s.len()));
+            return Ok(Self::other(s));
         };
+        if !hex.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+            return Ok(Self::other(s));
+        }
 
         let mut hash = [0u8; 16];
         for i in (0..hex.len()).step_by(2) {
