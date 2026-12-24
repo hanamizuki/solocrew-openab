@@ -1721,6 +1721,15 @@ async fn main() -> anyhow::Result<()> {
 
         let (owners, others) = (allowed_users.clone(), trusted_bot_ids.clone());
         let chinese = discord_cfg.locale.to_ascii_lowercase().starts_with("zh");
+        let wakes = discord_cfg.wakes.clone().map(|folder| openab_core::wakes::Setup {
+            folder,
+            owners: allowed_users.clone(),
+            allowed_guilds: allowed_guilds.clone(),
+            allowed_channels: (!allow_all_channels).then(|| allowed_channels.clone()),
+            chinese,
+            forum_guidelines: discord_cfg.forum_guidelines,
+            tables: cfg.markdown.tables,
+        });
         let handler = discord::Handler {
             router,
             allow_all_channels,
@@ -1774,6 +1783,11 @@ async fn main() -> anyhow::Result<()> {
         // the configured server's, before anything connects.
         let mut client = discord::build_client(&discord_cfg, intents, handler).await?;
 
+        let wakes = wakes.map(|setup| openab_core::wakes::Wakes::new(setup, pool.clone(), &client));
+        if let Some(wakes) = wakes.clone() {
+            tokio::spawn(wakes.watch());
+        }
+
         let shard_manager = client.shard_manager.clone();
         tokio::spawn(async move {
             shutdown_signal().await;
@@ -1800,6 +1814,9 @@ async fn main() -> anyhow::Result<()> {
             }
             Err(e) => return Err(e.into()),
             Ok(_) => {}
+        }
+        if let Some(wakes) = wakes {
+            wakes.rest().await;
         }
     } else {
         info!("running without discord, press ctrl+c to stop");

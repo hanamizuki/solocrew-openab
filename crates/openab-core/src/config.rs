@@ -587,6 +587,10 @@ pub struct DiscordConfig {
     /// the bot's own channel but not in direct messages (`talkers`). `allowed_users` names the owner. Default: false.
     #[serde(default)]
     pub talkers: bool,
+    /// fork: on a SoloCrew server, the folder where what runs the owner's schedules leaves what the agent is to do for them
+    /// (`wakes`). `allowed_users` names the owner. Default: none.
+    #[serde(default)]
+    pub wakes: Option<std::path::PathBuf>,
     /// fork: the language of what the bot says by itself, such as `zh-TW`; English for any but Chinese.
     #[serde(default)]
     pub locale: String,
@@ -2592,10 +2596,13 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
             "discord.owner_bots requires ambient.discord.allow_bot_messages = false: ambient mode passes on what any bot says"
         );
         // With everyone allowed, each of them would be taken for the owner.
-        anyhow::ensure!(
-            !d.talkers || (!d.allowed_users.is_empty() && d.allow_all_users != Some(true)),
-            "discord.talkers requires the bot's owner in allowed_users, without allow_all_users"
-        );
+        let has_owner = !d.allowed_users.is_empty() && d.allow_all_users != Some(true);
+        for (name, is_on) in [("talkers", d.talkers), ("wakes", d.wakes.is_some())] {
+            anyhow::ensure!(
+                !is_on || has_owner,
+                "discord.{name} requires the bot's owner in allowed_users, without allow_all_users"
+            );
+        }
         anyhow::ensure!(
             !(d.talkers && ambient.enabled),
             "discord.talkers requires ambient.enabled = false: ambient mode passes on what anyone says"
@@ -4259,6 +4266,21 @@ command = "echo"
         assert!(refused("talkers = true").contains("talkers requires the bot's owner in allowed_users"));
         assert!(refused(&format!("{set}\nallow_all_users = true")).contains("talkers requires the bot's owner in allowed_users"));
         assert!(refused(&format!("{set}\n[ambient]\nenabled = true")).contains("talkers requires ambient.enabled = false"));
+    }
+
+    #[test]
+    fn schedules_wake_nobody_by_default_and_take_an_owner() {
+        let discord = |more: &str| {
+            let toml = format!("[discord]\nbot_token = \"t\"\n{more}\n[agent]\ncommand = \"echo\"\n");
+            parse_config(&toml, "test").map(|config| config.discord.unwrap().wakes)
+        };
+        let set = "allowed_users = [\"7\"]\nwakes = \"/state/wakes\"";
+        assert_eq!(discord("allowed_users = [\"7\"]").unwrap(), None);
+        assert_eq!(discord(set).unwrap(), Some("/state/wakes".into()));
+        for more in ["wakes = \"/state/wakes\"", &format!("{set}\nallow_all_users = true")] {
+            let refused = format!("{:#}", discord(more).unwrap_err());
+            assert!(refused.contains("wakes requires the bot's owner in allowed_users"), "{refused}");
+        }
     }
 
     #[test]

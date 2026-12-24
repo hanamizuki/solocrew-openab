@@ -419,9 +419,10 @@ impl ChatAdapter for DiscordAdapter {
             .send()
             .await?;
         let status = answer.status();
-        if !status.is_success() {
+        let refused = answer.error_for_status_ref().err();
+        if let Some(e) = refused {
             let why: String = answer.text().await.unwrap_or_default().chars().take(500).collect();
-            anyhow::bail!("{status}: {why}");
+            return Err(anyhow::Error::from(e).context(format!("{status}: {why}")));
         }
         let sent: serde_json::Value = answer.json().await?;
         Ok(MessageRef {
@@ -4561,7 +4562,7 @@ fn should_process_user_message(
 
 /// fork: whether the bot works in `guild`, by the ones the settings name (`allowed_guilds`; empty for all). `None` is one
 /// nobody told, which is none of those.
-fn works_in(allowed: &HashSet<u64>, guild: Option<GuildId>) -> bool {
+pub(crate) fn works_in(allowed: &HashSet<u64>, guild: Option<GuildId>) -> bool {
     allowed.is_empty() || guild.is_some_and(|id| allowed.contains(&id.get()))
 }
 

@@ -26,6 +26,7 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
 #                                      # without @mention (allowed users only); see docs/discord.md
 # forum_guidelines = false             # true = tell the agent the post guidelines of the forum it answers in
 # owner_bots = false                   # true = the owner's other bots can hand this one work (SoloCrew servers)
+# wakes = ""                           # folder where what runs the owner's schedules asks for their work; see docs/discord.md
 # allowed_guilds = []                  # server IDs to work in; empty = every one the bot is in
 
 # [slack]

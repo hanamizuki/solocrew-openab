@@ -614,6 +614,27 @@ locale = "zh-TW"    # for the notice below, and for typed commands; English for 
 - `allow_bot_messages` and `max_bot_turns` don't apply while this is on. `trusted_bot_ids` names more of the owner's bots: the server lists a channel's bots, those that answer there, and one that only posts there isn't among them.
 - Only the default `per-message` dispatch mode supports it: with `per-thread` or `per-lane`, OpenAB refuses the config. So it does with [ambient mode](ambient.md) on, unless that leaves bots out (`[ambient.discord] allow_bot_messages = false`), as it passes on what any bot says.
 
+### The owner's schedules
+
+What runs the schedules of the bot's owner on the same machine, as SoloCrew's app does, can have the agent do the work of one when it is time. OpenAB runs no schedule itself here; it goes by files in a folder:
+
+```toml
+[discord]
+allowed_users = ["YOUR_USER_ID"]        # the owner
+wakes = "/Users/you/.my-bot/wakes"      # default: none
+locale = "zh-TW"                        # for what it names its threads; English for any but Chinese
+```
+
+- **Asking:** a file `ID.json` there, its ID all digits, that appears with all of it: `{"name": "Daily digest", "text": "…", "channel": "CHANNEL_ID", "due": 1798182000, "often": false, "check": false}`. The agent gets `text` as it is, with a note on what this is. `due` is the time it is for, in seconds, or `null` for right now; `often` puts the time in the thread's name beside the day. With `check` nothing is done, only said whether the bot could report there.
+- **Calling it off:** taking that file away. Once the agent has it, it is `ID.taken`, which OpenAB takes away after a week, as it does `ID.kept` beside it, where it notes what became of it. Whoever asks touches whichever is there every few seconds for as long as it is wanted: after two minutes without that it isn't begun, nor given to the agent again.
+- **How it stands:** `ID.state`, a line whose parts are parted by tabs, written anew at least every 20 seconds while the bot is connected: `busy` while it waits for its turn, `working`, and at last `over`, how it ended, the thread's ID and a line about it, `-` for one there isn't. It ended with `0`, and the first line of the report; `1`, and what went wrong; `shut` when the bot may not report there; or `account`, and `signed-out` or `limit`. `lock` is in the folder once a bot that can do all this was connected.
+- **Its turn:** each is a conversation of its own, so none gets into what somebody asks for meanwhile. Two of one schedule, by its name and channel, go one after the other, and one of `[pool] max_sessions` is left for the owner, where there is more than one.
+- **Where:** in a text channel or a forum where the bot may open a thread or a post, in `allowed_guilds` and, unless every channel is allowed, one of the channels the bot works in.
+- **What it comes to:** what the agent says after its last tool call is posted in a new thread there, or as a new post in a forum, with its owner mentioned once, which brings them in. They go on there with the same conversation. One that is five minutes late says so first. When the agent answers `[[no_reply:true]]`, no thread is opened and nothing is posted.
+- **Cut off,** by the network or because OpenAB ended, the agent is given it again after one minute, then after two, and told to see first what is done already; after three times in all it is over. What it came to is kept, for a day where the server can't take it, so one that is done is only posted, however late, and never done over.
+- `[pool] prompt_hard_timeout_secs` is for what people ask; one of these is ended after six hours.
+- In a forum where each post needs a tag, the agent is told those the bot can give and begins its report with one, as `[[tag:NAME]]`. Without that the post gets the first of them.
+
 ## Troubleshooting
 
 ### Bot doesn't respond

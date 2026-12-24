@@ -75,7 +75,7 @@ pub struct SessionPool {
 
 type CancelHandle = (Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>, String);
 type ActiveSnapshot = Vec<(String, Arc<Mutex<AcpConnection>>)>;
-type EvictionCandidate = (String, Arc<Mutex<AcpConnection>>, Instant, Option<String>);
+type EvictionCandidate = (String, Instant, Option<String>);
 
 fn remove_if_same_handle<T>(
     map: &mut HashMap<String, Arc<Mutex<T>>>,
@@ -97,6 +97,9 @@ fn get_or_insert_gate(map: &mut HashMap<String, Arc<Mutex<()>>>, key: &str) -> A
         .or_insert_with(|| Arc::new(Mutex::new(())))
         .clone()
 }
+
+/// fork: what the conversation of a schedule's run (`[discord] wakes`) goes by, before its ID, until it has a thread.
+pub(crate) const WAKE_KEY: &str = "discord:wake-";
 
 /// Returns true when a session should be treated as stale during idle cleanup.
 fn classify_idle(last_active: Instant, alive: bool, cutoff: Instant) -> bool {
@@ -509,41 +512,6 @@ impl SessionPool {
             }
         }
 
-        // Snapshot active handles so we can inspect them outside the state lock.
-        let snapshot: Vec<(String, Arc<Mutex<AcpConnection>>)> = {
-            let state = self.state.read().await;
-            state
-                .active
-                .iter()
-                .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                .collect()
-        };
-
-        let mut eviction_candidate: Option<EvictionCandidate> = None;
-        let mut skipped_locked_candidates = 0usize;
-        for (key, conn) in snapshot {
-            if key == thread_id {
-                continue;
-            }
-            let conn_handle = Arc::clone(&conn);
-            let Ok(conn) = conn.try_lock() else {
-                skipped_locked_candidates += 1;
-                continue;
-            };
-            let candidate = (
-                key,
-                conn_handle,
-                conn.last_active,
-                conn.acp_session_id.clone(),
-            );
-            if better_candidate(
-                eviction_candidate.as_ref().map(|(_, _, t, _)| *t),
-                candidate.2,
-            ) {
-                eviction_candidate = Some(candidate);
-            }
-        }
-
         // Resolve effective working directory: stored per-session > explicit override > global config.
         // Stored value has highest priority to enforce immutability (ADR §4.5).
         let stored_workdir = {
@@ -753,22 +721,32 @@ impl SessionPool {
         }
 
         if state.active.len() >= self.max_sessions {
-            if let Some((key, expected_conn, _, sid)) = eviction_candidate {
-                if remove_if_same_handle(&mut state.active, &key, &expected_conn).is_some() {
-                    state.cancel_handles.remove(&key);
-                    state.activity.remove(&key);
-                    state.pgids.remove(&key);
-                    #[cfg(feature = "acp-mcp")]
-                    revoke_facade_token_for_key(&mut state, &key, self.session_registrar.as_ref());
-                    info!(evicted = %crate::redact::redact_session_ids(&key), "pool full, suspending oldest idle session");
-                    if let Some(sid) = sid {
-                        state.persisted.insert(key.clone(), sid.clone());
-                        state.suspended.insert(key, sid);
-                    } else {
-                        state.persisted.remove(&key);
-                    }
+            // fork: chosen now, not before this one's CLI started: a turn may have begun in any of them since.
+            let mut eviction_candidate: Option<EvictionCandidate> = None;
+            let mut skipped_locked_candidates = 0usize;
+            for (key, conn) in &state.active {
+                let Ok(conn) = conn.try_lock() else {
+                    skipped_locked_candidates += 1;
+                    continue;
+                };
+                let oldest = eviction_candidate.as_ref().map(|(_, last_active, _)| *last_active);
+                if better_candidate(oldest, conn.last_active) {
+                    eviction_candidate = Some((key.clone(), conn.last_active, conn.acp_session_id.clone()));
+                }
+            }
+            if let Some((key, _, sid)) = eviction_candidate {
+                state.active.remove(&key);
+                state.cancel_handles.remove(&key);
+                state.activity.remove(&key);
+                state.pgids.remove(&key);
+                #[cfg(feature = "acp-mcp")]
+                revoke_facade_token_for_key(&mut state, &key, self.session_registrar.as_ref());
+                info!(evicted = %crate::redact::redact_session_ids(&key), "pool full, suspending oldest idle session");
+                if let Some(sid) = sid {
+                    state.persisted.insert(key.clone(), sid.clone());
+                    state.suspended.insert(key, sid);
                 } else {
-                    warn!(evicted = %crate::redact::redact_session_ids(&key), "pool full but eviction candidate changed before removal");
+                    state.persisted.remove(&key);
                 }
             } else if skipped_locked_candidates > 0 {
                 warn!(
@@ -857,6 +835,38 @@ impl SessionPool {
     pub async fn is_at_work(&self, thread_id: &str) -> bool {
         let state = self.state.read().await;
         state.activity.get(thread_id).is_some_and(|activity| activity.in_flight())
+    }
+
+    /// fork: how many conversations have a turn under way, but for those of schedules' runs.
+    pub async fn at_work(&self) -> usize {
+        let state = self.state.read().await;
+        state.activity.iter().filter(|(key, activity)| !key.starts_with(WAKE_KEY) && activity.in_flight()).count()
+    }
+
+    pub fn max_sessions(&self) -> usize {
+        self.max_sessions
+    }
+
+    /// fork: has a conversation go by another thread from now on, unless that has one.
+    pub async fn move_session(&self, from: &str, to: &str) {
+        fn moved<T>(all: &mut HashMap<String, T>, from: &str, to: &str) {
+            if let Some(its) = all.remove(from) {
+                all.insert(to.to_string(), its);
+            }
+        }
+        let mut state = self.state.write().await;
+        if state.active.contains_key(to) || state.persisted.contains_key(to) {
+            return;
+        }
+        moved(&mut state.active, from, to);
+        moved(&mut state.cancel_handles, from, to);
+        #[cfg(feature = "acp-mcp")]
+        moved(&mut state.facade_tokens, from, to);
+        moved(&mut state.activity, from, to);
+        moved(&mut state.pgids, from, to);
+        moved(&mut state.suspended, from, to);
+        moved(&mut state.persisted, from, to);
+        self.save_mapping(&state.persisted);
     }
 
     /// Get cached configOptions for a session (e.g. available models).
@@ -1029,7 +1039,8 @@ impl SessionPool {
             // their per-connection mutex. A busy session is not idle unless hung.
             let conn_handle = Arc::clone(&conn);
             let Ok(conn) = conn.try_lock() else {
-                if let Some(activity) = activity_map.get(&key) {
+                // fork: a schedule's run has a longer limit of its own, and ends itself.
+                if let Some(activity) = activity_map.get(&key).filter(|_| !key.starts_with(WAKE_KEY)) {
                     if classify_hung(activity.in_flight(), activity.age(), hung_threshold) {
                         let session_id = cancel_map.get(&key).map(|(_, sid)| sid.clone());
                         warn_force_evicting_hung(
@@ -1912,7 +1923,7 @@ of() { printf %s "$l" | sed "s/.*\"$1\":\"\([^\"]*\)\".*/\1/"; }
 while IFS= read -r l; do
 id=$(printf %s "$l" | sed 's/.*"id":\([0-9]*\).*/\1/')
 case "$l" in
-*'"method":"initialize"'*) say '"result":{"agentInfo":{"name":"mock"},"agentCapabilities":{"loadSession":true}}';;
+*'"method":"initialize"'*) [ ! -e "$ASKED.slow" ] || sleep 2; say '"result":{"agentInfo":{"name":"mock"},"agentCapabilities":{"loadSession":true}}';;
 *'"method":"session/new"'*) echo new >> "$ASKED"; say "\"result\":{\"sessionId\":\"s-1\",$(has)}";;
 *'"method":"session/load"'*) echo "load $(of sessionId)" >> "$ASKED"; say "\"result\":{$(has)}";;
 *'"method":"session/set_config_option"'*) v=$(of value); echo "$(of configId)=$v" >> "$ASKED"
@@ -1964,6 +1975,52 @@ done"#;
         let own = options_pool(dir.path(), &[("model", "Own")]);
         assert!(!own.get_or_create("t", None).await.unwrap());
         assert_eq!(asked(dir.path()), ["load s-1"]);
+    }
+
+    #[tokio::test]
+    async fn one_at_work_makes_no_room_though_it_was_idle_while_the_new_ones_agent_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = options_pool(dir.path(), &[]);
+        for thread in ["a", "b", "c", "d"] {
+            pool.get_or_create(thread, None).await.unwrap();
+        }
+        std::fs::write(dir.path().join("asked.slow"), "").unwrap();
+        let ends = std::sync::Arc::new(tokio::sync::Notify::new());
+        let end = ends.clone();
+        let at_work = async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            pool.with_connection("a", |_| Box::pin(async move { Ok(end.notified().await) })).await
+        };
+        let begins = async {
+            let made = pool.get_or_create("e", None).await;
+            ends.notify_one();
+            made
+        };
+        let (made, turn) = tokio::join!(begins, at_work);
+        assert!(made.unwrap() && turn.is_ok());
+        let mut left: Vec<_> = pool.state.read().await.active.keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, ["a", "c", "d", "e"]);
+    }
+
+    #[tokio::test]
+    async fn a_conversation_goes_on_as_the_threads_it_is_moved_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = options_pool(dir.path(), &[]);
+        assert!(pool.get_or_create("discord:wake-1", None).await.unwrap());
+        pool.move_session("discord:wake-1", "discord:7").await;
+        assert!(!pool.get_or_create("discord:7", None).await.unwrap());
+        // What is there already stays.
+        assert!(pool.get_or_create("discord:wake-2", None).await.unwrap());
+        pool.move_session("discord:wake-2", "discord:7").await;
+        assert!(!pool.get_or_create("discord:wake-2", None).await.unwrap());
+        pool.discard_session("discord:wake-2").await.unwrap();
+        pool.shutdown().await;
+        // Also once OpenAB is started again, and nothing goes by the other name any more.
+        let again = options_pool(dir.path(), &[]);
+        assert!(!again.get_or_create("discord:7", None).await.unwrap());
+        assert!(again.get_or_create("discord:wake-1", None).await.unwrap());
+        assert_eq!(asked(dir.path()), ["new", "new", "load s-1", "new"]);
     }
 
     #[tokio::test]
