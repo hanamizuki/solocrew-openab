@@ -573,6 +573,21 @@ Only a user the bot answers can send them, with an @mention of it, in a DM or in
 
 Of these, OpenAB registers `/models`, `/model set`, `/cancel` and `/reset` with the server, for its clients to offer, with their descriptions in English and Traditional Chinese (`zh-TW`), in place of the ones it registers with Discord.
 
+### Images in an answer
+
+On such a server an agent can send images: it names each by its full path in Markdown, on a line of its own or in a sentence.
+
+```
+Both pages are done.
+
+![home.png](/Users/bot/work/home.png)
+![settings.png](/Users/bot/work/settings.png)
+```
+
+They go with the answer as files under their own names, and are taken out of its text; in a sentence, what stands between the brackets stays. PNG, JPEG, GIF and WebP go, ten at most in an answer and up to 25 MB each. OpenAB goes by what is in a file, not by its name. What can't go stays as it is written, as does an example in code, and an image by its web address.
+
+An answer with images is a new message in place of the one it was written in, as an edit wouldn't tell anyone of them. When the server refuses the files, the text goes out without them and says so.
+
 ---
 
 ### The owner's other bots

@@ -380,6 +380,34 @@ impl ChatAdapter for DiscordAdapter {
         }
     }
 
+    /// On a server given by `base_url` alone, so nothing changes on Discord.
+    fn takes_images(&self) -> bool {
+        self.http.proxy.is_some()
+    }
+
+    async fn send_images(
+        &self,
+        channel: &ChannelRef,
+        content: &str,
+        images: Vec<crate::outbound_images::OutboundImage>,
+        reply_to: Option<&str>,
+    ) -> anyhow::Result<MessageRef> {
+        let ch_id = ChannelId::new(Self::resolve_channel(channel).parse()?);
+        let mut builder = serenity::builder::CreateMessage::new().content(content);
+        if let Some(id) = reply_to.and_then(|id| id.parse().ok()).filter(|id| *id != 0) {
+            builder = builder.reference_message((ch_id, MessageId::new(id)));
+        }
+        let files = images
+            .into_iter()
+            .map(|image| CreateAttachment::bytes(image.bytes, image.name))
+            .collect();
+        let msg = self.http.send_message(ch_id, files, &builder).await?;
+        Ok(MessageRef {
+            channel: channel.clone(),
+            message_id: msg.id.to_string(),
+        })
+    }
+
     async fn delete_message(&self, msg: &MessageRef) -> anyhow::Result<()> {
         let ch_id: u64 = Self::resolve_channel(&msg.channel).parse()?;
         let msg_id: u64 = msg.message_id.parse()?;
@@ -5135,6 +5163,37 @@ done"#;
                 parent_id: None,
                 origin_event_id: None,
             }
+        }
+
+        #[tokio::test]
+        async fn images_go_as_files_of_one_message() {
+            use crate::outbound_images::OutboundImage;
+            let (origin, heads) = stub(|_, _| ("200 OK", MESSAGE.into())).await;
+            let adapter = DiscordAdapter::new(Arc::new(build_http(&config_for(&origin))));
+            assert!(adapter.takes_images());
+            let images = ["home ios.png", "mac.png"].map(|name| OutboundImage {
+                name: name.into(),
+                bytes: b"its bytes".to_vec(),
+            });
+            adapter
+                .send_images(&channel(), "Done.", images.into(), Some("8"))
+                .await
+                .unwrap();
+            let heads = heads.lock().unwrap();
+            assert_eq!(heads.len(), 1);
+            let sent = &heads[0];
+            assert!(sent.starts_with("POST /api/v10/channels/4/messages "), "{sent}");
+            for part in [
+                r#""content":"Done.""#,
+                r#""message_id":"8""#,
+                r#"filename="home ios.png""#,
+                r#"filename="mac.png""#,
+            ] {
+                assert!(sent.contains(part), "{part} in {sent}");
+            }
+            assert_eq!(sent.matches("its bytes").count(), 2);
+            // On Discord itself an answer stays as it is written.
+            assert!(!DiscordAdapter::new(Arc::new(Http::new(""))).takes_images());
         }
 
         #[tokio::test]
