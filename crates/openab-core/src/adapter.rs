@@ -1325,13 +1325,14 @@ impl AdapterRouter {
                         final_content
                     };
 
-                    let final_content = markdown::convert_tables(&final_content, table_mode);
-                    // fork: images the answer names go with it, and what names them is taken out.
+                    // fork: images the answer names go with it, and what names them is taken out. Before the tables are
+                    // rewritten, as a line right below one would be a row of it.
                     let (final_content, images) = if adapter.takes_images() && !unanswered {
                         outbound_images::take(&final_content).await
                     } else {
                         (final_content, Vec::new())
                     };
+                    let final_content = markdown::convert_tables(&final_content, table_mode);
                     let mut chunks = if unanswered {
                         Vec::new()
                     } else if adapter.platform() == "discord" {
@@ -1364,6 +1365,7 @@ impl AdapterRouter {
                     if !images.is_empty() {
                         let first = chunks.first().map_or("", String::as_str);
                         let reply_to = directives.reply_to.as_deref();
+                        let named: String = images.iter().map(|image| format!("\n{}", image.line)).collect();
                         match adapter.send_images(&thread_channel, first, images, reply_to).await {
                             Ok(_) => {
                                 chunks.drain(..1.min(chunks.len()));
@@ -1378,7 +1380,8 @@ impl AdapterRouter {
                                 tracing::warn!(error = ?e, platform = %thread_channel.platform, "sending an answer's images failed; its text goes without them");
                                 // Images alone leave no text.
                                 chunks.retain(|chunk| !chunk.trim().is_empty());
-                                chunks.push("⚠️ The images of this answer couldn't be sent.".into());
+                                let notice = format!("⚠️ The images of this answer couldn't be sent:{named}");
+                                chunks.extend(format::split_message(&notice, message_limit));
                             }
                         }
                     }

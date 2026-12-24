@@ -551,7 +551,7 @@ The server must serve:
 
 Before connecting, OpenAB asks the server for its gateway and refuses to start if that request fails, if the gateway is on a Discord host (`discord.gg`, `discord.com`, `discordapp.com`, `discordapp.net`, `discord.media` or a subdomain), if it is plaintext `ws://` to a host other than loopback, if its URL has a query or fragment, if its URL can't be opened (it is not a valid URL once `?v=10` is appended), or if the gateway the client would actually use is a different one. The last check matters because the Discord library falls back to Discord's own gateway when its gateway lookup fails, and the bot token would be sent there. The startup log names the server and gateway origins, never the token, and a refusal names a gateway by its origin only.
 
-With `base_url` set, the built-in rate limiter is off, because requests that go through it ignore `base_url`. A `429` from the server fails that one request, and it is not retried: that message, edit or reaction is not delivered. OpenAB also does not follow redirects from the server, gives each request 60 seconds, and connects to a loopback server directly rather than through a proxy from `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`.
+With `base_url` set, the built-in rate limiter is off, because requests that go through it ignore `base_url`. A `429` from the server fails that one request, and it is not retried: that message, edit or reaction is not delivered. OpenAB also does not follow redirects from the server, gives each request 60 seconds (300 for an answer's [images](#images-in-an-answer)), and connects to a loopback server directly rather than through a proxy from `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`.
 
 ### Typed commands
 
@@ -586,7 +586,7 @@ Both pages are done.
 
 They go with the answer as files under their own names, and those lines are taken out of its text. PNG, JPEG, GIF and WebP go, ten at most in an answer and up to 25 MB each, where both the file's name and what is in it say so. Any other line stays as it is written: an image within a sentence, a quote or code, one that isn't there, one by its web address.
 
-An answer with images is a new message in place of the one it was written in, as an edit wouldn't tell anyone of them. When the server refuses the files, the text goes out without them and says so. Nothing is attached in [ambient mode](ambient.md).
+An answer with images is a new message in place of the one it was written in, as an edit wouldn't tell anyone of them. When the server refuses the files, the text goes out alone, and what follows it says so and has the lines that name them. Nothing is attached in [ambient mode](ambient.md).
 
 ---
 

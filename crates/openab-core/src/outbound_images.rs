@@ -4,6 +4,7 @@
 //! in it as well as by its name, so that nothing but an image leaves the machine this way.
 
 use image::ImageFormat::{Gif, Jpeg, Png, WebP};
+use pulldown_cmark::{Event, Parser, Tag};
 use regex::Regex;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -17,7 +18,7 @@ const MAX_BYTES: u64 = 25 * 1024 * 1024;
 /// Agents leave a space or a bracket in a path as it is.
 static IMAGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"^ {0,3}(?:[-*+] +)?!\[[^\]]*\]\(\s*<?(?:file://)?(/[^<>]*\.(?i:png|jpe?g|gif|webp))>?(?:\s+"[^"]*")?\s*\)\s*$"#,
+        r#"^ {0,3}(?:(?:[-*+]|\d{1,3}[.)]) +)?!\[[^\]]*\]\(\s*<?(?:file://)?(/[^<>]*\.(?i:png|jpe?g|gif|webp))>?(?:\s+"[^"]*")?\s*\)\s*$"#,
     )
     .unwrap()
 });
@@ -25,6 +26,8 @@ static IMAGE: LazyLock<Regex> = LazyLock::new(|| {
 /// A file to send with a message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutboundImage {
+    /// The line of the answer that names it.
+    pub line: String,
     pub name: String,
     pub mime: &'static str,
     pub bytes: Vec<u8>,
@@ -36,19 +39,22 @@ pub async fn take(text: &str) -> (String, Vec<OutboundImage>) {
     let mut images = Vec::new();
     let mut taken = Vec::new();
     let mut left = String::with_capacity(text.len());
-    let mut fence = None;
+    let code: Vec<_> = Parser::new(text)
+        .into_offset_iter()
+        .filter(|(event, _)| matches!(event, Event::Start(Tag::CodeBlock(_))))
+        .map(|(_, range)| range)
+        .collect();
+    let mut end = 0;
+    let mut after_taken = false;
     for line in text.split_inclusive('\n') {
-        let start = line.trim();
-        let mark = ["```", "~~~"].into_iter().find(|mark| {
-            // One that closes on the same line opens nothing.
-            start.starts_with(mark) && (fence.is_some() || !start[mark.len()..].contains(mark))
-        });
-        let in_code = fence.is_some() || mark.is_some();
-        match (fence, mark) {
-            (None, _) => fence = mark,
-            (Some(open), Some(mark)) if open == mark => fence = None,
-            _ => {}
+        let start = end;
+        end += line.len();
+        // Of the blank lines around one that is taken out, one is enough.
+        let is_gap = std::mem::take(&mut after_taken) && line.trim().is_empty();
+        if is_gap && (left.is_empty() || left.ends_with("\n\n")) {
+            continue;
         }
+        let in_code = code.iter().any(|code| code.start < end && start < code.end);
         let named = IMAGE.captures(line).filter(|_| !in_code);
         let Some(mut path) = named.map(|found| found[1].to_string()) else {
             left.push_str(line);
@@ -58,16 +64,18 @@ pub async fn take(text: &str) -> (String, Vec<OutboundImage>) {
             path = path.replace("%20", " ");
         }
         if taken.contains(&path) {
+            after_taken = true;
             continue;
         }
         if images.len() == MAX_IMAGES {
             left.push_str(line);
             continue;
         }
-        match read(Path::new(&path)).await {
+        match read(Path::new(&path), line).await {
             Ok(image) => {
                 images.push(image);
                 taken.push(path);
+                after_taken = true;
             }
             Err(error) => {
                 warn!(path, %error, "an image the answer names can't be sent with it");
@@ -81,7 +89,7 @@ pub async fn take(text: &str) -> (String, Vec<OutboundImage>) {
     (left, images)
 }
 
-async fn read(path: &Path) -> anyhow::Result<OutboundImage> {
+async fn read(path: &Path, line: &str) -> anyhow::Result<OutboundImage> {
     let file = tokio::fs::metadata(path).await?;
     anyhow::ensure!(file.is_file(), "it is no file");
     anyhow::ensure!(file.len() <= MAX_BYTES, "it is over 25 MB");
@@ -99,6 +107,7 @@ async fn read(path: &Path) -> anyhow::Result<OutboundImage> {
         .to_string_lossy()
         .into_owned();
     Ok(OutboundImage {
+        line: line.trim().to_string(),
         name,
         mime: format.to_mime_type(),
         bytes,
@@ -156,6 +165,22 @@ mod tests {
                 "```one``` line",
                 vec!["home.png"],
             ),
+            (
+                "```\ncode\n```\n1. ![home]($/home.png)",
+                "```\ncode\n```",
+                vec!["home.png"],
+            ),
+            ("> Home?\n![home]($/home.png)", "> Home?", vec!["home.png"]),
+            (
+                "Both:\n\n![a]($/home.png)\n\n![b]($/頁 1.png)\n\nFine?",
+                "Both:\n\nFine?",
+                vec!["home.png", "頁 1.png"],
+            ),
+            (
+                "![a]($/home.png)\n\nFine?\n\n\nTell me.",
+                "Fine?\n\n\nTell me.",
+                vec!["home.png"],
+            ),
         ] {
             let names: Vec<String> = names.into_iter().map(String::from).collect();
             assert_eq!(taken(&dir, text).await, (left.to_string(), names), "{text}");
@@ -176,6 +201,8 @@ mod tests {
             "[home]($/home.png)",
             "```\n![home]($/home.png)\n```",
             "~~~md\n```\n![home]($/home.png)\n~~~",
+            "````md\n```\n![home]($/home.png)\n```\n![home]($/home.png)\n````",
+            "1. ```md\n   ![home]($/home.png)\n   ```",
             "![home](https://example.com/home.png)",
             "![home](home.png)",
         ] {

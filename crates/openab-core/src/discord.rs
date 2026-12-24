@@ -103,8 +103,8 @@ pub fn build_http(cfg: &DiscordConfig) -> Http {
 }
 
 /// How long one request to a `base_url` server may take, end to end.
-// ponytail: one deadline for every request to the server, uploads included;
-// raise it if large uploads on slow links need longer.
+// ponytail: one deadline for every request to the server but an answer's images
+// (`UPLOAD_TIMEOUT`); raise it if large uploads on slow links need longer.
 const BASE_URL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// fork: how long one with files may take: up to 250 MB, from someone's home.
@@ -419,7 +419,10 @@ impl ChatAdapter for DiscordAdapter {
             .send()
             .await?;
         let status = answer.status();
-        anyhow::ensure!(status.is_success(), "{status}: {}", answer.text().await.unwrap_or_default());
+        if !status.is_success() {
+            let why: String = answer.text().await.unwrap_or_default().chars().take(500).collect();
+            anyhow::bail!("{status}: {why}");
+        }
         let sent: serde_json::Value = answer.json().await?;
         Ok(MessageRef {
             channel: channel.clone(),
@@ -5191,6 +5194,7 @@ done"#;
             let adapter = DiscordAdapter::new(Arc::new(build_http(&config_for(&origin))));
             assert!(adapter.takes_images());
             let images = ["home ios.png", "mac.png"].map(|name| OutboundImage {
+                line: String::new(),
                 name: name.into(),
                 mime: "image/png",
                 bytes: b"its bytes".to_vec(),
