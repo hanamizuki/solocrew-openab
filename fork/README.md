@@ -109,4 +109,19 @@ Each patch `dogfood` carries, apart from this folder:
 | `fork/attach-images` | Ours | On a server given by `base_url`, images an agent's answer names by a full path on lines of their own (`![home](/path/home.png)`) go with it as files, ten at most and 25 MB each, and are taken out of its text. The answer is a new message then, not an edit. A file goes by what is in it as well as by its name, so nothing but an image goes this way. | None |
 | `fork/attach-texts` | Ours | Text files go with an answer the way images do: `.md` and `.txt`, named by a full path as an image is (`![notes](/path/notes.md)`), where what is in them is text (UTF-8). They count among the ten files, 25 MB each. | None |
 | `fork/wakes` | Ours | A schedule of the owner's has the agent do its work: what runs it, on the same Mac, leaves the approved words in this folder, by the files SoloCrew's Claude Code bots go by. Each is a conversation of its own, two of one schedule never at once and one of `max_sessions` left for the owner. What the agent says in the end is posted in a thread, or a post on a board, opened for it, and the owner goes on there with the same conversation; with nothing to tell (`[[no_reply:true]]`) nothing is posted. One that was cut off, by the network or a restart, is given to the agent once more, three times in all, and one that is done is only posted. It says who can't when the account is signed out or at its limit. Off by default; `allowed_users` names the owner. | `[discord] wakes` |
+| `fork/image-ids` | Ours | Whoever has an avatar is heard on a SoloCrew server, which names images by 8 digits where Discord's names have 32. Serenity takes any other length for an error and drops all that the image is in, without a word in OpenAB's log: a message by somebody who has one or that names them, a page of a thread's history, a whole guild with an icon. So `Cargo.toml` takes Serenity from [here](#the-changed-serenity). | None |
 | `fork/discord-message-limit` | Ours | On a SoloCrew server (`base_url`), a reply goes out in as few messages as the server's own limit allows, read from its `/.well-known/fluxer` as each long reply goes out. Discord's 2,000 characters when that can't be read. | None |
+
+### The changed Serenity
+
+The tag `serenity-0.12.5-1` of this repository is Serenity 0.12.5 and one commit
+of ours: the first commit has the files of Serenity's own tag `v0.12.5`, but for
+an example of a token in a comment, which GitHub refuses, and the second reads
+an image's name of any length (`ImageHash` in `src/model/misc.rs`).
+`[patch.crates-io]` in the root `Cargo.toml` has every crate here use it.
+
+When an upstream release moves to another Serenity, Cargo passes over the patch
+with no more than a warning, and the tests in `discord.rs` (`names_of_images`)
+fail. Unless that one reads such names by itself, put the second commit on the
+files of its tag, tag that `serenity-<version>-1`, and name it in `Cargo.toml`.
+Like a release's, these tags are never moved or reused.

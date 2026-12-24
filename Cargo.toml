@@ -57,3 +57,8 @@ lineworks = ["dep:openab-gateway", "dep:axum", "openab-gateway/lineworks"]
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# fork: Serenity 0.12.5 with one change, or a SoloCrew server's messages by whoever has an avatar are dropped unseen
+# ("The changed Serenity" in fork/README.md).
+[patch.crates-io]
+serenity = { git = "https://github.com/hanamizuki/solocrew-openab", tag = "serenity-0.12.5-1" }
