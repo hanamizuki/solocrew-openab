@@ -98,6 +98,9 @@ fn get_or_insert_gate(map: &mut HashMap<String, Arc<Mutex<()>>>, key: &str) -> A
         .clone()
 }
 
+/// fork: what the conversation of a schedule's run (`[discord] wakes`) goes by, before its ID, until it has a thread.
+pub(crate) const WAKE_KEY: &str = "discord:wake-";
+
 /// Returns true when a session should be treated as stale during idle cleanup.
 fn classify_idle(last_active: Instant, alive: bool, cutoff: Instant) -> bool {
     last_active < cutoff || !alive
@@ -859,6 +862,35 @@ impl SessionPool {
         state.activity.get(thread_id).is_some_and(|activity| activity.in_flight())
     }
 
+    /// fork: how many conversations have a turn under way, but for those of schedules' runs.
+    pub async fn at_work(&self) -> usize {
+        let state = self.state.read().await;
+        state.activity.iter().filter(|(key, activity)| !key.starts_with(WAKE_KEY) && activity.in_flight()).count()
+    }
+
+    pub fn max_sessions(&self) -> usize {
+        self.max_sessions
+    }
+
+    /// fork: has a conversation go by another thread from now on, in the middle of a turn too.
+    pub async fn move_session(&self, from: &str, to: &str) {
+        fn moved<T>(all: &mut HashMap<String, T>, from: &str, to: &str) {
+            if let Some(its) = all.remove(from) {
+                all.insert(to.to_string(), its);
+            }
+        }
+        let mut state = self.state.write().await;
+        moved(&mut state.active, from, to);
+        moved(&mut state.cancel_handles, from, to);
+        #[cfg(feature = "acp-mcp")]
+        moved(&mut state.facade_tokens, from, to);
+        moved(&mut state.activity, from, to);
+        moved(&mut state.pgids, from, to);
+        moved(&mut state.suspended, from, to);
+        moved(&mut state.persisted, from, to);
+        self.save_mapping(&state.persisted);
+    }
+
     /// Get cached configOptions for a session (e.g. available models).
     pub async fn get_config_options(&self, thread_id: &str) -> Vec<ConfigOption> {
         let state = self.state.read().await;
@@ -1029,7 +1061,8 @@ impl SessionPool {
             // their per-connection mutex. A busy session is not idle unless hung.
             let conn_handle = Arc::clone(&conn);
             let Ok(conn) = conn.try_lock() else {
-                if let Some(activity) = activity_map.get(&key) {
+                // fork: a schedule's run has a longer limit of its own, and ends itself.
+                if let Some(activity) = activity_map.get(&key).filter(|_| !key.starts_with(WAKE_KEY)) {
                     if classify_hung(activity.in_flight(), activity.age(), hung_threshold) {
                         let session_id = cancel_map.get(&key).map(|(_, sid)| sid.clone());
                         warn_force_evicting_hung(
@@ -1964,6 +1997,22 @@ done"#;
         let own = options_pool(dir.path(), &[("model", "Own")]);
         assert!(!own.get_or_create("t", None).await.unwrap());
         assert_eq!(asked(dir.path()), ["load s-1"]);
+    }
+
+    #[tokio::test]
+    async fn a_conversation_goes_on_as_the_threads_it_is_moved_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = options_pool(dir.path(), &[]);
+        assert!(pool.get_or_create("discord:wake-1", None).await.unwrap());
+        pool.move_session("discord:wake-1", "discord:7").await;
+        assert!(!pool.get_or_create("discord:7", None).await.unwrap());
+        assert_eq!(asked(dir.path()), ["new"]);
+        pool.shutdown().await;
+        // Also once OpenAB is started again, and nothing goes by the other name any more.
+        let again = options_pool(dir.path(), &[]);
+        assert!(!again.get_or_create("discord:7", None).await.unwrap());
+        assert!(again.get_or_create("discord:wake-1", None).await.unwrap());
+        assert_eq!(asked(dir.path()), ["load s-1", "new"]);
     }
 
     #[tokio::test]

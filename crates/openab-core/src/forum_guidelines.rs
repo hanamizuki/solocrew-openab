@@ -125,7 +125,7 @@ impl ForumGuidelines {
 
 /// The guidelines in a frame of their own that nothing in them can end: a JSON
 /// string has no line break, and here no angle bracket either.
-fn framed(guidelines: &str) -> String {
+pub(crate) fn framed(guidelines: &str) -> String {
     let json = serde_json::Value::from(guidelines).to_string();
     let json = json.replace('<', "\\u003c").replace('>', "\\u003e");
     format!("<forum_guidelines>\n{json}\n</forum_guidelines>\n{ABOUT}")

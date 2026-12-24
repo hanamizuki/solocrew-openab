@@ -4561,7 +4561,7 @@ fn should_process_user_message(
 
 /// fork: whether the bot works in `guild`, by the ones the settings name (`allowed_guilds`; empty for all). `None` is one
 /// nobody told, which is none of those.
-fn works_in(allowed: &HashSet<u64>, guild: Option<GuildId>) -> bool {
+pub(crate) fn works_in(allowed: &HashSet<u64>, guild: Option<GuildId>) -> bool {
     allowed.is_empty() || guild.is_some_and(|id| allowed.contains(&id.get()))
 }
 
