@@ -1,7 +1,8 @@
-//! fork: the images an agent's answer names. An agent has no way of its own to send a file, but can write
-//! `![the page](/full/path/page.png)` on a line of its own: the file goes with the answer, and the line is taken out of its
-//! text. Within other words, in a quote or in code it is part of those, someone else's or an example. A file goes by what is
-//! in it as well as by its name, so that nothing but an image leaves the machine this way.
+//! fork: the images an agent's answer names, and the text files (`.md`, `.txt`), which go the same way. An agent has no way
+//! of its own to send a file, but can write `![the page](/full/path/page.png)` on a line of its own: the file goes with the
+//! answer, and the line is taken out of its text. Within other words, in a quote or in code it is part of those, someone
+//! else's or an example. A file goes by what is in it as well as by its name, so that nothing else leaves the machine this
+//! way.
 
 use image::ImageFormat::{Gif, Jpeg, Png, WebP};
 use pulldown_cmark::{Event, Parser, Tag};
@@ -14,11 +15,11 @@ use tracing::warn;
 const MAX_IMAGES: usize = 10;
 const MAX_BYTES: u64 = 25 * 1024 * 1024;
 
-/// A line that is a Markdown image by a full path, in `<>` or not, or as `file://`; a list's mark may stand before it.
+/// A line that is a Markdown image, or a text file written as one, by a full path, in `<>` or not, or as `file://`; a list's mark may stand before it.
 /// Agents leave a space or a bracket in a path as it is.
 static IMAGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"^ {0,3}(?:(?:[-*+]|\d{1,3}[.)]) +)?!\[[^\]]*\]\(\s*<?(?:file://)?(/[^<>]*\.(?i:png|jpe?g|gif|webp))>?(?:\s+"[^"]*")?\s*\)\s*$"#,
+        r#"^ {0,3}(?:(?:[-*+]|\d{1,3}[.)]) +)?!\[[^\]]*\]\(\s*<?(?:file://)?(/[^<>]*\.(?i:png|jpe?g|gif|webp|md|txt))>?(?:\s+"[^"]*")?\s*\)\s*$"#,
     )
     .unwrap()
 });
@@ -33,13 +34,13 @@ pub struct OutboundImage {
     pub bytes: Vec<u8>,
 }
 
-/// What an answer says when its images were refused: which those were.
+/// What an answer says when its files were refused: which those were.
 pub fn unsent(images: &[OutboundImage]) -> String {
     let lines: String = images
         .iter()
         .map(|image| format!("\n{}", image.line))
         .collect();
-    format!("⚠️ The images of this answer couldn't be sent:{lines}")
+    format!("⚠️ The files of this answer couldn't be sent:{lines}")
 }
 
 /// Takes the lines that name images out of `text`, each image once however often it is named. A line whose image can't go
@@ -103,13 +104,7 @@ async fn read(path: &Path, line: &str) -> anyhow::Result<OutboundImage> {
     anyhow::ensure!(file.is_file(), "it is no file");
     anyhow::ensure!(file.len() <= MAX_BYTES, "it is over 25 MB");
     let bytes = tokio::fs::read(path).await?;
-    let format = image::guess_format(&bytes)?;
-    anyhow::ensure!(
-        matches!(format, Png | Jpeg | Gif | WebP),
-        "it is a {format:?}"
-    );
-    // Its head says how large it is, which something that only starts like one doesn't.
-    image::ImageReader::with_format(std::io::Cursor::new(&bytes), format).into_dimensions()?;
+    let mime = mime_of(path, &bytes)?;
     let name = path
         .file_name()
         .unwrap_or_default()
@@ -118,9 +113,34 @@ async fn read(path: &Path, line: &str) -> anyhow::Result<OutboundImage> {
     Ok(OutboundImage {
         line: line.trim().to_string(),
         name,
-        mime: format.to_mime_type(),
+        mime,
         bytes,
     })
+}
+
+fn mime_of(path: &Path, bytes: &[u8]) -> anyhow::Result<&'static str> {
+    let is = |kind: &str| {
+        path.extension()
+            .is_some_and(|its| its.eq_ignore_ascii_case(kind))
+    };
+    if is("md") || is("txt") {
+        let is_text =
+            std::str::from_utf8(bytes).is_ok_and(|text| !text.is_empty() && !text.contains('\0'));
+        anyhow::ensure!(is_text, "it is no text");
+        return Ok(if is("md") {
+            "text/markdown"
+        } else {
+            "text/plain"
+        });
+    }
+    let format = image::guess_format(bytes)?;
+    anyhow::ensure!(
+        matches!(format, Png | Jpeg | Gif | WebP),
+        "it is a {format:?}"
+    );
+    // Its head says how large it is, which something that only starts like one doesn't.
+    image::ImageReader::with_format(std::io::Cursor::new(bytes), format).into_dimensions()?;
+    Ok(format.to_mime_type())
 }
 
 #[cfg(test)]
@@ -232,6 +252,56 @@ mod tests {
         for name in ["key.png", "start.png", "folder.png", "none.png"] {
             let text = format!("![a]($/{name})");
             assert_eq!(taken(&dir, &text).await, (text.clone(), vec![]), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn takes_text_files_as_well() {
+        let dir = folder(&["home.png"]);
+        let text = "# 會議紀錄\r\n\n- 甲\n";
+        for name in ["last event.md", "NOTES.TXT"] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let at = dir.path().to_str().unwrap();
+        let answer =
+            "Which?\n\n![last event.md]($/last event.md)\n![a]($/home.png)\n![](<$/NOTES.TXT>)";
+        let (left, files) = take(&answer.replace('$', at)).await;
+        assert_eq!(left, "Which?");
+        let sent: Vec<_> = files
+            .iter()
+            .map(|file| (file.name.as_str(), file.mime))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("last event.md", "text/markdown"),
+                ("home.png", "image/png"),
+                ("NOTES.TXT", "text/plain")
+            ]
+        );
+        assert!(files[0].bytes == text.as_bytes() && files[2].bytes == text.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn leaves_what_is_no_text() {
+        let dir = folder(&["image.md"]);
+        std::fs::write(dir.path().join("empty.md"), "").unwrap();
+        std::fs::write(dir.path().join("data.txt"), b"a\0b").unwrap();
+        std::fs::write(dir.path().join("notes.rtf"), "text").unwrap();
+        std::fs::write(dir.path().join("notes.md"), "text").unwrap();
+        for text in [
+            "![a]($/image.md)",
+            "![a]($/empty.md)",
+            "![a]($/data.txt)",
+            "![a]($/notes.rtf)",
+            "[notes.md]($/notes.md)",
+            "- [a]($/notes.md)",
+        ] {
+            assert_eq!(
+                taken(&dir, text).await,
+                (text.to_string(), vec![]),
+                "{text}"
+            );
         }
     }
 
