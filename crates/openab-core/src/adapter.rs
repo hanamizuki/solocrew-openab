@@ -1376,6 +1376,8 @@ impl AdapterRouter {
                             }
                             Err(e) => {
                                 tracing::warn!(error = ?e, platform = %thread_channel.platform, "sending an answer's images failed; its text goes without them");
+                                // Images alone leave no text.
+                                chunks.retain(|chunk| !chunk.trim().is_empty());
                                 chunks.push("⚠️ The images of this answer couldn't be sent.".into());
                             }
                         }

@@ -107,6 +107,9 @@ pub fn build_http(cfg: &DiscordConfig) -> Http {
 // raise it if large uploads on slow links need longer.
 const BASE_URL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// fork: how long one with files may take: up to 250 MB, from someone's home.
+const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// The reqwest client for a `base_url` server, on rustls like Serenity's
 /// default client. It follows no redirects, so a request can't end up
 /// anywhere but `base_url`. Each request has a deadline, so a server that
@@ -392,19 +395,35 @@ impl ChatAdapter for DiscordAdapter {
         images: Vec<crate::outbound_images::OutboundImage>,
         reply_to: Option<&str>,
     ) -> anyhow::Result<MessageRef> {
-        let ch_id = ChannelId::new(Self::resolve_channel(channel).parse()?);
-        let mut builder = serenity::builder::CreateMessage::new().content(content);
-        if let Some(id) = reply_to.and_then(|id| id.parse().ok()).filter(|id| *id != 0) {
-            builder = builder.reference_message((ch_id, MessageId::new(id)));
+        let base_url = self.http.proxy.as_deref().ok_or_else(|| anyhow::anyhow!("no base_url"))?;
+        let ch_id: u64 = Self::resolve_channel(channel).parse()?;
+        let mut message = serde_json::json!({"content": content});
+        if let Some(id) = reply_to.and_then(|id| id.parse::<u64>().ok()).filter(|id| *id != 0) {
+            message["message_reference"] =
+                serde_json::json!({"message_id": id.to_string(), "channel_id": ch_id.to_string()});
         }
-        let files = images
-            .into_iter()
-            .map(|image| CreateAttachment::bytes(image.bytes, image.name))
-            .collect();
-        let msg = self.http.send_message(ch_id, files, &builder).await?;
+        // Not by Serenity: its builder refuses a text over 2,000 characters, and without that every file has the same
+        // number, which the server refuses.
+        let mut form = reqwest::multipart::Form::new().text("payload_json", message.to_string());
+        for (index, image) in images.into_iter().enumerate() {
+            let file = reqwest::multipart::Part::bytes(image.bytes)
+                .file_name(image.name)
+                .mime_str(image.mime)?;
+            form = form.part(format!("files[{index}]"), file);
+        }
+        let answer = base_url_client(base_url)
+            .post(format!("{base_url}/api/v10/channels/{ch_id}/messages"))
+            .timeout(UPLOAD_TIMEOUT)
+            .header(reqwest::header::AUTHORIZATION, self.http.token())
+            .multipart(form)
+            .send()
+            .await?;
+        let status = answer.status();
+        anyhow::ensure!(status.is_success(), "{status}: {}", answer.text().await.unwrap_or_default());
+        let sent: serde_json::Value = answer.json().await?;
         Ok(MessageRef {
             channel: channel.clone(),
-            message_id: msg.id.to_string(),
+            message_id: sent["id"].as_str().unwrap_or_default().to_string(),
         })
     }
 
@@ -5173,25 +5192,29 @@ done"#;
             assert!(adapter.takes_images());
             let images = ["home ios.png", "mac.png"].map(|name| OutboundImage {
                 name: name.into(),
+                mime: "image/png",
                 bytes: b"its bytes".to_vec(),
             });
+            let long = "字".repeat(3000);
             adapter
-                .send_images(&channel(), "Done.", images.into(), Some("8"))
+                .send_images(&channel(), &long, images.into(), Some("8"))
                 .await
                 .unwrap();
             let heads = heads.lock().unwrap();
             assert_eq!(heads.len(), 1);
             let sent = &heads[0];
             assert!(sent.starts_with("POST /api/v10/channels/4/messages "), "{sent}");
+            assert!(sent.contains(&format!("\r\nauthorization: Bot {TOKEN}\r\n")), "{sent}");
+            // Each has a number of its own, by which the server tells them apart.
             for part in [
-                r#""content":"Done.""#,
                 r#""message_id":"8""#,
-                r#"filename="home ios.png""#,
-                r#"filename="mac.png""#,
+                r#"name="files[0]"; filename="home ios.png""#,
+                r#"name="files[1]"; filename="mac.png""#,
             ] {
                 assert!(sent.contains(part), "{part} in {sent}");
             }
             assert_eq!(sent.matches("its bytes").count(), 2);
+            assert_eq!(sent.matches('字').count(), 3000);
             // On Discord itself an answer stays as it is written.
             assert!(!DiscordAdapter::new(Arc::new(Http::new(""))).takes_images());
         }

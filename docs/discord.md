@@ -575,7 +575,7 @@ Of these, OpenAB registers `/models`, `/model set`, `/cancel` and `/reset` with 
 
 ### Images in an answer
 
-On such a server an agent can send images: it names each by its full path in Markdown, on a line of its own or in a sentence.
+On such a server an agent can send images: it names each by its full path in Markdown, on a line of its own.
 
 ```
 Both pages are done.
@@ -584,9 +584,9 @@ Both pages are done.
 ![settings.png](/Users/bot/work/settings.png)
 ```
 
-They go with the answer as files under their own names, and are taken out of its text; in a sentence, what stands between the brackets stays. PNG, JPEG, GIF and WebP go, ten at most in an answer and up to 25 MB each. OpenAB goes by what is in a file, not by its name. What can't go stays as it is written, as does an example in code, and an image by its web address.
+They go with the answer as files under their own names, and those lines are taken out of its text. PNG, JPEG, GIF and WebP go, ten at most in an answer and up to 25 MB each, where both the file's name and what is in it say so. Any other line stays as it is written: an image within a sentence, a quote or code, one that isn't there, one by its web address.
 
-An answer with images is a new message in place of the one it was written in, as an edit wouldn't tell anyone of them. When the server refuses the files, the text goes out without them and says so.
+An answer with images is a new message in place of the one it was written in, as an edit wouldn't tell anyone of them. When the server refuses the files, the text goes out without them and says so. Nothing is attached in [ambient mode](ambient.md).
 
 ---
 
