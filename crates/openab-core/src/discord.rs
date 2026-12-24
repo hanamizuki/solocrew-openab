@@ -7736,4 +7736,135 @@ done"#;
             assert_eq!(stored(&membership).await, Some(false));
         }
     }
+
+    /// fork: Serenity drops all that has an image whose name it can't read, one message or a whole guild, and what it says of
+    /// that isn't in OpenAB's log. A SoloCrew server's names have 8 digits where Discord's have 32: see `[patch.crates-io]` in
+    /// the root Cargo.toml.
+    mod names_of_images {
+        use serde_json::{from_str, from_value, json, Value};
+        use serenity::model::event::{Event, GatewayEvent};
+        use serenity::model::prelude::Message;
+
+        const LONG: &str = "fb211703bcc04ee612c88d494df0272f";
+
+        /// Names of both kinds, still and moving, and what is neither.
+        fn each() -> Vec<Value> {
+            let mut each = vec![Value::Null, json!("5cdf3a1b"), json!("a_5cdf3a1b"), json!(LONG), json!(format!("a_{LONG}"))];
+            // The last but one has a letter of two bytes where Serenity takes two digits.
+            each.extend([json!(""), json!("圖片"), json!("z".repeat(32)), json!(format!("{}éz", "z".repeat(29))), json!(LONG.repeat(9))]);
+            each
+        }
+
+        /// What the gateway sends, read as Serenity does.
+        fn received(kind: &str, data: Value) -> Event {
+            let text = json!({"op": 0, "s": 3, "t": kind, "d": data}).to_string();
+            match from_str(&text) {
+                Ok(GatewayEvent::Dispatch(_, event)) => event,
+                other => panic!("{other:?} of {text}"),
+            }
+        }
+
+        fn person(id: &str, image: &Value) -> Value {
+            json!({
+                "id": id, "username": "sam", "discriminator": "0001", "global_name": null,
+                "avatar": image, "avatar_color": 4680439, "banner": image
+            })
+        }
+
+        fn message(by: Value, named: Value) -> Value {
+            json!({
+                "id": "9", "channel_id": "500", "guild_id": "100", "type": 0, "content": "<@8> look",
+                "author": by, "timestamp": "2026-01-01T00:00:00Z", "edited_timestamp": null, "tts": false,
+                "mention_everyone": false, "mentions": [named], "mention_roles": [], "attachments": [],
+                "embeds": [], "pinned": false
+            })
+        }
+
+        #[test]
+        fn a_message_is_read_whoever_wrote_it_or_is_named_in_it() {
+            for image in each() {
+                for (by, named) in [(&image, &Value::Null), (&Value::Null, &image), (&image, &image)] {
+                    let mut data = message(person("7", by), person("8", named));
+                    data["type"] = 19.into();
+                    data["referenced_message"] = message(person("8", named), person("7", by));
+                    data["member"] = json!({
+                        "roles": [], "joined_at": "2026-01-01T00:00:00Z", "deaf": false, "mute": false, "flags": 0,
+                        "avatar": image, "banner": image
+                    });
+                    let Event::MessageCreate(event) = received("MESSAGE_CREATE", data) else {
+                        panic!("not a message, with {image}")
+                    };
+                    assert_eq!((event.message.author.id.get(), event.message.mentions.len()), (7, 1));
+                    assert!(event.message.referenced_message.is_some());
+                }
+            }
+        }
+
+        #[test]
+        fn a_page_of_messages_is_read_with_one_by_somebody_with_an_image() {
+            for image in each() {
+                let none = || person("7", &Value::Null);
+                let mut page: Vec<Value> = (0..50).map(|_| message(none(), none())).collect();
+                page[17] = message(person("8", &image), none());
+                let read = from_value::<Vec<Message>>(page.into());
+                assert_eq!(read.map(|page| page.len()).map_err(|e| e.to_string()), Ok(50), "{image}");
+            }
+        }
+
+        #[test]
+        fn a_guild_is_read_with_images_of_its_own() {
+            for image in each() {
+                let guild = r#"{
+                    "id": "100", "name": "Studio", "icon": IMAGE, "splash": IMAGE, "discovery_splash": IMAGE,
+                    "banner": IMAGE, "owner_id": "7", "afk_channel_id": null, "afk_timeout": 0,
+                    "verification_level": 0, "default_message_notifications": 0, "explicit_content_filter": 0,
+                    "mfa_level": 0, "nsfw_level": 0, "system_channel_id": null, "system_channel_flags": 0,
+                    "rules_channel_id": null, "public_updates_channel_id": null, "description": null,
+                    "vanity_url_code": null, "features": [], "emojis": [], "stickers": [], "premium_tier": 0,
+                    "premium_progress_bar_enabled": false, "preferred_locale": "en-US",
+                    "joined_at": "2026-01-01T00:00:00Z", "large": true, "unavailable": false, "member_count": 5,
+                    "voice_states": [], "presences": [], "stage_instances": [], "guild_scheduled_events": [],
+                    "threads": [], "channels": [], "roles": [{
+                        "id": "100", "name": "everyone", "color": 0, "hoist": false, "managed": false,
+                        "colors": {"primary_color": 0, "secondary_color": null, "tertiary_color": null},
+                        "mentionable": false, "permissions": "0", "position": 0, "icon": IMAGE
+                    }],
+                    "members": [{
+                        "user": PERSON, "roles": [], "nick": null, "avatar": IMAGE, "banner": IMAGE,
+                        "joined_at": "2026-01-01T00:00:00Z", "deaf": false, "mute": false, "flags": 0
+                    }]
+                }"#;
+                let guild = guild.replace("PERSON", &person("1", &image).to_string());
+                let guild = from_str(&guild.replace("IMAGE", &image.to_string())).unwrap();
+                let Event::GuildCreate(event) = received("GUILD_CREATE", guild) else {
+                    panic!("not a guild, with {image}")
+                };
+                assert_eq!((event.guild.roles.len(), event.guild.members.len()), (1, 1));
+            }
+        }
+
+        /// The bot's own: without this one it never knows that it is connected.
+        #[test]
+        fn a_bot_with_an_image_gets_to_know_who_it_is() {
+            for image in each() {
+                let mut me = person("1", &image);
+                me["bot"] = true.into();
+                let ready = json!({
+                    "v": 10, "user": me, "guilds": [], "session_id": "s", "shard": [0, 1],
+                    "resume_gateway_url": "wss://chat.example.com/gateway", "application": {"id": "1", "flags": 0}
+                });
+                assert!(matches!(received("READY", ready), Event::Ready(event) if event.ready.user.id == 1), "{image}");
+            }
+        }
+
+        #[test]
+        fn a_name_is_given_back_as_it_came() {
+            for image in each().into_iter().filter(|image| image.as_str().is_some_and(|name| name.len() <= 34)) {
+                let read: Message = from_value(message(person("7", &image), person("8", &image))).unwrap();
+                let avatar = read.author.avatar.unwrap();
+                assert_eq!(json!(avatar.to_string()), image);
+                assert_eq!(avatar.is_animated(), image.as_str().unwrap().starts_with("a_"));
+            }
+        }
+    }
 }
