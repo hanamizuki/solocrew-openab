@@ -145,7 +145,7 @@ pub trait DispatchTarget: Send + Sync + 'static {
     /// Keeps the thread's stored workspace, which the rolled-back turn did not create.
     async fn discard_session(&self, session_key: &str);
 
-    /// fork: the titles the session's agent gives it; `None` where they aren't used.
+    /// fork: the titles the session's agent gives it.
     async fn titles(&self, _session_key: &str) -> Option<crate::thread_title::Titles> {
         None
     }

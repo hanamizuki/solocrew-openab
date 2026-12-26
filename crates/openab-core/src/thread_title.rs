@@ -3,7 +3,7 @@
 //! called it.
 
 use crate::adapter::{ChannelRef, ChatAdapter};
-use crate::format::{shorten_at_word, without_ids_and_links};
+use crate::format::{is_cjk, shorten_at_word, without_ids_and_links};
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -14,12 +14,6 @@ pub struct Titles {
     pub session: String,
     /// The last title of each session of the agent's process, by its ID: Codex titles its subagents' too.
     pub given: watch::Receiver<HashMap<String, String>>,
-}
-
-/// Whether the titles of an agent (`agentInfo.name`) are used. An agent is added once it was seen to title a
-/// conversation in the language it is held in; codex-acp 2.13.0 did, in Chinese, Japanese and English.
-pub(crate) fn are_used(agent_name: &str) -> bool {
-    agent_name.contains("codex-acp")
 }
 
 /// Name `thread`, opened as `opened_as` for `prompt`, after the first of `titles` that will do. Ends with the agent's
@@ -78,10 +72,58 @@ fn usable(title: &str, opened_as: &str, prompt: &str, senders: &[String]) -> Opt
     let is_cut = title.ends_with("...") || title.ends_with('…');
     let as_long = start(&title).chars().count() >= start(opened_as).chars().count();
     let repeats = (is_cut || as_long) && prompt.to_lowercase().starts_with(&start(&title));
-    if !title.contains(char::is_alphanumeric) || repeats || tells_of_sender(&title, &prompt, senders) {
+    if !title.contains(char::is_alphanumeric) || repeats || !same_language(&title, &prompt) || tells_of_sender(&title, &prompt, senders) {
         return None;
     }
     Some(shorten_at_word(&title, 60))
+}
+
+/// Whether `title` is written as `prompt` is: an agent asked in Chinese may still make up an English title. By the
+/// letters alone, so it can't tell English from French. Anything goes for a prompt of a word or two, or code alone.
+fn same_language(title: &str, prompt: &str) -> bool {
+    static CODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"```.*?(?:```|$)|`[^`]*`").unwrap());
+    let count = |text: &str, is: fn(char) -> bool| text.chars().filter(|c| is(*c)).count();
+    let words = CODE_RE.replace_all(prompt, " ");
+    let (han, kana, hangul) = (count(&words, is_han), count(&words, is_kana), count(&words, is_hangul));
+    // A URL, a path or a name in code is no word.
+    let latin = words
+        .split(|c: char| c.is_whitespace() || is_cjk(c) || is_hangul(c))
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|word| !word.is_empty() && word.chars().all(|c| c.is_alphabetic() || "'’-".contains(c)))
+        .count();
+    let asian = han + kana + hangul;
+    if asian + latin < 3 {
+        return true;
+    }
+    if asian * 2 < latin {
+        // English, which may well have a few characters in it that it is about.
+        return title.contains(|c: char| c.is_alphabetic() && !is_asian(c))
+            && title.chars().all(|c| !is_asian(c) || prompt.contains(c));
+    }
+    if hangul > han + kana {
+        title.contains(is_hangul)
+    } else if kana * 5 >= asian {
+        title.contains(is_kana)
+    } else {
+        title.contains(is_han) && title.chars().all(|c| !(is_kana(c) || is_hangul(c)) || prompt.contains(c))
+    }
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// Without the marks both kinds share with Chinese text, `・` among them.
+fn is_kana(c: char) -> bool {
+    matches!(c, '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}' | '\u{FF66}'..='\u{FF9D}')
+}
+
+fn is_hangul(c: char) -> bool {
+    matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7A3}')
+}
+
+fn is_asian(c: char) -> bool {
+    is_han(c) || is_kana(c) || is_hangul(c)
 }
 
 /// One line without Markdown or quotes around it.
@@ -127,9 +169,8 @@ fn tells_of_sender(title: &str, prompt: &str, senders: &[String]) -> bool {
 
 /// What somebody may be called by: each word of a name, and a Chinese one without the family name.
 fn parts_of_name(name: &str) -> impl Iterator<Item = &str> {
-    let is_han = |c: char| matches!(c, '\u{4E00}'..='\u{9FFF}');
     name.split(|c: char| !c.is_alphanumeric())
-        .flat_map(move |word| {
+        .flat_map(|word| {
             let given = word.chars().next().filter(|_| word.chars().all(is_han)).map(|first| &word[first.len_utf8()..]);
             [Some(word), given]
         })
@@ -209,23 +250,55 @@ mod tests {
             "小明的週末活動",
             "1300000000000000202 週末活動",
             "週末活動 130000000",
-            "Handling sender_id and weekend plans",
-            "OpenAB weekend plans",
+            "處理 sender_id 與週末活動",
+            "OpenAB 週末活動",
         ] {
             assert_eq!(title(given, prompt), None, "{given}");
         }
         // Part of another word, or what the message itself is about.
-        assert!(title("Family weekend plans", prompt).is_some());
-        assert!(title("Dreamy weekend plans", prompt).is_some());
+        assert!(title("Family 週末活動", prompt).is_some());
+        assert!(title("Dreamy 週末活動", prompt).is_some());
         assert!(title("Discord 機器人設定", "怎麼設定 discord 的機器人？").is_some());
         assert!(title("What sender_id means", "Explain sender_id to me").is_some());
-        assert!(title("20261227 weekend plans", prompt).is_some());
+        assert!(title("20261227 週末活動", prompt).is_some());
         // A mention is no name, even one the message has.
         assert_eq!(title("Telling <@1300000000000000999> the plans", "tell <@1300000000000000999>").unwrap(), "Telling the plans");
         let you = SENDER.replace('}', r#","in_reply_to_user":"you"}"#);
-        assert!(usable("What you need", "x", prompt, &[you]).is_some());
+        assert!(usable("What you need", "x", "hi", &[you]).is_some());
         // JSON that can't be read can't be checked for.
-        assert_eq!(usable("Weekend plans", "x", prompt, &["{".into()]), None);
+        assert_eq!(usable("週末活動", "x", prompt, &["{".into()]), None);
+    }
+
+    #[test]
+    fn a_title_is_in_the_language_of_the_message() {
+        for (prompt, given, is_used) in [
+            ("幫我想三個週末活動", "三個週末活動點子", true),
+            ("幫我想三個週末活動", "Three Weekend Activity Ideas", false),
+            ("幫我看 README 怎麼寫", "README 寫法", true),
+            ("幫我看 README 怎麼寫", "README Writing Help", false),
+            // More English words than Chinese ones, in a Chinese sentence.
+            ("把 login page button color 改掉", "Change login button color", false),
+            ("幫我想三個週末活動", "週末のアイデア", false),
+            ("冷蔵庫の卵で作れる料理を教えて", "卵の簡単レシピ", true),
+            ("冷蔵庫の卵で作れる料理を教えて", "Easy Egg Recipes", false),
+            ("冷蔵庫の卵で作れる料理を教えて", "雞蛋料理", false),
+            ("주말에 할 만한 활동을 추천해 줘", "주말 활동 추천", true),
+            ("주말에 할 만한 활동을 추천해 줘", "Weekend Activity Ideas", false),
+            ("Suggest three things to do this weekend", "Weekend activity ideas", true),
+            ("Suggest three things to do this weekend", "週末活動建議", false),
+            // What an English message is about.
+            ("How do I say 你好 in a formal letter", "Saying 你好 formally", true),
+            ("How do I say 你好 in a formal letter", "正式信件問候", false),
+            // Too short to tell, a URL or code alone.
+            ("hi", "打招呼", true),
+            ("修 bug", "Bug fix", true),
+            ("https://example.com/some/long/path", "範例網站", true),
+            ("```\nlet weekend plans are = one two three;\n```", "變數宣告", true),
+            // Code doesn't count for the sentence around it.
+            ("這段是什麼 `let a = b and c or d in e if f else g`", "Explaining the code", false),
+        ] {
+            assert_eq!(title(given, prompt).is_some(), is_used, "{prompt} -> {given}");
+        }
     }
 
     /// A server with one channel and a thread in it.
@@ -313,25 +386,32 @@ mod tests {
         assert!(renames("hi", "juno", false, &[]).await.is_empty());
     }
 
-    /// The first message of a thread, through the dispatcher and a CLI that gives its title once it has answered.
+    /// The first message of a thread ("幫我想三個週末活動"), through the dispatcher and a CLI that says who it is with
+    /// `hello`, and sends the lines of `turn`: `S` is for its session, `END` for the end of the answer, a number waits.
     /// Returns what the thread was renamed to.
-    async fn first_turn(agent: &str, opened_as: Option<&str>, prompt: &str) -> Vec<String> {
+    async fn first_turn(hello: &str, turn: &str, opened_as: Option<&str>, before: &str) -> Vec<String> {
         const CLI: &str = r#"while IFS= read -r l; do
 id=$(printf '%s' "$l" | sed 's/.*"id":\([0-9]*\).*/\1/')
 case "$l" in
-*'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"agentInfo":{"name":"AGENT"},"agentCapabilities":{}}}';;
+*'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":'"$id"',"result":{HELLO"agentCapabilities":{}}}';;
 *'"method":"session/new"'*) echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"s-1"}}';;
 *'"method":"session/prompt"'*)
-  echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}'
-  echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn"}}'
-  sleep 0.5
-  echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"session_info_update","title":"Weekend plans"}}}';;
+TURN;;
 esac
 done"#;
+        let turn: Vec<_> = turn
+            .lines()
+            .map(|line| match line.trim() {
+                "END" => r#"echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn"}}'"#.to_string(),
+                line if line.starts_with('{') => format!("echo '{}'", line.replace("\"S\"", "\"s-1\"")),
+                wait => format!("sleep {wait}"),
+            })
+            .collect();
+        let cli = CLI.replace("HELLO", hello).replace("TURN", &turn.join("\n"));
         let dir = tempfile::tempdir().unwrap();
         let agent = crate::config::AgentConfig {
             command: "sh".into(),
-            args: vec!["-c".into(), CLI.replace("AGENT", agent)],
+            args: vec!["-c".into(), cli],
             working_dir: "/tmp".into(),
             ..Default::default()
         };
@@ -352,7 +432,7 @@ done"#;
             crate::dispatch::BatchGrouping::Thread,
             std::time::Duration::from_secs(60),
         );
-        let server = Arc::new(Server { thread: "hi", channel: "juno", refuses: false, renames: Mutex::default() });
+        let server = Arc::new(Server { thread: "幫我想三個週末活動", channel: "juno", refuses: false, renames: Mutex::default() });
         let place = ChannelRef {
             platform: "discord".into(),
             channel_id: "3".into(),
@@ -363,7 +443,7 @@ done"#;
         let message = crate::dispatch::BufferedMessage {
             sender_json: SENDER.into(),
             sender_name: "amy".into(),
-            prompt: prompt.into(),
+            prompt: format!("{before}幫我想三個週末活動"),
             extra_blocks: vec![],
             trigger_msg: MessageRef { channel: place.clone(), message_id: "3".into() },
             arrived_at: std::time::Instant::now(),
@@ -381,20 +461,53 @@ done"#;
         renames
     }
 
+    const ANSWER: &str = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"S","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}"#;
+
+    fn title_line(title: &str) -> String {
+        let update = serde_json::json!({"sessionUpdate": "session_info_update", "title": title});
+        let line = serde_json::json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "S", "update": update}});
+        line.to_string()
+    }
+
+    /// As agy 1.6.4 names itself (seen signed out), and as its log line `Sending session_info_update for session %s:
+    /// title=%q` and ACP's schema have it; not recorded from a real title. It may come once the answer is over.
     #[tokio::test]
-    async fn a_title_that_comes_after_the_answer_names_the_thread() {
-        let codex = "@agentclientprotocol/codex-acp";
-        let (named, others, unknown, own) = tokio::join!(
-            first_turn(codex, Some("hi"), "hi"),
+    async fn antigravitys_title_names_the_thread_after_the_answer() {
+        let hello = r#""agentInfo":{"name":"Antigravity ACP Server","version":"1.6.4"},"#;
+        let turn = |title: &str| format!("{ANSWER}\nEND\n0.5\n{}", title_line(title));
+        let opened_as = Some("幫我想三個週末活動");
+        let (named, english, others, own) = (turn("三個週末活動點子"), turn("Three Weekend Ideas"), turn("別的"), turn("點子"));
+        let (named, english, others, own) = tokio::join!(
+            first_turn(hello, &named, opened_as, ""),
+            first_turn(hello, &english, opened_as, ""),
             // A thread the bot didn't open.
-            first_turn(codex, None, "hi"),
-            // An agent whose titles aren't used.
-            first_turn("mock", Some("hi"), "hi"),
+            first_turn(hello, &others, None, ""),
             // The owner's own title, over the agent's.
-            first_turn(codex, Some("hi"), "[[title:Mine]]\nhi"),
+            first_turn(hello, &own, opened_as, "[[title:Mine]]\n"),
         );
-        assert_eq!(named, ["Weekend plans"]);
-        assert!(others.is_empty() && unknown.is_empty());
+        assert_eq!(named, ["三個週末活動點子"]);
+        assert!(english.is_empty() && others.is_empty());
         assert_eq!(own, ["Mine"]);
+    }
+
+    /// As Grok 1.0.50 sent it with a stand-in model: no `agentInfo`, each title a second time as a notification of its
+    /// own, and all it was sent for a title until it has one, which starts with the sender's data here.
+    #[tokio::test]
+    async fn groks_title_names_the_thread_before_the_answer() {
+        let own = |title: &str| {
+            let update = serde_json::json!({"sessionUpdate": "session_summary_generated", "session_summary": title});
+            let line = serde_json::json!({"jsonrpc": "2.0", "method": "_x.ai/session_notification", "params": {"sessionId": "S", "update": update}});
+            format!("{line}\n{}", title_line(title))
+        };
+        let turn = |title: &str| {
+            let cut = "<sender_context> {\"schema\":\"openab.sender.v1\",\"sender_id\":\"13000";
+            format!("{}\n0.2\n{}\n{ANSWER}\nEND", own(cut), own(title))
+        };
+        let opened_as = Some("幫我想三個週末活動");
+        let (named, english) = (turn("三個週末活動點子"), turn("Three Weekend Ideas"));
+        let (named, english) =
+            tokio::join!(first_turn("", &named, opened_as, ""), first_turn("", &english, opened_as, ""));
+        assert_eq!(named, ["三個週末活動點子"]);
+        assert!(english.is_empty());
     }
 }

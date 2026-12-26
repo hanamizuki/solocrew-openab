@@ -951,11 +951,10 @@ impl AcpConnection {
         rx
     }
 
-    /// fork: the titles this agent gives its session, from now on; `None` for an agent whose titles aren't used.
+    /// fork: the titles the agent gives its session, from now on.
     pub(crate) fn titles(&self) -> Option<crate::thread_title::Titles> {
         let session = self.acp_session_id.clone()?;
-        crate::thread_title::are_used(&self.agent_name)
-            .then(|| crate::thread_title::Titles { session, given: self.titles.clone() })
+        Some(crate::thread_title::Titles { session, given: self.titles.clone() })
     }
 
     /// Call after prompt streaming is done to clean up subscriber.

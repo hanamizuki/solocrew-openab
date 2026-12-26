@@ -257,12 +257,13 @@ pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn is_cjk(c: char) -> bool {
+pub(crate) fn is_cjk(c: char) -> bool {
     matches!(c, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}' | '\u{20000}'..='\u{3FFFF}')
 }
 
 /// The start of `line`, `max` characters at most and "..." where some is left out, never cut inside a word or a URL
-/// (one is its host then). Chinese and Japanese put no spaces between words, so there it ends with a clause if it can.
+/// (one is its host then). Chinese and Japanese put no spaces between words, so there it ends at punctuation or
+/// a space if it can.
 /// shortcut: a Chinese clause longer than `max` may be cut inside a word, telling words apart takes a dictionary.
 pub(crate) fn shorten_at_word(line: &str, max: usize) -> String {
     use std::sync::LazyLock;
@@ -278,7 +279,7 @@ pub(crate) fn shorten_at_word(line: &str, max: usize) -> String {
     if chars.len() <= max {
         return line.into_owned();
     }
-    let ends_clause = |i: &usize| "，。！？；".contains(chars[i - 1]);
+    let at_pause = |i: &usize| "，。！？；：、 ".contains(chars[i - 1]) || chars[*i] == ' ';
     let between_words = |i: &usize| {
         let (before, after) = (chars[i - 1], chars[*i]);
         if before == ' ' || after == ' ' {
@@ -295,7 +296,7 @@ pub(crate) fn shorten_at_word(line: &str, max: usize) -> String {
     // Not so early that a greeting is all that is left, or the one word before a long path, which is cut at a part.
     let end = (max / 2..=max)
         .rev()
-        .find(ends_clause)
+        .find(at_pause)
         .or_else(|| (8..=max).rev().find(between_words))
         .or_else(|| (8..=max).rev().find(|i| "/_-.".contains(chars[i - 1])))
         .unwrap_or(max);
