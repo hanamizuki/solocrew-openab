@@ -27,6 +27,7 @@ pub mod remind;
 pub mod secrets;
 pub mod setup;
 pub mod stt;
+pub(crate) mod thread_title;
 pub mod timestamp;
 pub mod trust;
 pub mod workflow_tail;

@@ -228,21 +228,87 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
     chunks
 }
 
-/// Shorten a prompt into a thread title: collapse GitHub URLs and cap at 40 chars.
+/// Shorten a prompt into a thread title: one line without who is mentioned, GitHub URLs collapsed, 40 chars at most.
 pub fn shorten_thread_name(prompt: &str) -> String {
     use std::sync::LazyLock;
     static GH_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"https?://github\.com/([^/]+/[^/]+)/(issues|pull)/(\d+)").unwrap()
     });
-    // Strip @(role) and @(user) placeholders left by resolve_mentions()
-    let cleaned = prompt.replace("@(role)", "").replace("@(user)", "");
-    let shortened = GH_RE.replace_all(cleaned.trim(), "$1#$3");
-    let name: String = shortened.chars().take(40).collect();
-    if name.len() < shortened.len() {
-        format!("{name}...")
-    } else {
-        name
+    let cleaned = without_ids_and_links(&GH_RE.replace_all(prompt, "$1#$3"));
+    if cleaned.is_empty() {
+        // Nothing but mentions, or a picture alone: a thread can't be opened without a name.
+        return "New conversation".to_string();
     }
+    shorten_at_word(&cleaned, 40)
+}
+
+/// One line without mentions of people, roles and channels and custom emoji, which are IDs here, without the @(role)
+/// and @(user) that resolve_mentions() leaves, and with a Markdown link's words alone.
+pub(crate) fn without_ids_and_links(text: &str) -> String {
+    use std::sync::LazyLock;
+    static MENTION_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\s*(?:<(?:@[!&]?|#|a?:\w+:)\d+>|@\((?:role|user)\))").unwrap());
+    static LINK_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"!?\[([^\]]+)\]\([^)]*\)|<(https?://[^>\s]+)>").unwrap());
+    one_line(&LINK_RE.replace_all(&MENTION_RE.replace_all(text, ""), "$1$2"))
+}
+
+pub(crate) fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(crate) fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// The start of `line`, `max` characters at most and "..." where some is left out, never cut inside a word or a URL
+/// (one is its host then). Chinese and Japanese put no spaces between words, so there it ends at punctuation or
+/// a space if it can.
+/// shortcut: a Chinese clause longer than `max` may be cut inside a word, telling words apart takes a dictionary.
+pub(crate) fn shorten_at_word(line: &str, max: usize) -> String {
+    use std::sync::LazyLock;
+    static URL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        let other = r"\s)>\x{2E80}-\x{9FFF}\x{FF00}-\x{FFEF}";
+        regex::Regex::new(&format!("https?://([^/?#{other}]+)[^{other}]*")).unwrap()
+    });
+    if line.chars().count() <= max {
+        return line.to_string();
+    }
+    let line = URL_RE.replace_all(line, "$1");
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= max {
+        return line.into_owned();
+    }
+    // Not in 14：30, nor after a comma in English, where a space further on is as good.
+    let at_mark = |i: &usize| {
+        "，。！？；、".contains(chars[i - 1])
+            || (chars[i - 1] == '：' || (",?!;:".contains(chars[i - 1]) && is_cjk(chars[i - 2])))
+                && !chars[*i].is_ascii_alphanumeric()
+    };
+    let at_space = |i: &usize| chars[i - 1] == ' ' || chars[*i] == ' ';
+    let between_words = |i: &usize| {
+        let (before, after) = (chars[i - 1], chars[*i]);
+        if before == ' ' || after == ' ' {
+            return true;
+        }
+        let katakana = |c| matches!(c, '\u{30A0}'..='\u{30FF}');
+        (is_cjk(before) || is_cjk(after))
+            && !(katakana(before) && katakana(after))
+            // Hiragana ends the word before it.
+            && !matches!(after, '\u{3040}'..='\u{309F}')
+            && !"，。！？；：、」』）】》〉".contains(after)
+            && !"「『（【《〈".contains(before)
+    };
+    // Not so early that a greeting is all that is left, or the one word before a long path, which is cut at a part.
+    let end = (max / 2..=max)
+        .rev()
+        .find(at_mark)
+        .or_else(|| (max / 2..=max).rev().find(at_space))
+        .or_else(|| (8..=max).rev().find(between_words))
+        .or_else(|| (8..=max).rev().find(|i| "/_-.".contains(chars[i - 1])))
+        .unwrap_or(max);
+    let start: String = chars[..end].iter().collect();
+    format!("{}...", start.trim_end_matches([' ', ',', ';', ':', '，', '。', '；', '：', '、']))
 }
 
 /// Truncate a string to at most `limit` Unicode characters, keeping the tail
@@ -258,6 +324,78 @@ pub fn truncate_chars_tail(s: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_is_named_after_its_first_message() {
+        for (prompt, name) in [
+            ("Fix the login page", "Fix the login page"),
+            ("<@123> 幫我看一下\n\n這個", "幫我看一下 這個"),
+            ("ask <@!123>, @(role) and <#45> about it", "ask, and about it"),
+            ("see https://github.com/juno/hazel/pull/12", "see juno/hazel#12"),
+            // Nothing but a mention, or a picture, still has to open a thread.
+            ("<@123>", "New conversation"),
+            ("", "New conversation"),
+            ("看 [這篇](https://example.com/a) 和 <https://example.com/b>", "看 這篇 和 https://example.com/b"),
+            // Not a greeting alone.
+            (
+                "你好，請問一下，這個關於室內植物照顧方式的長篇文章要怎麼整理才能直接貼到我們的網站上面給大家看",
+                "你好，請問一下，這個關於室內植物照顧方式的長篇文章要怎麼整理才能直接貼到我們的網...",
+            ),
+            (
+                "Fix crates/openab-core/src/acp/connection_manager_with_long_name.rs please",
+                "Fix crates/openab-core/src/acp/...",
+            ),
+            // At a space, never inside a word.
+            ("Compare the quarterly newsletter numbers with last year", "Compare the quarterly newsletter numbers..."),
+            // At the end of a clause.
+            (
+                "這禮拜的電子報開信率掉了一半，可能是什麼原因？我想先知道是標題的問題還是寄送時間的問題",
+                "這禮拜的電子報開信率掉了一半，可能是什麼原因？...",
+            ),
+            // No clause: around an English word, not in it.
+            (
+                "請幫我把這份關於室內植物照顧方式的長篇文章整理成可以直接貼到網站上的 newsletter 格式",
+                "請幫我把這份關於室內植物照顧方式的長篇文章整理成可以直接貼到網站上的...",
+            ),
+            // At a mark before a space further on, else at the space.
+            (
+                "這禮拜的電子報開信率掉了一半，可能是什麼原因？我先前有想過是不是因為我們 newsletter 的標題太長了",
+                "這禮拜的電子報開信率掉了一半，可能是什麼原因？...",
+            ),
+            (
+                "這禮拜的電子報開信率掉了一半,可能是什麼原因?我先前有想過是不是因為我們 newsletter 的標題太長了",
+                "這禮拜的電子報開信率掉了一半,可能是什麼原因?...",
+            ),
+            (
+                "請幫我把這份關於室內植物照顧方式的長篇文章整理成 HTML 格式再直接貼到我們的網站上面給大家看看",
+                "請幫我把這份關於室內植物照顧方式的長篇文章整理成 HTML...",
+            ),
+            (
+                "請把室內植物照顧方式的長篇文章還有澆水時間表、施肥時間表跟換盆時間表都整理成一份給大家看",
+                "請把室內植物照顧方式的長篇文章還有澆水時間表...",
+            ),
+            // Not inside a time.
+            (
+                "請幫我通知所有人這禮拜原本要在早上舉行的讀書會時間已經改到下午的14：30才開始麻煩大家了",
+                "請幫我通知所有人這禮拜原本要在早上舉行的讀書會時間已經改到下午的14：30才開始...",
+            ),
+            // A verb keeps its ending, a katakana word stays whole.
+            (
+                "冷蔵庫にある卵とトマトとほうれん草を使って子どもと一緒に作れる簡単なスパゲッティの作り方を教えて",
+                "冷蔵庫にある卵とトマトとほうれん草を使って子どもと一緒に作れる簡単な...",
+            ),
+            // A URL that doesn't fit is its host, also right before Chinese.
+            (
+                "Summarise https://example.com/a/very/long/path?with=query&and=more please",
+                "Summarise example.com please",
+            ),
+            ("看https://example.com/a/very/long/path/of/a/page這篇寫了什麼", "看example.com這篇寫了什麼"),
+        ] {
+            assert_eq!(shorten_thread_name(prompt), name);
+        }
+        // One word longer than a name is all that is cut in the middle.
+        assert_eq!(shorten_thread_name(&"a".repeat(50)), format!("{}...", "a".repeat(40)));
+    }
 
     #[test]
     fn a_fence_opened_at_the_end_of_a_part_leaves_room_to_close_it() {

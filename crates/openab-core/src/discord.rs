@@ -579,6 +579,11 @@ impl ChatAdapter for DiscordAdapter {
             .await?;
         Ok(())
     }
+
+    async fn channel_name(&self, channel_id: &str) -> anyhow::Result<Option<String>> {
+        let channel = self.http.get_channel(ChannelId::new(channel_id.parse()?)).await?;
+        Ok(channel.guild().map(|c| c.name))
+    }
 }
 
 // --- Thread membership, for `member_thread_channels` ---
@@ -1823,8 +1828,8 @@ impl EventHandler for Handler {
             "processing"
         );
 
-        let thread_channel = if route == Route::InPlace {
-            in_place_channel(msg.channel_id, thread_parent_id.clone())
+        let (thread_channel, opened_as) = if route == Route::InPlace {
+            (in_place_channel(msg.channel_id, thread_parent_id.clone()), None)
         } else {
             match get_or_create_thread(&ctx, &adapter, &msg, &prompt).await {
                 Ok(ch) => ch,
@@ -1931,6 +1936,7 @@ impl EventHandler for Handler {
                 recipient: from_bot.then(|| (sender_id, String::new())),
                 is_request: from_bot || by_list,
                 may_go_unanswered,
+                opened_as,
             };
             if let Err(e) = dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -2198,6 +2204,7 @@ impl EventHandler for Handler {
                 recipient: None,
                 is_request: false,
                 may_go_unanswered: false,
+                opened_as: None,
             };
 
             if let Err(e) = dispatcher
@@ -4072,23 +4079,24 @@ fn sanitize_filename_component(input: &str) -> String {
     }
 }
 
+/// fork: with the name of the thread, where this opened one whose name the agent's title may take the place of.
 async fn get_or_create_thread(
     ctx: &Context,
     adapter: &Arc<dyn ChatAdapter>,
     msg: &Message,
     prompt: &str,
-) -> anyhow::Result<ChannelRef> {
+) -> anyhow::Result<(ChannelRef, Option<String>)> {
     let channel = msg.channel_id.to_channel(&ctx.http).await?;
     if let serenity::model::channel::Channel::Guild(ref gc) = channel {
         // Already in a thread — reuse it. Uses thread_metadata (see detect_thread()).
         if gc.thread_metadata.is_some() {
-            return Ok(ChannelRef {
+            return Ok((ChannelRef {
                 platform: "discord".into(),
                 channel_id: msg.channel_id.get().to_string(),
                 thread_id: None,
                 parent_id: None,
                 origin_event_id: None,
-            });
+            }, None));
         }
     }
 
@@ -4105,7 +4113,8 @@ async fn get_or_create_thread(
         .create_thread(&parent, &trigger_ref, &thread_name)
         .await
     {
-        Ok(ch) => Ok(ch),
+        // On a server given by `base_url` alone, so nothing changes on Discord.
+        Ok(ch) => Ok((ch, ctx.http.proxy.is_some().then_some(thread_name))),
         Err(e) if is_thread_already_exists_error(&e) => {
             // Another bot won the race from the same trigger message. Discord
             // only allows one thread per message, so refetch the message and
@@ -4127,13 +4136,13 @@ async fn get_or_create_thread(
                 thread_id = %existing.id,
                 "joining thread created by sibling bot from same trigger message"
             );
-            Ok(ChannelRef {
+            Ok((ChannelRef {
                 platform: "discord".into(),
                 channel_id: existing.id.to_string(),
                 thread_id: None,
                 parent_id: Some(msg.channel_id.get().to_string()),
                 origin_event_id: None,
-            })
+            }, None))
         }
         Err(e) => Err(e),
     }
@@ -4759,6 +4768,29 @@ mod tests {
         assert_eq!((&next["state"], &next["doing"]), (&"working".into(), &"running".into()));
         assert!((8..60).contains(&next["seconds"].as_u64().unwrap()), "{next}");
         drop(guard);
+    }
+
+    /// fork: a thread's name is asked of the server, not taken from what the bot remembers.
+    #[tokio::test]
+    async fn a_threads_name_is_what_the_server_says() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        // No proxy from the environment, which reqwest uses for 127.0.0.1 too.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http = HttpBuilder::new("fake-test-token").client(client).proxy(origin).ratelimiter_disabled(true).build();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let body = r#"{"id":"3","type":11,"guild_id":"1","parent_id":"2","name":"Ben's plans","owner_id":"9","thread_metadata":{"archived":false,"auto_archive_duration":1440,"archive_timestamp":"2026-01-01T00:00:00Z","locked":false}}"#;
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+            sock.write_all((head + body).as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).lines().next().unwrap().to_string()
+        });
+        let adapter = super::DiscordAdapter::new(Arc::new(http));
+        assert_eq!(adapter.channel_name("3").await.unwrap().as_deref(), Some("Ben's plans"));
+        assert_eq!(server.await.unwrap(), "GET /api/v10/channels/3 HTTP/1.1");
     }
 
     /// fork: with none named it works everywhere; with some, not where the server isn't known either.

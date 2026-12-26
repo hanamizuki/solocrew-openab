@@ -60,6 +60,8 @@ pub struct BufferedMessage {
     pub is_request: bool,
     /// fork: the agent was told that this may be for another bot, and how to leave it unanswered then (`NO_REPLY`).
     pub may_go_unanswered: bool,
+    /// fork: the name of the thread the bot opened for this message; `None` where it opened none, or its name stays.
+    pub opened_as: Option<String>,
 }
 
 /// How `thread_key` is built for the dispatcher's per-thread map.
@@ -143,6 +145,11 @@ pub trait DispatchTarget: Send + Sync + 'static {
     /// Keeps the thread's stored workspace, which the rolled-back turn did not create.
     async fn discard_session(&self, session_key: &str);
 
+    /// fork: the titles the session's agent gives it.
+    async fn titles(&self, _session_key: &str) -> Option<crate::thread_title::Titles> {
+        None
+    }
+
     /// Drive one ACP turn with the pre-packed `content_blocks`.
     #[allow(clippy::too_many_arguments)]
     async fn stream_prompt_blocks(
@@ -178,6 +185,11 @@ impl DispatchTarget for AdapterRouter {
 
     async fn discard_session(&self, session_key: &str) {
         let _ = self.pool().discard_session(session_key).await;
+    }
+
+    async fn titles(&self, session_key: &str) -> Option<crate::thread_title::Titles> {
+        let titles = self.pool().with_connection(session_key, |conn| Box::pin(async move { Ok(conn.titles()) }));
+        titles.await.ok().flatten()
     }
 
     async fn stream_prompt_blocks(
@@ -723,6 +735,9 @@ async fn dispatch_batch(
         }
     };
 
+    // fork: taken here, as the owner's own `[[title:…]]` comes before the agent's.
+    let mut opened_as = batch.first_mut().and_then(|m| m.opened_as.take());
+
     // Only apply directives if this is genuinely the first message (fresh session).
     if created_now {
         if let Some(pr) = parse_result {
@@ -755,12 +770,27 @@ async fn dispatch_batch(
                 // Apply title on success path.
                 if let Some(ref title) = title_to_apply {
                     if !title.is_empty() {
+                        opened_as = None;
                         if let Err(e) = adapter.rename_thread(&dispatch_channel, title).await {
                             warn!(session_key, error = %e, "failed to apply title directive");
                         }
                     }
                 }
             }
+        }
+    }
+
+    // fork: on its own, so that nothing about the title can hold up the answer or fail it.
+    if let Some(opened_as) = opened_as {
+        if let Some(titles) = target.titles(&session_key).await {
+            tokio::spawn(crate::thread_title::name_after(
+                titles,
+                adapter.clone(),
+                dispatch_channel.clone(),
+                opened_as,
+                batch.iter().flat_map(said).collect::<Vec<_>>().join("\n"),
+                batch.iter().map(|m| m.sender_json.clone()).collect(),
+            ));
         }
     }
 
@@ -839,6 +869,15 @@ async fn dispatch_batch(
         senders             = ?senders,
         "batch dispatched",
     );
+}
+
+/// fork: what was typed in a message, and what was said in its voice messages.
+fn said(msg: &BufferedMessage) -> Vec<&str> {
+    let voice = msg.extra_blocks.iter().filter_map(|block| match block {
+        ContentBlock::Text { text } => text.strip_prefix("[Voice message transcript]:"),
+        _ => None,
+    });
+    std::iter::once(msg.prompt.as_str()).chain(voice).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1544,6 +1583,7 @@ mod tests {
             recipient: None,
             is_request: false,
             may_go_unanswered: false,
+            opened_as: None,
         }
     }
 
@@ -1589,6 +1629,14 @@ mod tests {
             dispatch_batch("k", &make_channel("T"), &target, &adapter, vec![msg], false).await;
             assert_eq!(mock.calls()[0].words, words);
         }
+    }
+
+    /// fork: a voice message has its words beside the prompt.
+    #[test]
+    fn what_was_said_counts_as_typed() {
+        let text = |text: &str| ContentBlock::Text { text: text.into() };
+        let blocks = vec![text("[Voice message transcript]: 幫我想活動"), text("[File: a.txt]\nnotes")];
+        assert_eq!(said(&BufferedMessage { extra_blocks: blocks, ..make_msg("hi", 1) }), ["hi", " 幫我想活動"]);
     }
 
     /// fork: only a message the agent was told so of may go unanswered, whatever its words are.

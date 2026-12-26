@@ -469,6 +469,11 @@ pub trait ChatAdapter: Send + Sync + 'static {
         Ok(())
     }
 
+    /// fork: what a channel or thread is called now. Default: unknown.
+    async fn channel_name(&self, _channel_id: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Delete a message. Used to remove streaming placeholders when reply_to is set.
     /// Default: edits to zero-width space (fallback for platforms without delete support).
     async fn delete_message(&self, msg: &MessageRef) -> Result<()> {

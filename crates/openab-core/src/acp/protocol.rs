@@ -454,6 +454,20 @@ pub fn classify_workflow_signal(
     }
 }
 
+/// fork: the title an agent gave a session (`session_info_update`), and the session's ID.
+pub(crate) fn session_title(msg: &JsonRpcMessage) -> Option<(String, String)> {
+    if msg.id.is_some() || msg.method.as_deref() != Some("session/update") {
+        return None;
+    }
+    let params = msg.params.as_ref()?;
+    let update = params.get("update")?;
+    if update.get("sessionUpdate")?.as_str()? != "session_info_update" {
+        return None;
+    }
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
+    Some((text(params.get("sessionId"))?, text(update.get("title"))?))
+}
+
 pub fn classify_notification(msg: &JsonRpcMessage) -> Option<AcpEvent> {
     let params = msg.params.as_ref()?;
     let update = params.get("update")?;
