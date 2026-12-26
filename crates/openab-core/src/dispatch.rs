@@ -736,7 +736,7 @@ async fn dispatch_batch(
     };
 
     // fork: taken here, as the owner's own `[[title:…]]` comes before the agent's.
-    let mut opened_as = batch.first_mut().and_then(|m| m.opened_as.take()).filter(|_| created_now);
+    let mut opened_as = batch.first_mut().and_then(|m| m.opened_as.take());
 
     // Only apply directives if this is genuinely the first message (fresh session).
     if created_now {

@@ -201,8 +201,8 @@ pub struct AcpConnection {
     next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<JsonRpcMessage>>>>,
     notify_tx: Arc<Mutex<Option<NotifySink>>>,
-    /// fork: the last title the agent gave a session, and that session's ID.
-    titles: watch::Receiver<Option<(String, String)>>,
+    /// fork: the last title the agent gave each session of its process, by the session's ID.
+    titles: watch::Receiver<HashMap<String, String>>,
     pub acp_session_id: Option<String>,
     pub supports_load_session: bool,
     /// Agent name from `initialize` (`agentInfo.name`), e.g. "Kiro CLI Agent".
@@ -338,7 +338,7 @@ pub(crate) async fn run_reader_loop<R, W>(
     writer: Arc<Mutex<W>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<JsonRpcMessage>>>>,
     notify_tx: Arc<Mutex<Option<NotifySink>>>,
-    titles: watch::Sender<Option<(String, String)>>,
+    titles: watch::Sender<HashMap<String, String>>,
 ) where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -421,8 +421,10 @@ pub(crate) async fn run_reader_loop<R, W>(
         }
 
         // fork: kept apart from the turn's subscriber, which is gone when a title comes after the answer.
-        if let Some(title) = session_title(&msg) {
-            titles.send_replace(Some(title));
+        if let Some((session, title)) = session_title(&msg) {
+            titles.send_modify(|given| {
+                given.insert(session, title);
+            });
         }
 
         // Notification → forward to subscriber
@@ -587,7 +589,7 @@ impl AcpConnection {
             Arc::new(Mutex::new(HashMap::new()));
         let notify_tx: Arc<Mutex<Option<NotifySink>>> = Arc::new(Mutex::new(None));
 
-        let (titles_tx, titles) = watch::channel(None);
+        let (titles_tx, titles) = watch::channel(HashMap::new());
         let reader_handle = tokio::spawn(run_reader_loop(
             stdout,
             stdin.clone(),
@@ -1235,7 +1237,7 @@ mod reader_loop_tests {
             writer,
             pending.clone(),
             notify_tx.clone(),
-            watch::channel(None).0,
+            watch::channel(HashMap::new()).0,
         ));
 
         let stale = b"{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"stopReason\":\"ok\"}}\n";
@@ -1278,7 +1280,7 @@ mod reader_loop_tests {
             writer,
             pending.clone(),
             notify_tx.clone(),
-            watch::channel(None).0,
+            watch::channel(HashMap::new()).0,
         ));
 
         let payload = b"{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n";
@@ -1318,7 +1320,7 @@ mod reader_loop_tests {
             Arc::new(Mutex::new(agent_stdin_writer)),
             pending.clone(),
             notify_tx,
-            watch::channel(None).0,
+            watch::channel(HashMap::new()).0,
         ));
 
         let request = b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"agent/test\",\"params\":{}}\n";
@@ -1363,7 +1365,7 @@ mod reader_loop_tests {
             Arc::new(Mutex::new(agent_stdin_writer)),
             pending.clone(),
             notify_tx,
-            watch::channel(None).0,
+            watch::channel(HashMap::new()).0,
         ));
         let mut response_reader = BufReader::new(agent_stdin_reader);
 
@@ -1432,7 +1434,7 @@ mod reader_loop_tests {
             Arc::new(Mutex::new(agent_stdin_writer)),
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(None)),
-            watch::channel(None).0,
+            watch::channel(HashMap::new()).0,
         ));
         let request_id = (i64::MAX as u64) + 1;
         let request = format!(
@@ -1473,7 +1475,7 @@ mod reader_loop_tests {
             Arc::new(Mutex::new(agent_stdin_writer)),
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(None)),
-            watch::channel(None).0,
+            watch::channel(HashMap::new()).0,
         ));
         let mut response_reader = BufReader::new(agent_stdin_reader);
 
@@ -1714,7 +1716,7 @@ mod workflow_meta_tests {
             Arc::new(Mutex::new(agent_in_w)),
             pending,
             notify_tx,
-            watch::channel(None).0,
+            watch::channel(HashMap::new()).0,
         ));
         let req = json!({"jsonrpc": "2.0", "id": 9, "method": "session/request_permission",
             "params": {"sessionId": "step-session",

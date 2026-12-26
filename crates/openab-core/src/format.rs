@@ -234,16 +234,23 @@ pub fn shorten_thread_name(prompt: &str) -> String {
     static GH_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"https?://github\.com/([^/]+/[^/]+)/(issues|pull)/(\d+)").unwrap()
     });
-    // Mentions of people, roles and channels and custom emoji, which are IDs here, and the
-    // @(role) and @(user) placeholders left by resolve_mentions()
-    static MENTION_RE: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"\s*(?:<(?:@[!&]?|#|a?:\w+:)\d+>|@\((?:role|user)\))").unwrap());
-    let cleaned = one_line(&GH_RE.replace_all(&MENTION_RE.replace_all(prompt, ""), "$1#$3"));
+    let cleaned = without_ids_and_links(&GH_RE.replace_all(prompt, "$1#$3"));
     if cleaned.is_empty() {
-        // Nothing but mentions: a thread can't be opened without a name.
-        return prompt.trim().chars().take(40).collect();
+        // Nothing but mentions, or a picture alone: a thread can't be opened without a name.
+        return "New conversation".to_string();
     }
     shorten_at_word(&cleaned, 40)
+}
+
+/// One line without mentions of people, roles and channels and custom emoji, which are IDs here, without the @(role)
+/// and @(user) that resolve_mentions() leaves, and with a Markdown link's words alone.
+pub(crate) fn without_ids_and_links(text: &str) -> String {
+    use std::sync::LazyLock;
+    static MENTION_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\s*(?:<(?:@[!&]?|#|a?:\w+:)\d+>|@\((?:role|user)\))").unwrap());
+    static LINK_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"!?\[([^\]]+)\]\([^)]*\)|<(https?://[^>\s]+)>").unwrap());
+    one_line(&LINK_RE.replace_all(&MENTION_RE.replace_all(text, ""), "$1$2"))
 }
 
 pub(crate) fn one_line(text: &str) -> String {
@@ -260,7 +267,7 @@ fn is_cjk(c: char) -> bool {
 pub(crate) fn shorten_at_word(line: &str, max: usize) -> String {
     use std::sync::LazyLock;
     static URL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        let other = r"\s\x{2E80}-\x{9FFF}\x{FF00}-\x{FFEF}";
+        let other = r"\s)>\x{2E80}-\x{9FFF}\x{FF00}-\x{FFEF}";
         regex::Regex::new(&format!("https?://([^/?#{other}]+)[^{other}]*")).unwrap()
     });
     if line.chars().count() <= max {
@@ -285,7 +292,13 @@ pub(crate) fn shorten_at_word(line: &str, max: usize) -> String {
             && !"，。！？；：、」』）】》〉".contains(after)
             && !"「『（【《〈".contains(before)
     };
-    let end = (8..=max).rev().find(ends_clause).or_else(|| (1..=max).rev().find(between_words)).unwrap_or(max);
+    // Not so early that a greeting is all that is left, or the one word before a long path, which is cut at a part.
+    let end = (max / 2..=max)
+        .rev()
+        .find(ends_clause)
+        .or_else(|| (8..=max).rev().find(between_words))
+        .or_else(|| (8..=max).rev().find(|i| "/_-.".contains(chars[i - 1])))
+        .unwrap_or(max);
     let start: String = chars[..end].iter().collect();
     format!("{}...", start.trim_end_matches([' ', ',', ';', ':', '，', '。', '；', '：', '、']))
 }
@@ -311,8 +324,19 @@ mod tests {
             ("<@123> 幫我看一下\n\n這個", "幫我看一下 這個"),
             ("ask <@!123>, @(role) and <#45> about it", "ask, and about it"),
             ("see https://github.com/juno/hazel/pull/12", "see juno/hazel#12"),
-            // Nothing but a mention still has to open a thread.
-            ("<@123>", "<@123>"),
+            // Nothing but a mention, or a picture, still has to open a thread.
+            ("<@123>", "New conversation"),
+            ("", "New conversation"),
+            ("看 [這篇](https://example.com/a) 和 <https://example.com/b>", "看 這篇 和 https://example.com/b"),
+            // Not a greeting alone.
+            (
+                "你好，請問一下，這個關於室內植物照顧方式的長篇文章要怎麼整理才能直接貼到我們的網站上面給大家看",
+                "你好，請問一下，這個關於室內植物照顧方式的長篇文章要怎麼整理才能直接貼到我們的網...",
+            ),
+            (
+                "Fix crates/openab-core/src/acp/connection_manager_with_long_name.rs please",
+                "Fix crates/openab-core/src/acp/...",
+            ),
             // At a space, never inside a word.
             ("Compare the quarterly newsletter numbers with last year", "Compare the quarterly newsletter numbers..."),
             // At the end of a clause.
