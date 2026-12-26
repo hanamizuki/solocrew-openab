@@ -1,5 +1,5 @@
 use crate::acp::protocol::{
-    parse_config_options, parse_usage_report, ConfigOption, JsonRpcErrorResponse, JsonRpcId,
+    parse_config_options, parse_usage_report, session_title, ConfigOption, JsonRpcErrorResponse, JsonRpcId,
     JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, UsageReport,
 };
 use crate::workflow_tail::{relay_channel, RelayReceiver, RelaySender};
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, trace, warn};
 
@@ -201,6 +201,8 @@ pub struct AcpConnection {
     next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<JsonRpcMessage>>>>,
     notify_tx: Arc<Mutex<Option<NotifySink>>>,
+    /// fork: the last title the agent gave a session, and that session's ID.
+    titles: watch::Receiver<Option<(String, String)>>,
     pub acp_session_id: Option<String>,
     pub supports_load_session: bool,
     /// Agent name from `initialize` (`agentInfo.name`), e.g. "Kiro CLI Agent".
@@ -336,6 +338,7 @@ pub(crate) async fn run_reader_loop<R, W>(
     writer: Arc<Mutex<W>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<JsonRpcMessage>>>>,
     notify_tx: Arc<Mutex<Option<NotifySink>>>,
+    titles: watch::Sender<Option<(String, String)>>,
 ) where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -415,6 +418,11 @@ pub(crate) async fn run_reader_loop<R, W>(
             // to subscriber forwarding; the adapter recv loop filters by
             // request_id so it can't leak into the next prompt.
             trace!(request_id = id, "stale id-bearing message after abandon");
+        }
+
+        // fork: kept apart from the turn's subscriber, which is gone when a title comes after the answer.
+        if let Some(title) = session_title(&msg) {
+            titles.send_replace(Some(title));
         }
 
         // Notification → forward to subscriber
@@ -579,11 +587,13 @@ impl AcpConnection {
             Arc::new(Mutex::new(HashMap::new()));
         let notify_tx: Arc<Mutex<Option<NotifySink>>> = Arc::new(Mutex::new(None));
 
+        let (titles_tx, titles) = watch::channel(None);
         let reader_handle = tokio::spawn(run_reader_loop(
             stdout,
             stdin.clone(),
             pending.clone(),
             notify_tx.clone(),
+            titles_tx,
         ));
 
         let activity = Arc::new(SessionActivity::new());
@@ -595,6 +605,7 @@ impl AcpConnection {
             next_id: AtomicU64::new(1),
             pending,
             notify_tx,
+            titles,
             acp_session_id: None,
             supports_load_session: false,
             agent_name: String::new(),
@@ -938,6 +949,13 @@ impl AcpConnection {
         rx
     }
 
+    /// fork: the titles this agent gives its session, from now on; `None` for an agent whose titles aren't used.
+    pub(crate) fn titles(&self) -> Option<crate::thread_title::Titles> {
+        let session = self.acp_session_id.clone()?;
+        crate::thread_title::are_used(&self.agent_name)
+            .then(|| crate::thread_title::Titles { session, given: self.titles.clone() })
+    }
+
     /// Call after prompt streaming is done to clean up subscriber.
     pub async fn prompt_done(&mut self) {
         *self.notify_tx.lock().await = None;
@@ -1192,7 +1210,7 @@ mod reader_loop_tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use tokio::io::{duplex, AsyncWriteExt};
-    use tokio::sync::{mpsc, oneshot, Mutex};
+    use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
     /// #732 stale-id path: when a response arrives for an id the broker has
     /// already abandoned, the reader must (a) not crash, (b) leave `pending`
@@ -1217,6 +1235,7 @@ mod reader_loop_tests {
             writer,
             pending.clone(),
             notify_tx.clone(),
+            watch::channel(None).0,
         ));
 
         let stale = b"{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"stopReason\":\"ok\"}}\n";
@@ -1259,6 +1278,7 @@ mod reader_loop_tests {
             writer,
             pending.clone(),
             notify_tx.clone(),
+            watch::channel(None).0,
         ));
 
         let payload = b"{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n";
@@ -1298,6 +1318,7 @@ mod reader_loop_tests {
             Arc::new(Mutex::new(agent_stdin_writer)),
             pending.clone(),
             notify_tx,
+            watch::channel(None).0,
         ));
 
         let request = b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"agent/test\",\"params\":{}}\n";
@@ -1342,6 +1363,7 @@ mod reader_loop_tests {
             Arc::new(Mutex::new(agent_stdin_writer)),
             pending.clone(),
             notify_tx,
+            watch::channel(None).0,
         ));
         let mut response_reader = BufReader::new(agent_stdin_reader);
 
@@ -1410,6 +1432,7 @@ mod reader_loop_tests {
             Arc::new(Mutex::new(agent_stdin_writer)),
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(None)),
+            watch::channel(None).0,
         ));
         let request_id = (i64::MAX as u64) + 1;
         let request = format!(
@@ -1450,6 +1473,7 @@ mod reader_loop_tests {
             Arc::new(Mutex::new(agent_stdin_writer)),
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(None)),
+            watch::channel(None).0,
         ));
         let mut response_reader = BufReader::new(agent_stdin_reader);
 
@@ -1690,6 +1714,7 @@ mod workflow_meta_tests {
             Arc::new(Mutex::new(agent_in_w)),
             pending,
             notify_tx,
+            watch::channel(None).0,
         ));
         let req = json!({"jsonrpc": "2.0", "id": 9, "method": "session/request_permission",
             "params": {"sessionId": "step-session",
