@@ -788,7 +788,7 @@ async fn dispatch_batch(
                 adapter.clone(),
                 dispatch_channel.clone(),
                 opened_as,
-                batch.iter().map(|m| m.prompt.as_str()).collect::<Vec<_>>().join("\n"),
+                batch.iter().flat_map(said).collect::<Vec<_>>().join("\n"),
                 batch.iter().map(|m| m.sender_json.clone()).collect(),
             ));
         }
@@ -869,6 +869,15 @@ async fn dispatch_batch(
         senders             = ?senders,
         "batch dispatched",
     );
+}
+
+/// fork: what was typed in a message, and what was said in its voice messages.
+fn said(msg: &BufferedMessage) -> Vec<&str> {
+    let voice = msg.extra_blocks.iter().filter_map(|block| match block {
+        ContentBlock::Text { text } => text.strip_prefix("[Voice message transcript]:"),
+        _ => None,
+    });
+    std::iter::once(msg.prompt.as_str()).chain(voice).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1620,6 +1629,14 @@ mod tests {
             dispatch_batch("k", &make_channel("T"), &target, &adapter, vec![msg], false).await;
             assert_eq!(mock.calls()[0].words, words);
         }
+    }
+
+    /// fork: a voice message has its words beside the prompt.
+    #[test]
+    fn what_was_said_counts_as_typed() {
+        let text = |text: &str| ContentBlock::Text { text: text.into() };
+        let blocks = vec![text("[Voice message transcript]: 幫我想活動"), text("[File: a.txt]\nnotes")];
+        assert_eq!(said(&BufferedMessage { extra_blocks: blocks, ..make_msg("hi", 1) }), ["hi", " 幫我想活動"]);
     }
 
     /// fork: only a message the agent was told so of may go unanswered, whatever its words are.

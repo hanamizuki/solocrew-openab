@@ -79,9 +79,11 @@ fn usable(title: &str, opened_as: &str, prompt: &str, senders: &[String]) -> Opt
 }
 
 /// Whether `title` is written as `prompt` is: an agent asked in Chinese may still make up an English title. By the
-/// letters alone, so it can't tell English from French. Anything goes for a prompt of a word or two, or code alone.
+/// letters alone, so it can't tell English from French. People mix English words into Chinese, more of them than Chinese
+/// ones at times, so one or two characters are enough to ask for a title that has some: at worst the thread keeps the
+/// start of the message. Anything goes for a prompt of a word or two, or a URL or code alone.
 fn same_language(title: &str, prompt: &str) -> bool {
-    static CODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"```.*?(?:```|$)|`[^`]*`").unwrap());
+    static CODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"```.*?(?:```|$)|`[^`]*`|^https?://\S+$").unwrap());
     let count = |text: &str, is: fn(char) -> bool| text.chars().filter(|c| is(*c)).count();
     let words = CODE_RE.replace_all(prompt, " ");
     let (han, kana, hangul) = (count(&words, is_han), count(&words, is_kana), count(&words, is_hangul));
@@ -92,20 +94,25 @@ fn same_language(title: &str, prompt: &str) -> bool {
         .filter(|word| !word.is_empty() && word.chars().all(|c| c.is_alphabetic() || "'’-".contains(c)))
         .count();
     let asian = han + kana + hangul;
-    if asian + latin < 3 {
+    if asian < 2 && asian + latin < 3 {
         return true;
     }
-    if asian * 2 < latin {
-        // English, which may well have a few characters in it that it is about.
-        return title.contains(|c: char| c.is_alphabetic() && !is_asian(c))
-            && title.chars().all(|c| !is_asian(c) || prompt.contains(c));
+    let from_prompt = |is: fn(char) -> bool| title.chars().all(|c| !is(c) || prompt.contains(c));
+    if asian == 0 {
+        return title.contains(char::is_alphabetic) && !title.contains(is_asian);
     }
+    // English about a character or two, or Chinese in English words: only what is right for both.
+    if asian < 3 && words.chars().find(|c| c.is_alphabetic()).is_some_and(|c| !is_asian(c)) {
+        return title.contains(is_asian) && from_prompt(is_asian);
+    }
+    // Of the characters Japanese is written with, these are none.
+    let is_chinese = words.contains(['這', '麼', '嗎', '們', '幫', '說', '很', '沒', '你', '这', '么', '吗', '们', '帮', '说', '没']);
     if hangul > han + kana {
         title.contains(is_hangul)
-    } else if kana * 5 >= asian {
+    } else if !is_chinese && (kana > 1 || kana * 5 >= asian) {
         title.contains(is_kana)
     } else {
-        title.contains(is_han) && title.chars().all(|c| !(is_kana(c) || is_hangul(c)) || prompt.contains(c))
+        title.contains(is_han) && from_prompt(is_kana) && from_prompt(is_hangul)
     }
 }
 
@@ -289,6 +296,22 @@ mod tests {
             // What an English message is about.
             ("How do I say 你好 in a formal letter", "Saying 你好 formally", true),
             ("How do I say 你好 in a formal letter", "正式信件問候", false),
+            ("How do I say 你好 in a formal letter", "Formal greetings", false),
+            // Chinese and Japanese with far more English in it.
+            ("deploy staging 的 Cloudflare Workers KV namespace binding 怎麼 rollback", "Rolling back a KV binding", false),
+            ("deploy staging 的 Cloudflare Workers KV namespace binding 怎麼 rollback", "KV binding 回滾方式", true),
+            ("幫我 review GitHub PR description wording", "PR Description Review", false),
+            ("幫我 review GitHub PR description wording", "PR 描述審閱", true),
+            ("Hey Claude 幫我 review GitHub PR description", "PR Description Review", false),
+            ("幫我翻成中文：Dear customer, thank you for your patience", "Customer email translation", false),
+            ("この error を直して: TypeError at line three of main", "Fixing a TypeError", false),
+            // Mostly kanji, and Chinese about something Japanese.
+            ("顧客満足度調査結果分析して", "顧客滿意度調查分析", false),
+            ("顧客満足度調査結果分析して", "顧客満足度調査の分析", true),
+            ("「お疲れ様です」是什麼意思", "日文問候語的意思", true),
+            ("「お疲れ様です」是什麼意思", "お疲れ様ですの意味", false),
+            ("重構 connection.rs", "Refactor connection.rs", false),
+            ("https://zh.wikipedia.org/wiki/中華民國總統府", "Presidential Office", true),
             // Too short to tell, a URL or code alone.
             ("hi", "打招呼", true),
             ("修 bug", "Bug fix", true),
@@ -495,7 +518,7 @@ done"#;
     #[tokio::test]
     async fn groks_title_names_the_thread_before_the_answer() {
         let own = |title: &str| {
-            let update = serde_json::json!({"sessionUpdate": "session_summary_generated", "session_summary": title});
+            let update = serde_json::json!({"sessionUpdate": "session_summary_generated", "session_summary": "別的標題"});
             let line = serde_json::json!({"jsonrpc": "2.0", "method": "_x.ai/session_notification", "params": {"sessionId": "S", "update": update}});
             format!("{line}\n{}", title_line(title))
         };

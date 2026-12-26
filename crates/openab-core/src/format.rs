@@ -279,7 +279,13 @@ pub(crate) fn shorten_at_word(line: &str, max: usize) -> String {
     if chars.len() <= max {
         return line.into_owned();
     }
-    let at_pause = |i: &usize| "，。！？；：、 ".contains(chars[i - 1]) || chars[*i] == ' ';
+    // Not in 14：30, nor after a comma in English, where a space further on is as good.
+    let at_mark = |i: &usize| {
+        "，。！？；、".contains(chars[i - 1])
+            || (chars[i - 1] == '：' || (",?!;:".contains(chars[i - 1]) && is_cjk(chars[i - 2])))
+                && !chars[*i].is_ascii_alphanumeric()
+    };
+    let at_space = |i: &usize| chars[i - 1] == ' ' || chars[*i] == ' ';
     let between_words = |i: &usize| {
         let (before, after) = (chars[i - 1], chars[*i]);
         if before == ' ' || after == ' ' {
@@ -296,7 +302,8 @@ pub(crate) fn shorten_at_word(line: &str, max: usize) -> String {
     // Not so early that a greeting is all that is left, or the one word before a long path, which is cut at a part.
     let end = (max / 2..=max)
         .rev()
-        .find(at_pause)
+        .find(at_mark)
+        .or_else(|| (max / 2..=max).rev().find(at_space))
         .or_else(|| (8..=max).rev().find(between_words))
         .or_else(|| (8..=max).rev().find(|i| "/_-.".contains(chars[i - 1])))
         .unwrap_or(max);
@@ -349,6 +356,28 @@ mod tests {
             (
                 "請幫我把這份關於室內植物照顧方式的長篇文章整理成可以直接貼到網站上的 newsletter 格式",
                 "請幫我把這份關於室內植物照顧方式的長篇文章整理成可以直接貼到網站上的...",
+            ),
+            // At a mark before a space further on, else at the space.
+            (
+                "這禮拜的電子報開信率掉了一半，可能是什麼原因？我先前有想過是不是因為我們 newsletter 的標題太長了",
+                "這禮拜的電子報開信率掉了一半，可能是什麼原因？...",
+            ),
+            (
+                "這禮拜的電子報開信率掉了一半,可能是什麼原因?我先前有想過是不是因為我們 newsletter 的標題太長了",
+                "這禮拜的電子報開信率掉了一半,可能是什麼原因?...",
+            ),
+            (
+                "請幫我把這份關於室內植物照顧方式的長篇文章整理成 HTML 格式再直接貼到我們的網站上面給大家看看",
+                "請幫我把這份關於室內植物照顧方式的長篇文章整理成 HTML...",
+            ),
+            (
+                "請把室內植物照顧方式的長篇文章還有澆水時間表、施肥時間表跟換盆時間表都整理成一份給大家看",
+                "請把室內植物照顧方式的長篇文章還有澆水時間表...",
+            ),
+            // Not inside a time.
+            (
+                "請幫我通知所有人這禮拜原本要在早上舉行的讀書會時間已經改到下午的14：30才開始麻煩大家了",
+                "請幫我通知所有人這禮拜原本要在早上舉行的讀書會時間已經改到下午的14：30才開始...",
             ),
             // A verb keeps its ending, a katakana word stays whole.
             (
