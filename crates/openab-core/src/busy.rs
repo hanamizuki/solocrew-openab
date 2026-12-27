@@ -18,7 +18,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio::sync::{RwLock, RwLockReadGuard};
+use tokio::task::JoinSet;
 
 static BUSY: OnceLock<Arc<Busy>> = OnceLock::new();
 static POSTING: RwLock<()> = RwLock::const_new(());
@@ -61,13 +62,26 @@ pub async fn posting() -> RwLockReadGuard<'static, ()> {
 
 /// OpenAB ends: what isn't done by now is cut off, but for an answer that is going out. No other does while what it returns
 /// is held.
-pub async fn end() -> Option<RwLockWriteGuard<'static, ()>> {
-    let rest = tokio::time::timeout(Duration::from_secs(3), POSTING.write()).await.ok();
+pub async fn end() -> JoinSet<()> {
+    let rest = no_more_goes_out(&POSTING).await;
     // One that is out has its message taken off right after.
     tokio::time::sleep(Duration::from_millis(50)).await;
     if let Some(busy) = BUSY.get() {
         busy.end();
     }
+    rest
+}
+
+/// Asks for the lock as long as what it returns is held, and gives those who have it three seconds.
+async fn no_more_goes_out(posting: &'static RwLock<()>) -> JoinSet<()> {
+    let (said, has_it) = tokio::sync::oneshot::channel();
+    let mut rest = JoinSet::new();
+    rest.spawn(async move {
+        let _all = posting.write().await;
+        let _ = said.send(());
+        std::future::pending().await
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(3), has_it).await;
     rest
 }
 
@@ -274,6 +288,21 @@ pub(crate) fn file_for_tests() -> &'static Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An answer that takes longer than OpenAB waits for as it ends doesn't let the next one begin to go out.
+    #[tokio::test(start_paused = true)]
+    async fn no_answer_begins_to_go_out_as_it_ends() {
+        static POSTING: RwLock<()> = RwLock::const_new(());
+        let long = POSTING.read().await;
+        let rest = no_more_goes_out(&POSTING).await;
+        assert!(POSTING.try_read().is_err());
+        drop(long);
+        tokio::task::yield_now().await;
+        assert!(POSTING.try_read().is_err());
+        drop(rest);
+        tokio::task::yield_now().await;
+        assert!(POSTING.try_read().is_ok());
+    }
 
     /// Its lines without the times.
     fn said(file: &Path) -> Vec<String> {

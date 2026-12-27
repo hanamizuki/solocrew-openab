@@ -340,6 +340,14 @@ impl DiscordAdapter {
             }
         }
     }
+
+    /// fork: one that may be sent again has a nonce, by which the server knows it if it has it already and its answer was lost.
+    fn once(&self, message: serenity::builder::CreateMessage) -> serenity::builder::CreateMessage {
+        if !self.is_patient {
+            return message;
+        }
+        message.nonce(serenity::model::channel::Nonce::String(uuid::Uuid::new_v4().simple().to_string()))
+    }
 }
 
 #[async_trait]
@@ -377,15 +385,19 @@ impl ChatAdapter for DiscordAdapter {
         if !self.waits {
             return false;
         }
-        let (began, mut had_to_wait) = (tokio::time::Instant::now(), false);
+        let (mut refused, mut had_to_wait) = (None, false);
         loop {
             // The place itself: a server that begins or ends answers for itself while it knows nothing of its channels. On a
             // connection from before the network was gone it may never answer.
             match tokio::time::timeout(std::time::Duration::from_secs(10), self.http.get_channel(id)).await {
                 Ok(Ok(_)) => return had_to_wait,
                 // The bot may be there no more. A server that has just begun says that of a team it is still loading, too.
-                Ok(Err(e)) if !crate::wakes::may_pass(&e) && began.elapsed().as_secs() > 60 => return false,
-                _ => {}
+                Ok(Err(e)) if !crate::wakes::may_pass(&e) => {
+                    if refused.get_or_insert_with(tokio::time::Instant::now).elapsed().as_secs() > 60 {
+                        return false;
+                    }
+                }
+                _ => refused = None,
             }
             if !had_to_wait {
                 warn!(channel_id = %id, "the server can't be reached: an answer waits for it");
@@ -406,12 +418,7 @@ impl ChatAdapter for DiscordAdapter {
     ) -> anyhow::Result<MessageRef> {
         let ch_id: u64 = Self::resolve_channel(channel).parse()?;
         // fork: through `Http` here and below, as the builders' own calls refuse more than 2,000 characters.
-        let mut builder = serenity::builder::CreateMessage::new().content(content);
-        if self.is_patient {
-            // By it the server knows one that it has already, though its answer was lost.
-            let nonce = uuid::Uuid::new_v4().simple().to_string();
-            builder = builder.nonce(serenity::model::channel::Nonce::String(nonce));
-        }
+        let builder = self.once(serenity::builder::CreateMessage::new().content(content));
         let msg = self
             .surely(channel, || self.http.send_message(ChannelId::new(ch_id), Vec::new(), &builder))
             .await?;
@@ -436,9 +443,9 @@ impl ChatAdapter for DiscordAdapter {
         let builder = serenity::builder::CreateMessage::new()
             .content(content)
             .reference_message((ChannelId::new(ch_id), MessageId::new(msg_id)));
+        let builder = self.once(builder);
         match self
-            .http
-            .send_message(ChannelId::new(ch_id), Vec::new(), &builder)
+            .surely(channel, || self.http.send_message(ChannelId::new(ch_id), Vec::new(), &builder))
             .await
         {
             Ok(msg) => Ok(MessageRef {
@@ -2868,10 +2875,13 @@ impl Handler {
             }
             since => since.unwrap_or_default(),
         };
-        // The newest first. What was called off while the bot was away is over, with what was said before that. A `/reset` is
-        // still to be carried out.
+        // The newest first. What the bot said something below it had seen: it was there then.
+        let last = since.iter().find(|said| said.author.id == me && said.timestamp < connected).map(|said| said.id);
+        let is_unseen = |said: &&Message| last < Some(said.id);
+        // What was called off while the bot was away is over, with what was said before that. A `/reset` is still to be carried
+        // out.
         let typed = |said: &Message| takes_typed_commands(&ctx.http).then(|| self.typed_text(said, me, true, false)).flatten();
-        let called_off = since.iter().find_map(|said| match typed(said)?.as_str() {
+        let called_off = since.iter().filter(is_unseen).find_map(|said| match typed(said)?.as_str() {
             "/cancel" => Some(said.id.get() + 1),
             "/reset" => Some(said.id.get()),
             _ => None,
@@ -2920,7 +2930,8 @@ impl Handler {
             // Unless it is at work on it now: then it isn't left any more.
             crate::busy::leave(&on.message);
         }
-        for said in since.iter().rev().filter(|said| is_there && !is_over(said)) {
+        let is_reset = |said: &Message| called_off == Some(said.id.get());
+        for said in since.iter().rev().filter(is_unseen).filter(|said| is_reset(said) || (is_there && !is_over(said))) {
             // One it had taken on has its reaction.
             let is_new = !said.reactions.iter().any(|its| its.me) && !all.iter().any(|on| on.message == said.id.to_string());
             if is_new && !said.author.bot && said.timestamp < connected {
