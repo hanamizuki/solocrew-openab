@@ -2232,6 +2232,7 @@ done"#;
         assert_eq!(keys.out(), ["key-1 for 7", "key-2 for 5"]);
         // The thread its report is posted in goes on with the key it has.
         pool.move_session("discord:wake-1", "discord:8").await;
+        pool.discard_session("discord:wake-1").await.unwrap();
         assert_eq!(keys.out(), ["key-1 for 7", "key-2 for 5"]);
         pool.shutdown().await;
         assert_eq!(keys.out(), [""; 0]);
