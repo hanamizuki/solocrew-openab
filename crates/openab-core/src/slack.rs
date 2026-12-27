@@ -1809,6 +1809,7 @@ async fn handle_message(
         recipient: stream_recipient,
         is_request: false,
         may_go_unanswered: false,
+        asked_by: None,
         opened_as: None,
         work: None,
         stopped: None,

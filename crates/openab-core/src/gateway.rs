@@ -1335,6 +1335,7 @@ pub async fn run_gateway_adapter(
                                             recipient: None, // Slack-only (assistant mode); N/A for gateway
                                             is_request: false,
                                             may_go_unanswered: false,
+                                            asked_by: None,
                                             opened_as: None,
                                             work: None,
                                             stopped: None,
@@ -1790,6 +1791,7 @@ pub async fn process_gateway_event(
             recipient: None,
             is_request: false,
             may_go_unanswered: false,
+            asked_by: None,
             opened_as: None,
             work: None,
             stopped: None,
