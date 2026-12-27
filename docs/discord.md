@@ -636,6 +636,15 @@ locale = "zh-TW"                        # for what it names its threads; English
 - `[pool] prompt_hard_timeout_secs` is for what people ask; one of these is ended after six hours.
 - In a forum where each post needs a tag, the agent is told those the bot can give and begins its report with one, as `[[tag:NAME]]`. Without that the post gets the first of them.
 
+### Links to the server's own chats
+
+On a SoloCrew server (`base_url`), the agent has a tool in every conversation in a channel, thread or direct message, `read_solocrew`, for links to a channel, thread, board or message there. Opened as a web page, such a link shows a login. There is nothing to turn on. [Ambient mode](ambient.md) has none of this.
+
+- **Who may hear what:** the server says (`POST /users/@me/solocrew/read`), by who hears the bot where it is asked, and writes the text the agent gets, which goes on as it is. An agent can't say where it is asked: the key its conversation has says so, also for one of the [owner's schedules](#the-owners-schedules), which is asked where it reports.
+- **How the agent has it:** OpenAB serves it by MCP on a port of `127.0.0.1` that the system chooses, and tells the agent as a conversation begins and again as it is resumed, with a key of that conversation's own. The key ends with it (`/reset`, idle, stuck, or its place taken by another) and is in neither the agent's environment nor the log. Antigravity keeps what it was told in its own file of the conversation; the key there opens nothing any more once that is over. This isn't the facade of `[mcp]`.
+- **When to use it:** Codex doesn't see that it has the tool, and Grok and Antigravity see its name at most. So a message with such a link comes with how to read it, in `solocrew_link` beside the sender's fields, and so does one that answers it, with [`reply_context`](#replies). So does one that brings along [what was said before](#thread-history-for-new-sessions) with a link in it, and a schedule's words. The jobs of `[[cron.jobs]]` have the tool, without that note.
+- An agent that takes no MCP server by HTTP goes without, and so does any when no port can be had: the bot answers all the same. On a server too old for this the tool says that.
+
 ## Troubleshooting
 
 ### Bot doesn't respond
@@ -658,7 +667,7 @@ See [#455](https://github.com/openabdev/openab/issues/455) for details.
 
 ### "Failed to create thread"
 
-Discord only allows one thread per message. If another bot already created a thread on the same message, this error appears. The message is dropped. This is a known limitation for multi-bot setups (#457).
+Discord only allows one thread per message. When several bots are named in one message, the first one to answer opens the thread and the others join it. This error appears when a thread can't be opened and there is none to join either, for example because the bot lacks the permission. The message is dropped.
 
 ### "Sent invalid authentication"
 

@@ -14,6 +14,61 @@ use tracing::{info, warn};
 /// a permanent agent-side rejection.
 const TRANSIENT_LOAD_ERRORS: &[&str] = &["timeout waiting for", "channel closed"];
 
+/// Broker-side session credential hook (Facade mode). Implemented by the root
+/// (closing over the facade's `SessionTokens` registry — core stays free of
+/// the openab-mcp dependency); the pool calls it at session spawn/evict.
+pub trait SessionTokenRegistrar: Send + Sync {
+    /// Mint a fresh token for `channel_id`; returns the value the pool injects as
+    /// `OPENAB_SESSION_TOKEN` in the agent's environment.
+    ///
+    /// Does **not** replace a token the channel already has — tokens for a channel coexist, so a
+    /// respawned or racing session gets its own credential without invalidating one a running
+    /// agent is still presenting.
+    fn mint(&self, channel_id: &str) -> String;
+    /// Revoke one specific token (the session that held it was evicted).
+    ///
+    /// Deliberately keyed by token, not by channel. Because tokens coexist and session lifetimes
+    /// overlap, a replaced session's teardown runs *after* its successor has already minted its
+    /// own token for the same channel. Revoking by channel would take the successor's live
+    /// credential with it and silently cut the new agent off from the facade; revoking this exact
+    /// token is a no-op by then instead (review R1).
+    fn revoke(&self, token: &str);
+}
+
+/// fork: the MCP server OpenAB has on this machine for its own conversations, which each know it by a key of their own.
+pub struct Tools {
+    /// `http://127.0.0.1:<port>/mcp`
+    pub url: String,
+    pub keys: Arc<dyn SessionTokenRegistrar>,
+}
+
+impl Tools {
+    /// As ACP's `mcpServers` has it.
+    fn for_conversation(&self, key: &str) -> serde_json::Value {
+        let headers = [serde_json::json!({"name": "Authorization", "value": format!("Bearer {key}")})];
+        serde_json::json!({"type": "http", "name": "solocrew", "url": self.url, "headers": headers})
+    }
+}
+
+/// fork: a conversation's key to [`Tools`], taken back as this goes: with its entry in [`PoolState`], or when the
+/// conversation never began. Not the connection's to have, as the turn of a hung one holds on to that.
+struct ToolsKey {
+    key: String,
+    keys: Arc<dyn SessionTokenRegistrar>,
+}
+
+impl Drop for ToolsKey {
+    fn drop(&mut self) {
+        self.keys.revoke(&self.key);
+    }
+}
+
+/// fork: the channel, thread or direct message a conversation is in, by its key.
+fn channel_of(thread_id: &str) -> Option<&str> {
+    let id = thread_id.strip_prefix("discord:")?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
 /// Combined state protected by a single lock to prevent deadlocks.
 /// Lock ordering: never await a per-connection mutex while holding `state`.
 struct PoolState {
@@ -35,6 +90,8 @@ struct PoolState {
     /// Child process-group ids, captured at insert time so hung eviction can
     /// kill the agent process without ever locking the connection.
     pgids: HashMap<String, i32>,
+    /// fork: thread_key → the key to OpenAB's own tools its connection was given.
+    tools_keys: HashMap<String, ToolsKey>,
     /// Suspended sessions: thread_key → ACP sessionId.
     /// Used at runtime to decide which thread can be resumed via `session/load`
     /// because it no longer has a live in-memory connection.
@@ -67,6 +124,9 @@ pub struct SessionPool {
     strict_default_config_options: bool,
     /// fork: `[pool] session_options`.
     session_options: BTreeMap<String, String>,
+    /// fork: tools of OpenAB's own, and whether the agent has said that it takes no such server.
+    tools: Option<Tools>,
+    takes_no_tools: std::sync::atomic::AtomicBool,
     #[cfg(feature = "acp-mcp")]
     session_registrar: Option<Arc<dyn crate::acp_mcp::SessionTokenRegistrar>>,
     #[cfg(feature = "acp-mcp")]
@@ -187,6 +247,7 @@ fn purge_session_entries(state: &mut PoolState, key: &str) {
     state.cancel_handles.remove(key);
     state.activity.remove(key);
     state.pgids.remove(key);
+    state.tools_keys.remove(key);
     state.suspended.remove(key);
     state.persisted.remove(key);
     // Do NOT remove the creating gate: it is concurrency control, not session
@@ -348,6 +409,7 @@ impl SessionPool {
                 facade_tokens: HashMap::new(),
                 activity: HashMap::new(),
                 pgids: HashMap::new(),
+                tools_keys: HashMap::new(),
                 persisted: suspended.clone(),
                 suspended,
                 creating: HashMap::new(),
@@ -361,6 +423,8 @@ impl SessionPool {
             default_config_options,
             strict_default_config_options: false,
             session_options: BTreeMap::new(),
+            tools: None,
+            takes_no_tools: Default::default(),
             #[cfg(feature = "acp-mcp")]
             session_registrar: None,
             #[cfg(feature = "acp-mcp")]
@@ -405,6 +469,17 @@ impl SessionPool {
         self.session_registrar = registrar;
         self.facade_url = facade_url;
         self
+    }
+
+    /// fork: gives the conversations of Discord channels tools of OpenAB's own.
+    pub fn with_tools(mut self, tools: Option<Tools>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    /// fork: whether they have them, as far as is known: an agent says what it takes once its first conversation begins.
+    pub fn has_tools(&self) -> bool {
+        self.tools.is_some() && !self.takes_no_tools.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn load_mapping(path: &Path) -> HashMap<String, String> {
@@ -478,6 +553,16 @@ impl SessionPool {
         &self,
         thread_id: &str,
         working_dir_override: Option<&str>,
+    ) -> Result<bool> {
+        self.get_or_create_in(thread_id, working_dir_override, channel_of(thread_id)).await
+    }
+
+    /// fork: with the channel whose people hear what comes of it, for a conversation whose key doesn't say.
+    pub async fn get_or_create_in(
+        &self,
+        thread_id: &str,
+        working_dir_override: Option<&str>,
+        channel: Option<&str>,
     ) -> Result<bool> {
         let create_gate = {
             let mut state = self.state.write().await;
@@ -603,7 +688,14 @@ impl SessionPool {
         .await?;
 
         new_conn.system_prompt = self.config.system_prompt.clone();
+        // fork: told with the conversation and nowhere else: what the agent runs has its environment.
+        let tools_key = self.tools.as_ref().zip(channel).map(|(tools, channel)| {
+            let (key, keys) = (tools.keys.mint(channel), tools.keys.clone());
+            new_conn.tools = Some(tools.for_conversation(&key));
+            ToolsKey { key, keys }
+        });
         new_conn.initialize().await?;
+        self.takes_no_tools.store(!new_conn.takes_http_servers, std::sync::atomic::Ordering::Relaxed);
 
         let mut resumed = false;
         let mut load_failed: Option<&str> = None;
@@ -718,6 +810,7 @@ impl SessionPool {
             state.cancel_handles.remove(thread_id);
             state.activity.remove(thread_id);
             state.pgids.remove(thread_id);
+            state.tools_keys.remove(thread_id);
         }
 
         if state.active.len() >= self.max_sessions {
@@ -739,6 +832,7 @@ impl SessionPool {
                 state.cancel_handles.remove(&key);
                 state.activity.remove(&key);
                 state.pgids.remove(&key);
+                state.tools_keys.remove(&key);
                 #[cfg(feature = "acp-mcp")]
                 revoke_facade_token_for_key(&mut state, &key, self.session_registrar.as_ref());
                 info!(evicted = %crate::redact::redact_session_ids(&key), "pool full, suspending oldest idle session");
@@ -775,6 +869,9 @@ impl SessionPool {
             .insert(thread_id.to_string(), activity_handle);
         if let Some(pgid) = child_pgid {
             state.pgids.insert(thread_id.to_string(), pgid);
+        }
+        if let Some(key) = tools_key {
+            state.tools_keys.insert(thread_id.to_string(), key);
         }
         if !cancel_session_id.is_empty() {
             state
@@ -864,6 +961,7 @@ impl SessionPool {
         moved(&mut state.facade_tokens, from, to);
         moved(&mut state.activity, from, to);
         moved(&mut state.pgids, from, to);
+        moved(&mut state.tools_keys, from, to);
         moved(&mut state.suspended, from, to);
         moved(&mut state.persisted, from, to);
         self.save_mapping(&state.persisted);
@@ -1112,6 +1210,7 @@ impl SessionPool {
                 state.cancel_handles.remove(&key);
                 state.activity.remove(&key);
                 state.pgids.remove(&key);
+                state.tools_keys.remove(&key);
                 #[cfg(feature = "acp-mcp")]
                 revoke_facade_token_for_key(&mut state, &key, self.session_registrar.as_ref());
                 if let Some(sid) = sid {
@@ -1172,6 +1271,7 @@ impl SessionPool {
         state.cancel_handles.clear();
         state.activity.clear();
         state.pgids.clear();
+        state.tools_keys.clear();
         info!(count, "pool shutdown complete");
     }
 }
@@ -1223,6 +1323,7 @@ mod tests {
             facade_tokens: HashMap::new(),
             activity: HashMap::new(),
             pgids: HashMap::new(),
+            tools_keys: HashMap::new(),
             suspended: HashMap::new(),
             persisted: HashMap::new(),
             creating: HashMap::new(),
@@ -1496,6 +1597,7 @@ mod tests {
                 ("other".to_string(), Arc::new(SessionActivity::new())),
             ]),
             pgids: HashMap::from([("hung".to_string(), 1234), ("other".to_string(), 5678)]),
+            tools_keys: HashMap::new(),
             suspended: HashMap::from([
                 ("hung".to_string(), "session-hung".to_string()),
                 ("other".to_string(), "session-other".to_string()),
@@ -1688,7 +1790,8 @@ mod config_option_tests {
     use super::SessionPool;
     use crate::acp::connection::mock_agent;
     use crate::config::AgentConfig;
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
 
     fn pool(
         dir: &std::path::Path,
@@ -2037,6 +2140,156 @@ done"#;
         let unknown = options_pool(dir.path(), &[("thought_level", "high")]);
         unknown.get_or_create("t", None).await.unwrap();
         assert_eq!(asked(dir.path()), ["new"]);
+    }
+
+    /// fork: the keys to OpenAB's own tools that are out, each with the channel it is for.
+    #[derive(Default)]
+    struct Keys(std::sync::Mutex<(usize, BTreeMap<String, String>)>);
+
+    impl super::SessionTokenRegistrar for Keys {
+        fn mint(&self, channel: &str) -> String {
+            let mut its = self.0.lock().unwrap();
+            its.0 += 1;
+            let key = format!("key-{}", its.0);
+            its.1.insert(key.clone(), channel.to_string());
+            key
+        }
+        fn revoke(&self, key: &str) {
+            self.0.lock().unwrap().1.remove(key);
+        }
+    }
+
+    impl Keys {
+        fn out(&self) -> Vec<String> {
+            self.0.lock().unwrap().1.iter().map(|(key, channel)| format!("{key} for {channel}")).collect()
+        }
+    }
+
+    /// fork: a pool with tools of OpenAB's own, over an agent that takes an MCP server by HTTP if `http`, writes what it is
+    /// asked to `asked`, and refuses to begin a conversation while there is an `asked.shut`.
+    fn tools_pool(dir: &std::path::Path, max: usize, hung_secs: u64, http: bool) -> (SessionPool, Arc<Keys>) {
+        let script = r#"while IFS= read -r l; do
+id=$(printf %s "$l" | sed 's/.*"id":\([0-9]*\).*/\1/')
+say() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
+printf '%s\n' "$l" >> "$ASKED"
+case "$l" in
+*'"method":"initialize"'*) say '"result":{"agentInfo":{"name":"mock"},"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":HTTP}}}';;
+*'"method":"session/new"'*) if [ -e "$ASKED.shut" ]; then say '"error":{"code":-1,"message":"shut"}'; else say '"result":{"sessionId":"s-1"}'; fi;;
+*'"method":"session/load"'*) say '"result":{}';;
+esac
+done"#;
+        let agent = AgentConfig {
+            command: "sh".into(),
+            args: mock_agent::args(script.replace("HTTP", if http { "true" } else { "false" })),
+            working_dir: "/tmp".into(),
+            env: HashMap::from([("ASKED".to_string(), dir.join("asked").display().to_string())]),
+            ..Default::default()
+        };
+        let keys = Arc::new(Keys::default());
+        let tools = super::Tools { url: "http://127.0.0.1:9/mcp".into(), keys: keys.clone() };
+        let pool = SessionPool::new_in(agent, max, hung_secs, HashMap::new(), dir.to_path_buf());
+        (pool.with_tools(Some(tools)), keys)
+    }
+
+    /// fork: the keys the agent in `dir` was told of since this was last called, a list for each conversation, and that the
+    /// rest is as ACP has it.
+    fn told_keys(dir: &std::path::Path) -> Vec<Vec<String>> {
+        let told = asked(dir).into_iter().map(|line| serde_json::from_str::<serde_json::Value>(&line).unwrap());
+        told.filter_map(|asked| asked["params"].get("mcpServers").cloned())
+            .map(|servers| {
+                let servers = servers.as_array().unwrap().clone();
+                servers.into_iter().map(|mut server| {
+                    let key = server["headers"][0]["value"].take();
+                    let rest = serde_json::json!({
+                        "type": "http", "name": "solocrew", "url": "http://127.0.0.1:9/mcp",
+                        "headers": [{"name": "Authorization", "value": null}],
+                    });
+                    assert_eq!(server, rest);
+                    key.as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string()
+                })
+                .collect()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_conversation_is_told_of_the_tools_with_a_key_for_its_channel_also_when_it_is_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, keys) = tools_pool(dir.path(), 8, 60, true);
+        pool.get_or_create("discord:7", None).await.unwrap();
+        // A schedule's, which says where it reports, and one that doesn't.
+        pool.get_or_create_in("discord:wake-1", None, Some("5")).await.unwrap();
+        pool.get_or_create("discord:wake-2", None).await.unwrap();
+        // Whatever isn't in a Discord channel.
+        for elsewhere in ["slack:7", "discord:", "ambient:discord:7", "7"] {
+            pool.get_or_create(elsewhere, None).await.unwrap();
+        }
+        let none = Vec::<String>::new();
+        assert_eq!(
+            told_keys(dir.path()),
+            [vec!["key-1".to_string()], vec!["key-2".into()], none.clone(), none.clone(), none.clone(), none.clone(), none]
+        );
+        assert_eq!(keys.out(), ["key-1 for 7", "key-2 for 5"]);
+        // The thread its report is posted in goes on with the key it has.
+        pool.move_session("discord:wake-1", "discord:8").await;
+        pool.discard_session("discord:wake-1").await.unwrap();
+        assert_eq!(keys.out(), ["key-1 for 7", "key-2 for 5"]);
+        pool.shutdown().await;
+        assert_eq!(keys.out(), [""; 0]);
+        let (again, keys) = tools_pool(dir.path(), 8, 60, true);
+        assert!(!again.get_or_create("discord:8", None).await.unwrap(), "resumed");
+        assert_eq!(told_keys(dir.path()), [["key-1"]]);
+        assert_eq!(keys.out(), ["key-1 for 8"]);
+        assert!(again.has_tools());
+    }
+
+    #[tokio::test]
+    async fn a_key_is_taken_back_however_its_conversation_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, keys) = tools_pool(dir.path(), 1, 0, true);
+        let begin = |thread: &'static str| pool.get_or_create(thread, None);
+        begin("discord:1").await.unwrap();
+        pool.reset_session("discord:1").await.unwrap();
+        assert_eq!(keys.out(), [""; 0], "reset");
+        begin("discord:1").await.unwrap();
+        begin("discord:2").await.unwrap();
+        assert_eq!(keys.out(), ["key-3 for 2"], "another took its place");
+        pool.cleanup_idle(0).await;
+        assert_eq!(keys.out(), [""; 0], "idle");
+        // Its agent died, and was started again.
+        begin("discord:1").await.unwrap();
+        let pgid = pool.state.read().await.pgids["discord:1"];
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let conn = pool.state.read().await.active["discord:1"].clone();
+        while conn.lock().await.alive() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(conn);
+        begin("discord:1").await.unwrap();
+        assert_eq!(keys.out(), ["key-5 for 1"], "died");
+        // Stuck, and so still held by its turn.
+        let conn = pool.state.read().await.active["discord:1"].clone();
+        let stuck = conn.lock().await;
+        stuck.activity.set_in_flight(true);
+        pool.cleanup_idle(3600).await;
+        assert_eq!(keys.out(), [""; 0], "hung");
+        drop(stuck);
+        // It never began.
+        std::fs::write(dir.path().join("asked.shut"), "").unwrap();
+        assert!(begin("discord:3").await.is_err());
+        assert_eq!(keys.out(), [""; 0], "never began");
+        assert_eq!(keys.0.lock().unwrap().0, 6);
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_takes_no_server_by_http_is_told_of_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, _) = tools_pool(dir.path(), 4, 60, false);
+        assert!(pool.has_tools(), "not known yet");
+        pool.get_or_create("discord:7", None).await.unwrap();
+        assert_eq!(told_keys(dir.path()), [Vec::<String>::new()]);
+        assert!(!pool.has_tools());
+        assert!(!options_pool(dir.path(), &[]).has_tools());
     }
 
     #[tokio::test]

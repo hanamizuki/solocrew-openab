@@ -195,26 +195,7 @@ pub fn facade_config_path(workdir: &str) -> std::path::PathBuf {
 }
 
 
-/// Broker-side session credential hook (Facade mode). Implemented by the root
-/// (closing over the facade's `SessionTokens` registry — core stays free of
-/// the openab-mcp dependency); the pool calls it at session spawn/evict.
-pub trait SessionTokenRegistrar: Send + Sync {
-    /// Mint a fresh token for `channel_id`; returns the value the pool injects as
-    /// `OPENAB_SESSION_TOKEN` in the agent's environment.
-    ///
-    /// Does **not** replace a token the channel already has — tokens for a channel coexist, so a
-    /// respawned or racing session gets its own credential without invalidating one a running
-    /// agent is still presenting.
-    fn mint(&self, channel_id: &str) -> String;
-    /// Revoke one specific token (the session that held it was evicted).
-    ///
-    /// Deliberately keyed by token, not by channel. Because tokens coexist and session lifetimes
-    /// overlap, a replaced session's teardown runs *after* its successor has already minted its
-    /// own token for the same channel. Revoking by channel would take the successor's live
-    /// credential with it and silently cut the new agent off from the facade; revoking this exact
-    /// token is a no-op by then instead (review R1).
-    fn revoke(&self, token: &str);
-}
+pub use crate::acp::SessionTokenRegistrar; // fork: also for tools that aren't the facade's
 
 /// Report, once at startup, whether browser control is enabled.
 ///

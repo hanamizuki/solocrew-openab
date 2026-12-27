@@ -13,13 +13,14 @@
 
 use crate::acp::connection::AcpConnection;
 use crate::acp::pool::WAKE_KEY;
-use crate::acp::protocol::{JsonRpcError, JsonRpcMessage};
+use crate::acp::protocol::{has_failed, JsonRpcError, JsonRpcMessage};
 use crate::acp::{classify_notification, AcpEvent, ContentBlock, SessionPool};
 use crate::adapter::{parse_output_directives, ChannelRef, ChatAdapter, NO_REPLY};
 use crate::discord::{works_in, DiscordAdapter};
 use crate::forum_guidelines;
 use crate::markdown::{convert_tables, TableMode};
 use crate::outbound_images::{self, OutboundImage};
+use crate::solocrew_links;
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Local};
 use futures_util::future::join_all;
@@ -348,7 +349,7 @@ impl Wakes {
             };
             let ready = self
                 .pool
-                .get_or_create(&format!("{WAKE_KEY}{id}"), None)
+                .get_or_create_in(&format!("{WAKE_KEY}{id}"), None, Some(&wake.channel))
                 .await;
             let is_full = |e: &anyhow::Error| e.to_string().starts_with("pool exhausted");
             // Its CLI took a while to start.
@@ -356,7 +357,8 @@ impl Wakes {
                 return Ok(End::NotYet);
             }
             let now = Local::now();
-            let blocks = blocks(&wake, &place, now);
+            let to_read = self.pool.has_tools().then(|| solocrew_links::how_to_read(&self.http, [wake.text.as_str()]));
+            let blocks = blocks(&wake, &place, now, to_read.flatten());
             wake.times += 1;
             wake.at.get_or_insert(now.timestamp());
             // Unless it says otherwise.
@@ -405,6 +407,8 @@ impl Wakes {
         mut wake: Wake,
         blocks: Vec<ContentBlock>,
     ) -> Result<Wake> {
+        // Not while its report waits to be posted, which it still is after a restart.
+        let _work = crate::busy::begin(None);
         let (wakes, id, key) = (self.clone(), id.to_string(), format!("{WAKE_KEY}{id}"));
         self.pool
             .with_connection(&key, |conn| {
@@ -791,12 +795,7 @@ impl Heard {
         {
             self.now.clear();
         }
-        // A turn of Codex's that failed ends like any other.
-        match at("/_meta/codex/threadStatus/type").and_then(Value::as_str) {
-            Some("systemError") => self.has_failed = true,
-            Some("active") => self.has_failed = false,
-            _ => {}
-        }
+        self.has_failed = has_failed(msg).unwrap_or(self.has_failed);
         // One that ends is no sign: it may have gone on in the background, while the agent reports.
         if at("/sessionUpdate") == Some(&json!("tool_call")) {
             self.has_worked = true;
@@ -903,7 +902,7 @@ fn is_passing(status: u16) -> bool {
 }
 
 /// Whether what went wrong is the network, or a server that can't answer right now.
-fn may_pass(e: &serenity::Error) -> bool {
+pub(crate) fn may_pass(e: &serenity::Error) -> bool {
     match e {
         serenity::Error::Http(HttpError::Request(_)) | serenity::Error::Other(_) => true,
         e => status_of(e).is_some_and(is_passing),
@@ -960,14 +959,14 @@ fn write_whole(file: &Path, text: &str) -> io::Result<()> {
 }
 
 /// What the agent is given: how posts are written where it reports, what this is, and the words its owner approved.
-fn blocks(wake: &Wake, place: &Place, now: DateTime<Local>) -> Vec<ContentBlock> {
+fn blocks(wake: &Wake, place: &Place, now: DateTime<Local>, to_read: Option<String>) -> Vec<ContentBlock> {
     let guidelines = place
         .guidelines
         .as_deref()
         .map(|text| forum_guidelines::framed(text.trim()));
     let texts = [
         guidelines,
-        Some(note_of(wake, place, now)),
+        Some([Some(note_of(wake, place, now)), to_read].into_iter().flatten().collect::<Vec<_>>().join(" ")),
         Some(wake.text.clone()),
     ];
     texts
@@ -1256,6 +1255,19 @@ mod tests {
         let tags = json!([{"id": "72", "name": "Idea", "moderated": false}, {"id": "73", "name": "Bug", "moderated": false}]);
         assert!(note(json!({}), Some(tags))
             .contains(r#"[[tag:NAME]], NAME being one of ["Idea","Bug"]."#));
+    }
+
+    #[test]
+    fn how_to_read_a_link_in_its_words_comes_before_them() {
+        let place = Place { id: ChannelId::new(201), is_board: false, guidelines: None, tags: None };
+        let (wake, now) = (wake(json!({"text": "Look at it"})), local(at(25, 9, 0)).unwrap());
+        let given = |to_read: Option<&str>| {
+            let blocks = blocks(&wake, &place, now, to_read.map(String::from)).into_iter();
+            blocks.map(|block| match block { ContentBlock::Text { text } => text, _ => panic!("no text") }).collect::<Vec<_>>()
+        };
+        let note = note_of(&wake, &place, now);
+        assert_eq!(given(None), [note.clone(), "Look at it".into()]);
+        assert_eq!(given(Some("To read it, call it.")), [format!("{note} To read it, call it."), "Look at it".into()]);
     }
 
     #[test]

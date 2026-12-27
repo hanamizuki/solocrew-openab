@@ -1811,6 +1811,8 @@ async fn handle_message(
         may_go_unanswered: false,
         asked_by: None,
         opened_as: None,
+        work: None,
+        stopped: None,
     };
     if let Err(e) = dispatcher
         .submit(thread_key, thread_channel, adapter_dyn, buf_msg)

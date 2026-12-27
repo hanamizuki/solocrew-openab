@@ -68,11 +68,15 @@ async fn rename(
 fn usable(title: &str, opened_as: &str, prompt: &str, senders: &[String]) -> Option<String> {
     let (title, prompt) = (tidy(title), without_ids_and_links(prompt));
     let start = |text: &str| text.trim_end_matches(['.', '…']).to_lowercase();
-    // The message, or as much of it as the thread is called by now; a shorter start may be a good title.
+    // The message, or as much of it as the thread is called by now; a shorter start may be a good title, and so may its
+    // whole first clause.
     let is_cut = title.ends_with("...") || title.ends_with('…');
     let as_long = start(&title).chars().count() >= start(opened_as).chars().count();
-    let repeats = (is_cut || as_long) && prompt.to_lowercase().starts_with(&start(&title));
-    if !title.contains(char::is_alphanumeric) || repeats || !same_language(&title, &prompt) || tells_of_sender(&title, &prompt, senders) {
+    let is_clause = |rest: &str| rest.starts_with(|c| "，。！？；：,.!?;:".contains(c)) && rest.contains(char::is_alphanumeric);
+    let said = prompt.to_lowercase();
+    let repeats = said.strip_prefix(&start(&title)).is_some_and(|rest| is_cut || as_long && !is_clause(rest));
+    let says_nothing = repeats || start(&title) == start(opened_as) || title.contains("://");
+    if !title.contains(char::is_alphanumeric) || says_nothing || !same_language(&title, &prompt) || tells_of_sender(&title, &prompt, senders) {
         return None;
     }
     Some(shorten_at_word(&title, 60))
@@ -239,6 +243,13 @@ mod tests {
         assert_eq!(title(long, long), None);
         // The start of a message can be what it is about.
         assert!(title("電子報開信率", "電子報開信率掉了一半，可能是什麼原因？").is_some());
+        let clause = "電子報開信率與點擊率在過去三個月的變化趨勢";
+        assert!(title(clause, &format!("{clause}，幫我畫成圖表並說明原因")).is_some());
+        assert_eq!(title(&format!("{clause}，幫我畫成圖表"), &format!("{clause}，幫我畫成圖表並說明原因")), None);
+        assert_eq!(title(clause, &format!("{clause}？")), None);
+        // What it is called already, and a URL, which it was called without.
+        assert_eq!(title("幫我整理成三點", "https://example.com/a 幫我整理成三點"), None);
+        assert_eq!(title("Summarise https://example.com/a", "Summarise https://example.com/a, please"), None);
         assert_eq!(title("Fix the login page", "fix the login page"), None);
         assert_eq!(title("Compare the quarterly...", "Compare the quarterly newsletter numbers with last year"), None);
     }
@@ -477,6 +488,8 @@ done"#;
             may_go_unanswered: false,
             asked_by: None,
             opened_as: opened_as.map(str::to_string),
+            work: None,
+            stopped: None,
         };
         dispatcher.submit("discord:3".into(), place, server.clone(), message).await.unwrap();
         // Past the agent's title, so that a second rename is seen.
