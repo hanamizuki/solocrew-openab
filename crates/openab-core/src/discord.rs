@@ -1474,6 +1474,9 @@ impl EventHandler for Handler {
             _ => false,
         };
         let user_allowed = user_allowed || by_list;
+        // fork: what is said outside a turn is for its author too, as an answer to a command that has their words in it. Not
+        // before the ambient part, which keeps the adapter of its first message.
+        let adapter = adapter.asked_by(asked_by.clone()).unwrap_or(adapter);
         let home = home_route(
             in_home,
             msg.kind,

@@ -569,6 +569,9 @@ async fn ambient_consumer_loop(
         // Build the batch payload.
         let session_key = format!("ambient:{}:{}", channel_ref.platform, channel_id);
         let content_blocks = build_ambient_payload(&batch, &instructions);
+        // fork: what it posts is for them all, also who may not talk to the bot itself.
+        let senders = batch.iter().map(|msg| msg.sender_id.clone()).collect();
+        let adapter = adapter.asked_by(Some(senders)).unwrap_or_else(|| Arc::clone(&adapter));
 
         // Debug mode: notify channel that a flush is happening.
         if config.debug {

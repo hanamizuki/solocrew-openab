@@ -1646,6 +1646,29 @@ mod tests {
         assert_eq!(turns.iter().map(|turn| turn.adapter).collect::<Vec<_>>(), ["501", "500"]);
     }
 
+    /// fork: an ambient turn takes what anyone in the channel said, also who may not talk to the bot itself.
+    #[tokio::test(start_paused = true)]
+    async fn an_ambient_turn_posts_for_all_it_heard() {
+        let ambient = crate::ambient::AmbientDispatcher::new(crate::config::AmbientConfig {
+            enabled: true,
+            flush_max_messages: 2,
+            ..Default::default()
+        });
+        let mock = Arc::new(MockDispatchTarget::new());
+        for id in ["500", "501", "502", "502"] {
+            let msg = crate::ambient::AmbientMessage {
+                sender_name: "u".into(),
+                sender_id: id.into(),
+                prompt: "hi".into(),
+                extra_blocks: vec![],
+                arrived_at: std::time::Instant::now(),
+            };
+            ambient.submit("T", make_channel("T"), Arc::new(MockChatAdapter("mock")), mock.clone(), msg).await;
+        }
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        assert_eq!(mock.calls().iter().map(|turn| turn.adapter).collect::<Vec<_>>(), ["500 501", "502 502"]);
+    }
+
     /// fork: the owner's `[[title:…]]` is taken and carried out, one in a request reaches the agent as it is.
     #[tokio::test]
     async fn directives_in_a_request_are_words() {
