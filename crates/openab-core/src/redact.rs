@@ -39,9 +39,24 @@ fn hash_tag(uuid: &str) -> String {
     format!("#{short}")
 }
 
+/// fork: `s` with a `…` for each key it has in an `Authorization` header, as a conversation is told of its tools.
+pub fn redact_keys(s: &str) -> std::borrow::Cow<'_, str> {
+    static KEY_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(bearer) [\w.~+/=-]+").unwrap());
+    KEY_RE.replace_all(s, "$1 …")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::redact_session_ids;
+    use super::{redact_keys, redact_session_ids};
+
+    #[test]
+    fn a_key_in_a_header_is_left_out_whatever_is_around_it() {
+        let told = r#"{"headers":[{"name":"Authorization","value":"Bearer aB3_-x"}],"cwd":"/w"}"#;
+        assert_eq!(redact_keys(told), r#"{"headers":[{"name":"Authorization","value":"Bearer …"}],"cwd":"/w"}"#);
+        assert_eq!(redact_keys("authorization: bearer aB3_-x, bearer y"), "authorization: bearer …, bearer …");
+        assert_eq!(redact_keys("forebearer said"), "forebearer said");
+    }
 
     /// A table, not a single vector — the branch structure is what needs pinning.
     ///

@@ -14,6 +14,8 @@ mod unified_adapter;
 mod acp_tunnel;
 #[cfg(feature = "acp")]
 mod acp_tunnel_source;
+#[cfg(feature = "discord")]
+mod solocrew_tools; // fork
 use openab_core::acp;
 use openab_core::adapter::{self, AdapterRouter};
 use openab_core::bot_turns;
@@ -320,6 +322,22 @@ fn platform_trust_override(
     }
 }
 
+/// Root-side adapter: exposes a `SessionTokens` registry, the facade's or that of the tools of our own, through
+/// core's `SessionTokenRegistrar` hook (core cannot depend on openab-mcp).
+#[cfg(any(feature = "acp", feature = "discord"))]
+struct Registrar(openab_mcp::mcp::sources::SessionTokens);
+
+#[cfg(any(feature = "acp", feature = "discord"))]
+impl openab_core::acp::SessionTokenRegistrar for Registrar {
+    fn mint(&self, channel_id: &str) -> String {
+        self.0.mint(channel_id)
+    }
+    fn revoke(&self, token: &str) {
+        // Token-specific: a late teardown must not strip the successor's live token (R1).
+        self.0.revoke_token(token)
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -576,7 +594,7 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "acp")]
     let pool_inner = pool_inner.with_facade_sessions(
         facade_serving.then(|| {
-            Arc::new(acp_tunnel_source::FacadeRegistrar(facade_sessions.clone()))
+            Arc::new(Registrar(facade_sessions.clone()))
                 as Arc<dyn openab_core::acp_mcp::SessionTokenRegistrar>
         }),
         facade_serving.then(|| {
@@ -586,6 +604,12 @@ async fn main() -> anyhow::Result<()> {
             )
         }),
     );
+    // fork
+    #[cfg(feature = "discord")]
+    let pool_inner = match &cfg.discord {
+        Some(discord) => pool_inner.with_tools(solocrew_tools::start(discord).await),
+        None => pool_inner,
+    };
     let pool = Arc::new(pool_inner);
     let ttl_secs = cfg.pool.session_ttl_hours * 3600;
 

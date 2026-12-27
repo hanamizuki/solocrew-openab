@@ -5,7 +5,7 @@ pub mod pool;
 pub mod protocol;
 
 pub use connection::ContentBlock;
-pub use pool::SessionPool;
+pub use pool::{SessionPool, SessionTokenRegistrar, Tools};
 pub use protocol::{
     classify_notification, classify_workflow_signal, is_foreign_session_update, parse_turn_result,
     AcpEvent, TurnResult, WorkflowSignal,

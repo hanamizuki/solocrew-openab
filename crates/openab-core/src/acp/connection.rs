@@ -211,6 +211,9 @@ pub struct AcpConnection {
     pub config_options: Vec<ConfigOption>,
     /// fork: text for the agent to add to its system prompt (`[agent].system_prompt`); empty for none.
     pub system_prompt: String,
+    /// fork: an MCP server the conversation is told of, if the agent takes one by HTTP, which it says as it starts.
+    pub tools: Option<Value>,
+    pub takes_http_servers: bool,
     pub last_active: Instant,
     pub activity: Arc<SessionActivity>,
     pub session_reset: bool,
@@ -359,7 +362,7 @@ pub(crate) async fn run_reader_loop<R, W>(
             Ok(m) => m,
             Err(_) => continue,
         };
-        debug!(line = line.trim(), "acp_recv");
+        debug!(line = %crate::redact::redact_keys(line.trim()), "acp_recv");
 
         // Agent-to-client requests must be classified before outbound response matching.
         if let (Some(method), Some(agent_request_id)) = (msg.method.as_deref(), msg.id.clone()) {
@@ -573,7 +576,7 @@ impl AcpConnection {
                                     .filter(|c| !c.is_control() || *c == '\t')
                                     .collect();
                                 if !sanitized.is_empty() {
-                                    tracing::warn!(agent = %cmd_name, "{sanitized}");
+                                    tracing::warn!(agent = %cmd_name, "{}", crate::redact::redact_keys(&sanitized));
                                 }
                             }
                         }
@@ -613,6 +616,8 @@ impl AcpConnection {
             agent_name: String::new(),
             config_options: Vec::new(),
             system_prompt: String::new(),
+            tools: None,
+            takes_http_servers: false,
             last_active: Instant::now(),
             activity,
             session_reset: false,
@@ -636,7 +641,7 @@ impl AcpConnection {
     }
 
     pub(crate) async fn send_raw(&self, data: &str) -> Result<()> {
-        debug!(data = data.trim(), "acp_send");
+        debug!(data = %crate::redact::redact_keys(data.trim()), "acp_send");
         // A hung agent can stop draining stdin; bound the write so callers
         // (and the mutexes they hold) can never block on it indefinitely.
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -697,6 +702,9 @@ impl AcpConnection {
             .and_then(|c| c.get("loadSession"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        self.takes_http_servers = result
+            .and_then(|r| r.pointer("/agentCapabilities/mcpCapabilities/http"))
+            .is_some_and(|v| v == true);
         info!(
             agent = agent_name,
             load_session = self.supports_load_session,
@@ -718,10 +726,13 @@ impl AcpConnection {
         self.session_new_with_meta(cwd, None).await
     }
 
-    /// fork: `params` of `session/new` or `session/load` with `system_prompt`, as ACP's `systemPrompt` has it.
+    /// fork: `params` of `session/new` or `session/load` with `system_prompt`, as ACP's `systemPrompt` has it, and `tools`.
     fn prompted(&self, mut params: Value) -> Value {
         if !self.system_prompt.is_empty() {
             params["systemPrompt"] = json!({"mode": "append", "content": [{"type": "text", "text": self.system_prompt}]});
+        }
+        if let Some(tools) = self.tools.as_ref().filter(|_| self.takes_http_servers) {
+            params["mcpServers"] = json!([tools]);
         }
         params
     }
