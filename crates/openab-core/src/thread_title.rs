@@ -488,6 +488,7 @@ done"#;
             may_go_unanswered: false,
             opened_as: opened_as.map(str::to_string),
             work: None,
+            stopped: None,
         };
         dispatcher.submit("discord:3".into(), place, server.clone(), message).await.unwrap();
         // Past the agent's title, so that a second rename is seen.

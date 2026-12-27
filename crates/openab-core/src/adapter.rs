@@ -397,6 +397,18 @@ impl Drop for TypingGuard {
     }
 }
 
+/// fork: what the agent said as it gave up while the chat couldn't be reached either.
+#[derive(Debug)]
+pub struct GaveUp(pub String);
+
+impl std::fmt::Display for GaveUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GaveUp {}
+
 #[async_trait]
 pub trait ChatAdapter: Send + Sync + 'static {
     /// Platform name for logging and session key namespacing.
@@ -411,6 +423,17 @@ pub trait ChatAdapter: Send + Sync + 'static {
     /// its own (`[discord] base_url`).
     async fn delivery_limit(&self, _content: &str) -> usize {
         self.message_limit()
+    }
+
+    /// fork: waits until `channel` can be reached, before an answer goes out: nobody writes that a second time. Whether it
+    /// had to wait.
+    async fn reach(&self, _channel: &ChannelRef) -> bool {
+        false
+    }
+
+    /// fork: the same, but that what it sends and edits is tried again when the chat can't be reached.
+    fn patient(&self) -> Option<Arc<dyn ChatAdapter>> {
+        None
     }
 
     /// Send a new message, returns a reference to the sent message.
@@ -987,6 +1010,7 @@ impl AdapterRouter {
                     // so late responses cannot leak into the next prompt.
                     let mut response_error: Option<String> = None;
                     let mut turn_result = TurnResult::default();
+                    let mut has_failed = false; // fork
                     let prompt_start = tokio::time::Instant::now();
                     loop {
                         let notification = tokio::select! {
@@ -1052,6 +1076,7 @@ impl AdapterRouter {
                             }
                             break;
                         }
+                        has_failed = crate::acp::protocol::has_failed(&notification).unwrap_or(has_failed); // fork
 
                         if let (Some(_), Some(sid)) = (relay, parent_sid.as_deref()) {
                             // Workflow step sessions share this agent process; their
@@ -1315,6 +1340,19 @@ impl AdapterRouter {
                     // Stop typing before the final write: a refresh landing
                     // after the reply would show "typing…" again for seconds.
                     drop(typing);
+                    // fork: without a network the agent gave up too, and `dispatch_batch` has it go on now that there is one.
+                    // Codex's turn ends like any other then, and Antigravity's with that in its last line.
+                    let last = text_buf.trim().rsplit('\n').next().unwrap_or_default();
+                    let gave_up = response_error.is_some() || has_failed || last.starts_with("⚠ ");
+                    if adapter.reach(&thread_channel).await && gave_up {
+                        if let Some(msg) = placeholder_slot.and_then(|slot| slot.lock().unwrap().take()) {
+                            let _ = adapter.delete_message(&msg).await;
+                        }
+                        let why = response_error.unwrap_or_else(|| last.trim_start_matches("⚠ ").into());
+                        return Err(GaveUp(why).into());
+                    }
+                    let _posting = crate::busy::posting().await; // fork
+                    let adapter = adapter.patient().unwrap_or(adapter); // fork
 
                     // In send-once mode, deliver only the final answer block —
                     // the text after the last tool call — so inter-tool narration

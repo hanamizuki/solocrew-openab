@@ -62,8 +62,11 @@ pub struct BufferedMessage {
     pub may_go_unanswered: bool,
     /// fork: the name of the thread the bot opened for this message; `None` where it opened none, or its name stays.
     pub opened_as: Option<String>,
-    /// fork: says that the bot is at work on it until this is dropped. `submit` puts one here for its conversation.
+    /// fork: says that the bot is at work on it until this is dropped. `submit` puts one here where there is none.
     pub work: Option<crate::busy::Work>,
+    /// fork: the agent was cut off in the middle of this. It goes on in the same conversation, and where that is gone this
+    /// is said instead.
+    pub stopped: Option<&'static str>,
 }
 
 /// How `thread_key` is built for the dispatcher's per-thread map.
@@ -152,6 +155,11 @@ pub trait DispatchTarget: Send + Sync + 'static {
         None
     }
 
+    /// fork: whether the session couldn't be gone on with, so that its agent begins anew.
+    async fn is_reset(&self, _session_key: &str) -> bool {
+        false
+    }
+
     /// Drive one ACP turn with the pre-packed `content_blocks`.
     #[allow(clippy::too_many_arguments)]
     async fn stream_prompt_blocks(
@@ -192,6 +200,11 @@ impl DispatchTarget for AdapterRouter {
     async fn titles(&self, session_key: &str) -> Option<crate::thread_title::Titles> {
         let titles = self.pool().with_connection(session_key, |conn| Box::pin(async move { Ok(conn.titles()) }));
         titles.await.ok().flatten()
+    }
+
+    async fn is_reset(&self, session_key: &str) -> bool {
+        let is_reset = self.pool().with_connection(session_key, |conn| Box::pin(async move { Ok(conn.session_reset) }));
+        is_reset.await.unwrap_or(false)
     }
 
     async fn stream_prompt_blocks(
@@ -352,7 +365,11 @@ impl Dispatcher {
         adapter: Arc<dyn ChatAdapter>,
         mut msg: BufferedMessage,
     ) -> Result<(), DispatchError> {
-        msg.work = crate::busy::begin(Some((&thread_channel.channel_id, &msg.trigger_msg.message_id))); // fork
+        // fork
+        match &msg.work {
+            Some(work) => work.goes_on_in(&thread_channel.channel_id),
+            None => msg.work = crate::busy::begin(Some((&thread_channel.channel_id, &msg.trigger_msg.message_id))),
+        }
         let cap = self.max_buffered_messages;
         let target = Arc::clone(&self.target);
         let max_tokens = self.max_batch_tokens;
@@ -704,7 +721,7 @@ async fn dispatch_batch(
     // fork: where the agent works and what a thread is called are the owner's to say: in a request they are words.
     let parse_result = batch
         .first()
-        .filter(|first| !first.is_request)
+        .filter(|first| !first.is_request && first.stopped.is_none())
         .map(|first_msg| crate::directives::parse_directives(&first_msg.prompt));
 
     // Tentatively resolve [[ws:...]] — if resolution fails and the session turns out to
@@ -738,6 +755,20 @@ async fn dispatch_batch(
             return;
         }
     };
+
+    // fork: what a new conversation knows nothing of can't be gone on with. What was said there since is answered.
+    if batch.iter().any(|msg| msg.stopped.is_some()) && (created_now || target.is_reset(&session_key).await) {
+        let (gone, rest): (Vec<_>, Vec<_>) = batch.into_iter().partition(|msg| msg.stopped.is_some());
+        batch = rest;
+        // Another bot isn't waiting for it: its owner sees what became of that one.
+        for msg in gone.iter().filter(|msg| msg.recipient.is_none()) {
+            crate::busy::say_it_stopped(adapter.as_ref(), &dispatch_channel, &msg.trigger_msg, msg.stopped.unwrap_or_default()).await;
+        }
+        if batch.is_empty() {
+            target.discard_session(&session_key).await;
+            return;
+        }
+    }
 
     // fork: taken here, as the owner's own `[[title:…]]` comes before the agent's.
     let mut opened_as = batch.first_mut().and_then(|m| m.opened_as.take());
@@ -798,6 +829,7 @@ async fn dispatch_batch(
         }
     }
 
+    let goes_on = batch.iter().any(|msg| msg.stopped.is_some()); // fork
     for msg in batch {
         let mut event_blocks =
             AdapterRouter::pack_arrival_event(&msg.sender_json, &msg.prompt, msg.extra_blocks);
@@ -815,7 +847,11 @@ async fn dispatch_batch(
     ));
     // 👀 already applied above; skip set_queued() to avoid double-reaction.
 
-    let result = target
+    work.iter().flatten().for_each(crate::busy::Work::is_given); // fork
+    // fork: for when it has to go on, which is once, whatever it was cut off by: all but the images, which it has by then.
+    let is_text = |block: &&ContentBlock| matches!(block, ContentBlock::Text { .. });
+    let mut again: Vec<_> = content_blocks.iter().filter(is_text).cloned().collect();
+    let mut result = target
         .stream_prompt_blocks(
             adapter,
             &session_key,
@@ -823,14 +859,42 @@ async fn dispatch_batch(
             &dispatch_channel,
             reactions.clone(),
             other_bot_present,
-            recipient,
+            recipient.clone(),
             may_go_unanswered,
         )
         .await;
 
+    // fork: it gave up while there was no network, and now there is one. A conversation that is gone knows nothing of it.
+    if !goes_on
+        && result.as_ref().is_err_and(|e| e.is::<crate::adapter::GaveUp>())
+        && matches!(target.ensure_session(&session_key, None).await, Ok(false))
+        && !target.is_reset(&session_key).await
+    {
+        info!(session_key, "the network is back: going on with an answer");
+        work.iter().flatten().for_each(crate::busy::Work::is_again);
+        // Within the first message, which its sender's context begins.
+        again.insert(1, ContentBlock::Text { text: crate::busy::GOES_ON.into() });
+        result = target
+            .stream_prompt_blocks(
+                adapter,
+                &session_key,
+                again,
+                &dispatch_channel,
+                reactions.clone(),
+                other_bot_present,
+                recipient,
+                may_go_unanswered,
+            )
+            .await;
+    }
+
     // fork: it is answered, whatever becomes of its reactions. What went wrong is still to be told.
     if result.is_ok() {
         drop(work);
+        // What the bot said of an earlier one that stopped is over.
+        if let Some(message_id) = crate::busy::told(&dispatch_channel.channel_id) {
+            let _ = adapter.delete_message(&MessageRef { channel: dispatch_channel.clone(), message_id }).await;
+        }
     }
 
     // In assistant status mode, all status is conveyed via
@@ -1433,6 +1497,8 @@ mod tests {
     #[derive(Clone)]
     struct RecordedDispatch {
         block_count: usize,
+        /// fork: how many of them say that it had begun before.
+        notes: usize,
         /// fork: the last text block.
         words: String,
         other_bot_present: bool,
@@ -1450,6 +1516,8 @@ mod tests {
         stream_err: Mutex<Option<String>>,
         /// fork: a turn doesn't end while a test holds this.
         held: tokio::sync::Mutex<()>,
+        /// fork: how many turns the agent gives up on, without a network.
+        gives_up: Mutex<usize>,
     }
 
     impl MockDispatchTarget {
@@ -1460,6 +1528,7 @@ mod tests {
                 ensure_err: Mutex::new(None),
                 stream_err: Mutex::new(None),
                 held: Default::default(),
+                gives_up: Default::default(),
             }
         }
 
@@ -1490,7 +1559,7 @@ mod tests {
             if let Some(msg) = self.ensure_err.lock().unwrap().take() {
                 return Err(anyhow::anyhow!(msg));
             }
-            Ok(true)
+            Ok(self.calls().is_empty()) // fork: as long as nothing was said in it
         }
 
         async fn discard_session(&self, _session_key: &str) {}
@@ -1508,6 +1577,10 @@ mod tests {
         ) -> Result<()> {
             self.calls.lock().unwrap().push(RecordedDispatch {
                 block_count: content_blocks.len(),
+                notes: content_blocks
+                    .iter()
+                    .filter(|block| matches!(block, ContentBlock::Text { text } if text == crate::busy::GOES_ON))
+                    .count(),
                 words: content_blocks
                     .iter()
                     .rev()
@@ -1523,6 +1596,11 @@ mod tests {
             let _ = self.held.lock().await;
             if let Some(msg) = self.stream_err.lock().unwrap().take() {
                 return Err(anyhow::anyhow!(msg));
+            }
+            let mut gives_up = self.gives_up.lock().unwrap();
+            if *gives_up > 0 {
+                *gives_up -= 1;
+                return Err(crate::adapter::GaveUp("no network".into()).into());
             }
             Ok(())
         }
@@ -1598,6 +1676,7 @@ mod tests {
             may_go_unanswered: false,
             opened_as: None,
             work: None,
+            stopped: None,
         }
     }
 
@@ -1850,6 +1929,61 @@ mod tests {
 
     /// fork
     #[tokio::test]
+    async fn what_was_cut_off_isnt_gone_on_with_in_a_new_conversation() {
+        let file = crate::busy::file_for_tests();
+        let is_told = || std::fs::read_to_string(file).unwrap().lines().any(|line| line == "told busy-3 mock-msg");
+        let mock = Arc::new(MockDispatchTarget::new());
+        let d = Dispatcher::with_idle_timeout(
+            mock.clone(),
+            10,
+            24_000,
+            BatchGrouping::Thread,
+            DEFAULT_CONSUMER_IDLE_TIMEOUT,
+        );
+        let submit = |words, stopped| {
+            let msg = BufferedMessage { stopped, ..make_msg(words, 10) };
+            d.submit("mock:busy-3".into(), make_channel("busy-3"), Arc::new(MockChatAdapter("mock")), msg)
+        };
+        submit("one", Some("It stopped.")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!((mock.calls().len(), is_told()), (0, true));
+        // The next one is answered there, and with that what was said of the one before is over.
+        submit("two", None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!((mock.calls().len(), is_told()), (1, false));
+    }
+
+    /// fork
+    #[tokio::test]
+    async fn what_the_agent_gave_up_on_without_a_network_is_gone_on_with_once() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let d = Dispatcher::with_idle_timeout(
+            mock.clone(),
+            10,
+            24_000,
+            BatchGrouping::Thread,
+            DEFAULT_CONSUMER_IDLE_TIMEOUT,
+        );
+        let submit = async |msg| {
+            d.submit("mock:t".into(), make_channel("t"), Arc::new(MockChatAdapter("mock")), msg).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        // One that is there: a new conversation isn't gone on with.
+        submit(make_msg("first", 10)).await;
+        // Given up on that often, and cut off before or not, it is given to the agent so often.
+        for (gives_up, stopped, turns) in [(1, None, 2), (2, None, 2), (1, Some("It stopped."), 1), (0, None, 1)] {
+            *mock.gives_up.lock().unwrap() = gives_up;
+            let before = mock.calls().len();
+            let image = ContentBlock::Image { media_type: "image/png".into(), data: "x".into() };
+            submit(BufferedMessage { stopped, extra_blocks: vec![image], ..make_msg("words", 10) }).await;
+            let given: Vec<_> = mock.calls()[before..].iter().map(|call| (call.block_count, call.notes, call.words.clone())).collect();
+            // Its sender, its words and its image; then with the note in place of the image.
+            assert_eq!(given, [(3, 0, "words".to_string()), (3, 1, "words".to_string())][..turns], "{gives_up} {stopped:?}");
+        }
+    }
+
+    /// fork
+    #[tokio::test]
     async fn the_file_has_each_message_until_it_is_answered_or_called_off() {
         let file = crate::busy::file_for_tests();
         let said = |thread: &str| {
@@ -1877,7 +2011,7 @@ mod tests {
         submit("busy-2", "three").await.unwrap();
         soon().await;
         assert_eq!(mock.calls().len(), 2, "one waits");
-        assert_eq!((said("busy-1"), said("busy-2")), (vec!["m-one".into(), "m-two".into()], vec!["m-three".to_string()]));
+        assert_eq!((said("busy-1"), said("busy-2")), (vec!["m-one given".into(), "m-two".into()], vec!["m-three given".to_string()]));
         d.cancel_buffered_thread("mock", "busy-2");
         soon().await;
         assert_eq!((said("busy-1").len(), said("busy-2").len()), (2, 0), "one was called off");
