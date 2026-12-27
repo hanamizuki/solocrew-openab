@@ -1,4 +1,5 @@
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Byte index after at most `max_chars` (>=1) Unicode scalar values — a last-resort
 /// split used ONLY when a single grapheme cluster is itself wider than the target width.
@@ -228,19 +229,45 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
     chunks
 }
 
-/// Shorten a prompt into a thread title: one line without who is mentioned, GitHub URLs collapsed, 40 chars at most.
+/// Shorten a prompt into a thread title: one line without who is mentioned or URLs, those of GitHub issues collapsed, as
+/// wide as 40 letters at most. A Chinese character is as wide as two.
 pub fn shorten_thread_name(prompt: &str) -> String {
     use std::sync::LazyLock;
     static GH_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"https?://github\.com/([^/]+/[^/]+)/(issues|pull)/(\d+)").unwrap()
+        regex::Regex::new(&format!(r"https?://github\.com/([^/]+/[^/]+)/(issues|pull)/(\d+)(?:[/?#][^{NOT_URL}]*)?")).unwrap()
     });
+    // Brackets round a URL alone, and what comes between one and a mark after it.
+    static LEFT_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"[(（]\s*\n\s*[)）]|[，、；：]?\s*\n\s*([，。、；：！？）」』】])").unwrap());
     let cleaned = without_ids_and_links(&GH_RE.replace_all(prompt, "$1#$3"));
-    if cleaned.is_empty() {
+    // A URL is a line break in between, of which there are none otherwise.
+    let words = one_line(&LEFT_RE.replace_all(&URL_RE.replace_all(&cleaned, "\n"), "$1"));
+    // Where hardly more than "Summarise" or "幫我看一下" is left, what site it is about tells more.
+    let name = if words.width() >= 12 { words.into() } else { URL_RE.replace_all(&cleaned, "$1") };
+    let name = name.trim_matches(LOOSE);
+    if name.is_empty() {
         // Nothing but mentions, or a picture alone: a thread can't be opened without a name.
         return "New conversation".to_string();
     }
-    shorten_at_word(&cleaned, 40)
+    let mut room = 40;
+    let fits = |c: &char| {
+        // At least one, as the server counts characters, those that show nothing among them.
+        room -= c.width().unwrap_or(0).max(1) as i32;
+        room >= 0
+    };
+    shorten_at_word(name, name.chars().take_while(fits).count())
 }
+
+/// What no name ends with.
+const LOOSE: [char; 9] = [' ', ',', ';', ':', '，', '。', '；', '：', '、'];
+
+/// What a URL ends before: Chinese may follow with no space.
+const NOT_URL: &str = r"\s)>\x{2E80}-\x{9FFF}\x{FF00}-\x{FFEF}";
+
+/// A URL, its host for `$1`, with the brackets that are part of it.
+static URL_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(&format!(r"https?://([^/?#{NOT_URL}]+)(?:\([^{NOT_URL}]*\)|[^{NOT_URL}])*")).unwrap()
+});
 
 /// One line without mentions of people, roles and channels and custom emoji, which are IDs here, without the @(role)
 /// and @(user) that resolve_mentions() leaves, and with a Markdown link's words alone.
@@ -266,11 +293,6 @@ pub(crate) fn is_cjk(c: char) -> bool {
 /// a space if it can.
 /// shortcut: a Chinese clause longer than `max` may be cut inside a word, telling words apart takes a dictionary.
 pub(crate) fn shorten_at_word(line: &str, max: usize) -> String {
-    use std::sync::LazyLock;
-    static URL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        let other = r"\s)>\x{2E80}-\x{9FFF}\x{FF00}-\x{FFEF}";
-        regex::Regex::new(&format!("https?://([^/?#{other}]+)[^{other}]*")).unwrap()
-    });
     if line.chars().count() <= max {
         return line.to_string();
     }
@@ -308,7 +330,7 @@ pub(crate) fn shorten_at_word(line: &str, max: usize) -> String {
         .or_else(|| (8..=max).rev().find(|i| "/_-.".contains(chars[i - 1])))
         .unwrap_or(max);
     let start: String = chars[..end].iter().collect();
-    format!("{}...", start.trim_end_matches([' ', ',', ';', ':', '，', '。', '；', '：', '、']))
+    format!("{}...", start.trim_end_matches(LOOSE))
 }
 
 /// Truncate a string to at most `limit` Unicode characters, keeping the tail
@@ -326,16 +348,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_thread_is_named_after_its_first_message() {
-        for (prompt, name) in [
-            ("Fix the login page", "Fix the login page"),
-            ("<@123> 幫我看一下\n\n這個", "幫我看一下 這個"),
-            ("ask <@!123>, @(role) and <#45> about it", "ask, and about it"),
-            ("see https://github.com/juno/hazel/pull/12", "see juno/hazel#12"),
-            // Nothing but a mention, or a picture, still has to open a thread.
-            ("<@123>", "New conversation"),
-            ("", "New conversation"),
-            ("看 [這篇](https://example.com/a) 和 <https://example.com/b>", "看 這篇 和 https://example.com/b"),
+    fn a_line_is_cut_between_words() {
+        for (line, name) in [
             // Not a greeting alone.
             (
                 "你好，請問一下，這個關於室內植物照顧方式的長篇文章要怎麼整理才能直接貼到我們的網站上面給大家看",
@@ -391,10 +405,57 @@ mod tests {
             ),
             ("看https://example.com/a/very/long/path/of/a/page這篇寫了什麼", "看example.com這篇寫了什麼"),
         ] {
-            assert_eq!(shorten_thread_name(prompt), name);
+            assert_eq!(shorten_at_word(line, 40), name);
         }
         // One word longer than a name is all that is cut in the middle.
-        assert_eq!(shorten_thread_name(&"a".repeat(50)), format!("{}...", "a".repeat(40)));
+        assert_eq!(shorten_at_word(&"a".repeat(50), 40), format!("{}...", "a".repeat(40)));
+    }
+
+    #[test]
+    fn a_thread_is_named_after_the_start_of_its_message() {
+        for (prompt, name) in [
+            ("Fix the login page", "Fix the login page"),
+            ("<@123> 幫我看一下\n\n這個", "幫我看一下 這個"),
+            ("ask <@!123>, @(role) and <#45> about it", "ask, and about it"),
+            // Nothing but a mention, or a picture, still has to open a thread.
+            ("<@123>", "New conversation"),
+            ("", "New conversation"),
+            ("：", "New conversation"),
+            ("👍", "👍"),
+            // A Chinese character is as wide as two letters.
+            ("Compare the quarterly newsletter numbers with last year", "Compare the quarterly newsletter numbers..."),
+            ("幫我想三個週末可以帶小孩去的活動，下雨也可以去，各用一句話", "幫我想三個週末可以帶小孩去的活動..."),
+            ("幫我看 README 怎麼寫比較清楚，給一個建議就好", "幫我看 README 怎麼寫比較清楚..."),
+            ("這週電子報的開信率為什麼掉了一半左右呢", "這週電子報的開信率為什麼掉了一半左右呢"),
+            ("這週電子報的開信率為什麼掉了一半左右呢？？", "這週電子報的開信率為什麼掉了一半左右呢？..."),
+            ("이번 주 뉴스레터 오픈율이 왜 절반으로 떨어졌는지 원인을 알려 줘", "이번 주 뉴스레터 오픈율이 왜 절반으로..."),
+            // Without URLs, but for an issue's number.
+            ("see https://github.com/juno/hazel/pull/12", "see juno/hazel#12"),
+            ("Look at https://github.com/juno/hazel/pull/12#issuecomment-3567890123", "Look at juno/hazel#12"),
+            ("看https://github.com/juno/hazel/pull/12/files的改動", "看juno/hazel#12的改動"),
+            ("看https://github.com/juno/hazel/pull/12,https://github.com/juno/hazel/pull/13", "看juno/hazel#12,juno/hazel#13"),
+            ("Summarise https://example.com/a/path?with=query&and=more please", "Summarise please"),
+            ("看https://example.com/a/page這篇寫了什麼", "看 這篇寫了什麼"),
+            ("幫我整理這篇：https://example.com/a", "幫我整理這篇"),
+            ("https://example.com/a\n\n幫我整理成三點", "幫我整理成三點"),
+            ("https://example.com/a，幫我整理成三點", "幫我整理成三點"),
+            // Nor what stood around them.
+            ("整理這篇（https://example.com/a）的重點", "整理這篇的重點"),
+            ("幫我看https://example.com/a，整理成三點", "幫我看，整理成三點"),
+            ("幫我整理這篇：https://example.com/a，然後列三個重點", "幫我整理這篇，然後列三個重點"),
+            ("為什麼 useEffect(() => {}, []) 會跑兩次", "為什麼 useEffect(() => {}, []) 會跑兩次"),
+            ("Summarise https://en.wikipedia.org/wiki/Rust_(language) please", "Summarise please"),
+            // Their host where hardly anything else is left.
+            ("看 [這篇](https://example.com/a) 和 <https://example.com/b>", "看 這篇 和 example.com"),
+            ("Summarise https://example.com/a", "Summarise example.com"),
+            ("幫我把 https://a.example/x 換成 https://b.example/y", "幫我把 a.example 換成 b.example"),
+            ("https://example.com/a/page", "example.com"),
+            ("看 https://example.com/a/page", "看 example.com"),
+        ] {
+            assert_eq!(shorten_thread_name(prompt), name);
+        }
+        // Seven characters each, most of which show nothing. A name of over 100 is refused.
+        assert!(shorten_thread_name(&"\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}".repeat(20)).chars().count() < 50);
     }
 
     #[test]
