@@ -468,6 +468,16 @@ pub(crate) fn session_title(msg: &JsonRpcMessage) -> Option<(String, String)> {
     Some((text(params.get("sessionId"))?, text(update.get("title"))?))
 }
 
+/// fork: whether the turn has failed so far, where that is what it says. One of Codex's that failed ends like any other.
+pub fn has_failed(msg: &JsonRpcMessage) -> Option<bool> {
+    let status = msg.params.as_ref()?.pointer("/update/_meta/codex/threadStatus/type")?;
+    match status.as_str()? {
+        "systemError" => Some(true),
+        "active" => Some(false),
+        _ => None,
+    }
+}
+
 pub fn classify_notification(msg: &JsonRpcMessage) -> Option<AcpEvent> {
     let params = msg.params.as_ref()?;
     let update = params.get("update")?;

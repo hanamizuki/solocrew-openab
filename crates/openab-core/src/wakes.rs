@@ -13,7 +13,7 @@
 
 use crate::acp::connection::AcpConnection;
 use crate::acp::pool::WAKE_KEY;
-use crate::acp::protocol::{JsonRpcError, JsonRpcMessage};
+use crate::acp::protocol::{has_failed, JsonRpcError, JsonRpcMessage};
 use crate::acp::{classify_notification, AcpEvent, ContentBlock, SessionPool};
 use crate::adapter::{parse_output_directives, ChannelRef, ChatAdapter, NO_REPLY};
 use crate::discord::{works_in, DiscordAdapter};
@@ -791,12 +791,7 @@ impl Heard {
         {
             self.now.clear();
         }
-        // A turn of Codex's that failed ends like any other.
-        match at("/_meta/codex/threadStatus/type").and_then(Value::as_str) {
-            Some("systemError") => self.has_failed = true,
-            Some("active") => self.has_failed = false,
-            _ => {}
-        }
+        self.has_failed = has_failed(msg).unwrap_or(self.has_failed);
         // One that ends is no sign: it may have gone on in the background, while the agent reports.
         if at("/sessionUpdate") == Some(&json!("tool_call")) {
             self.has_worked = true;
@@ -903,7 +898,7 @@ fn is_passing(status: u16) -> bool {
 }
 
 /// Whether what went wrong is the network, or a server that can't answer right now.
-fn may_pass(e: &serenity::Error) -> bool {
+pub(crate) fn may_pass(e: &serenity::Error) -> bool {
     match e {
         serenity::Error::Http(HttpError::Request(_)) | serenity::Error::Other(_) => true,
         e => status_of(e).is_some_and(is_passing),

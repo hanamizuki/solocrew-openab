@@ -346,6 +346,22 @@ impl ChatAdapter for DiscordAdapter {
         limit.saturating_sub(wide).max(limit / 2)
     }
 
+    async fn reach(&self) -> bool {
+        let mut had_to_wait = false;
+        loop {
+            // On a connection from before the network was gone it may never end.
+            let asked = tokio::time::timeout(std::time::Duration::from_secs(10), self.http.get_gateway()).await;
+            if asked.is_ok_and(|said| !said.is_err_and(|e| crate::wakes::may_pass(&e))) {
+                return had_to_wait;
+            }
+            if !had_to_wait {
+                warn!("the server can't be reached: an answer waits for it");
+            }
+            had_to_wait = true;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    }
+
     async fn send_message(
         &self,
         channel: &ChannelRef,
@@ -1791,7 +1807,7 @@ impl EventHandler for Handler {
 
         // fork: right before its words and what is attached: that it had them before.
         if stopped.is_some() {
-            extra_blocks.insert(0, ContentBlock::Text { text: GOES_ON.into() });
+            extra_blocks.insert(0, ContentBlock::Text { text: crate::busy::GOES_ON.into() });
         }
 
         // fork: right before its words and what is attached: that it may be for another bot. Not where it starts a thread,
@@ -2417,11 +2433,6 @@ impl EventHandler for Handler {
 /// these words.
 const STOPPED: &str = "My answer stopped halfway.";
 const STOPPED_ZH: &str = "我的回答停在一半。";
-
-/// fork: goes before the words of a message the agent is given again as OpenAB was ended in the middle of its answer.
-const GOES_ON: &str = "You had begun to answer the message below when OpenAB was ended, so your answer stopped halfway. First \
-    look at how far you got. What you did last may be done although you never saw it end: check, and don't do it again. \
-    Then go on, and give your whole answer: what you had written of it isn't kept here, and breaks off in the chat.";
 
 /// fork: the message with that ID that is answered in `place`, as it comes from the gateway. `None` where it is gone.
 async fn find(http: &Http, place: ChannelId, id: &str) -> serenity::Result<Option<Message>> {

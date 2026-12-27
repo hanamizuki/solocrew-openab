@@ -828,6 +828,7 @@ async fn dispatch_batch(
         }
     }
 
+    let goes_on = batch.iter().any(|msg| msg.stopped.is_some()); // fork
     for msg in batch {
         let mut event_blocks =
             AdapterRouter::pack_arrival_event(&msg.sender_json, &msg.prompt, msg.extra_blocks);
@@ -846,7 +847,10 @@ async fn dispatch_batch(
     // 👀 already applied above; skip set_queued() to avoid double-reaction.
 
     work.iter().flatten().for_each(crate::busy::Work::is_given); // fork
-    let result = target
+    // fork: for when it has to go on, which is once, whatever it was cut off by: all but the images, which it has by then.
+    let is_text = |block: &&ContentBlock| matches!(block, ContentBlock::Text { .. });
+    let mut again: Vec<_> = content_blocks.iter().filter(is_text).cloned().collect();
+    let mut result = target
         .stream_prompt_blocks(
             adapter,
             &session_key,
@@ -854,10 +858,34 @@ async fn dispatch_batch(
             &dispatch_channel,
             reactions.clone(),
             other_bot_present,
-            recipient,
+            recipient.clone(),
             may_go_unanswered,
         )
         .await;
+
+    // fork: it gave up while there was no network, and now there is one. A conversation that is gone knows nothing of it.
+    if !goes_on
+        && result.as_ref().is_err_and(|e| e.is::<crate::adapter::GaveUp>())
+        && matches!(target.ensure_session(&session_key, None).await, Ok(false))
+        && !target.is_reset(&session_key).await
+    {
+        info!(session_key, "the network is back: going on with an answer");
+        work.iter().flatten().for_each(crate::busy::Work::is_again);
+        // Within the first message, which its sender's context begins.
+        again.insert(1, ContentBlock::Text { text: crate::busy::GOES_ON.into() });
+        result = target
+            .stream_prompt_blocks(
+                adapter,
+                &session_key,
+                again,
+                &dispatch_channel,
+                reactions.clone(),
+                other_bot_present,
+                recipient,
+                may_go_unanswered,
+            )
+            .await;
+    }
 
     // fork: it is answered, whatever becomes of its reactions. What went wrong is still to be told.
     if result.is_ok() {
@@ -1485,6 +1513,8 @@ mod tests {
         stream_err: Mutex<Option<String>>,
         /// fork: a turn doesn't end while a test holds this.
         held: tokio::sync::Mutex<()>,
+        /// fork: how many turns the agent gives up on, without a network.
+        gives_up: Mutex<usize>,
     }
 
     impl MockDispatchTarget {
@@ -1495,6 +1525,7 @@ mod tests {
                 ensure_err: Mutex::new(None),
                 stream_err: Mutex::new(None),
                 held: Default::default(),
+                gives_up: Default::default(),
             }
         }
 
@@ -1525,7 +1556,7 @@ mod tests {
             if let Some(msg) = self.ensure_err.lock().unwrap().take() {
                 return Err(anyhow::anyhow!(msg));
             }
-            Ok(true)
+            Ok(self.calls().is_empty()) // fork: as long as nothing was said in it
         }
 
         async fn discard_session(&self, _session_key: &str) {}
@@ -1558,6 +1589,11 @@ mod tests {
             let _ = self.held.lock().await;
             if let Some(msg) = self.stream_err.lock().unwrap().take() {
                 return Err(anyhow::anyhow!(msg));
+            }
+            let mut gives_up = self.gives_up.lock().unwrap();
+            if *gives_up > 0 {
+                *gives_up -= 1;
+                return Err(crate::adapter::GaveUp("no network".into()).into());
             }
             Ok(())
         }
@@ -1908,6 +1944,35 @@ mod tests {
         submit("two", None).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!((mock.calls().len(), is_told()), (1, false));
+    }
+
+    /// fork
+    #[tokio::test]
+    async fn what_the_agent_gave_up_on_without_a_network_is_gone_on_with_once() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let d = Dispatcher::with_idle_timeout(
+            mock.clone(),
+            10,
+            24_000,
+            BatchGrouping::Thread,
+            DEFAULT_CONSUMER_IDLE_TIMEOUT,
+        );
+        let submit = async |msg| {
+            d.submit("mock:t".into(), make_channel("t"), Arc::new(MockChatAdapter("mock")), msg).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        // One that is there: a new conversation isn't gone on with.
+        submit(make_msg("first", 10)).await;
+        // Given up on that often, and cut off before or not, it is given to the agent so often.
+        for (gives_up, stopped, turns) in [(1, None, 2), (2, None, 2), (1, Some("It stopped."), 1), (0, None, 1)] {
+            *mock.gives_up.lock().unwrap() = gives_up;
+            let before = mock.calls().len();
+            let image = ContentBlock::Image { media_type: "image/png".into(), data: "x".into() };
+            submit(BufferedMessage { stopped, extra_blocks: vec![image], ..make_msg("words", 10) }).await;
+            let given: Vec<_> = mock.calls()[before..].iter().map(|call| (call.block_count, call.words.clone())).collect();
+            // Its sender, its words and its image; then with the note, and without the image.
+            assert_eq!(given, vec![(3, "words".to_string()); turns], "{gives_up} {stopped:?}");
+        }
     }
 
     /// fork

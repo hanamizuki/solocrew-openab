@@ -21,6 +21,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static BUSY: OnceLock<Arc<Busy>> = OnceLock::new();
 
+/// Goes before the words of a message the agent is given again, as it was cut off in the middle of its answer.
+pub const GOES_ON: &str = "You had begun to answer the message below when you were cut off, so your answer stopped halfway. First \
+    look at how far you got. What you did last may be done although you never saw it end: check, and don't do it again. \
+    Then go on, and give your whole answer: what you had written of it isn't kept here, and breaks off in the chat.";
+
 const LEFT: &str = "left ";
 const TOLD: &str = "told ";
 
@@ -199,6 +204,11 @@ impl Work {
     /// The agent has it now.
     pub fn is_given(&self) {
         self.change(|on| on.is_given = true);
+    }
+
+    /// It gave up without a network, and goes on now, as it would after a restart.
+    pub fn is_again(&self) {
+        self.change(|on| on.is_again = true);
     }
 
     fn change(&self, how: impl FnOnce(&mut On)) {
