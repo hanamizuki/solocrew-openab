@@ -304,13 +304,15 @@ pub struct DiscordAdapter {
     http: Arc<Http>,
     /// fork: other bots read what it posts (`[discord] owner_bots`).
     owner_bots: bool,
+    /// fork: an answer waits for the server (`ChatAdapter::reach`), which is one given by `base_url`.
+    waits: bool,
     /// fork: what it sends goes out as soon as the server can be reached (`ChatAdapter::patient`).
     is_patient: bool,
 }
 
 impl DiscordAdapter {
     pub fn new(http: Arc<Http>) -> Self {
-        Self { http, owner_bots: false, is_patient: false }
+        Self { http, owner_bots: false, waits: false, is_patient: false }
     }
 
     /// Resolve the effective Discord channel ID from a ChannelRef.
@@ -372,13 +374,18 @@ impl ChatAdapter for DiscordAdapter {
         let Ok(id) = Self::resolve_channel(channel).parse::<ChannelId>() else {
             return false;
         };
-        let mut had_to_wait = false;
+        if !self.waits {
+            return false;
+        }
+        let (began, mut had_to_wait) = (tokio::time::Instant::now(), false);
         loop {
             // The place itself: a server that begins or ends answers for itself while it knows nothing of its channels. On a
             // connection from before the network was gone it may never answer.
-            let asked = tokio::time::timeout(std::time::Duration::from_secs(10), self.http.get_channel(id)).await;
-            if asked.is_ok_and(|said| !said.is_err_and(|e| crate::wakes::may_pass(&e))) {
-                return had_to_wait;
+            match tokio::time::timeout(std::time::Duration::from_secs(10), self.http.get_channel(id)).await {
+                Ok(Ok(_)) => return had_to_wait,
+                // The bot may be there no more. A server that has just begun says that of a team it is still loading, too.
+                Ok(Err(e)) if !crate::wakes::may_pass(&e) && began.elapsed().as_secs() > 60 => return false,
+                _ => {}
             }
             if !had_to_wait {
                 warn!(channel_id = %id, "the server can't be reached: an answer waits for it");
@@ -389,7 +396,7 @@ impl ChatAdapter for DiscordAdapter {
     }
 
     fn patient(&self) -> Option<Arc<dyn ChatAdapter>> {
-        Some(Arc::new(Self { http: self.http.clone(), owner_bots: self.owner_bots, is_patient: true }))
+        self.waits.then(|| -> Arc<dyn ChatAdapter> { Arc::new(Self { http: self.http.clone(), is_patient: true, ..*self }) })
     }
 
     async fn send_message(
@@ -399,7 +406,12 @@ impl ChatAdapter for DiscordAdapter {
     ) -> anyhow::Result<MessageRef> {
         let ch_id: u64 = Self::resolve_channel(channel).parse()?;
         // fork: through `Http` here and below, as the builders' own calls refuse more than 2,000 characters.
-        let builder = serenity::builder::CreateMessage::new().content(content);
+        let mut builder = serenity::builder::CreateMessage::new().content(content);
+        if self.is_patient {
+            // By it the server knows one that it has already, though its answer was lost.
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            builder = builder.nonce(serenity::model::channel::Nonce::String(nonce));
+        }
         let msg = self
             .surely(channel, || self.http.send_message(ChannelId::new(ch_id), Vec::new(), &builder))
             .await?;
@@ -1125,7 +1137,7 @@ impl EventHandler for Handler {
 
         let adapter = self
             .adapter
-            .get_or_init(|| Arc::new(DiscordAdapter { http: ctx.http.clone(), owner_bots: self.owner_bots.is_some(), is_patient: false }))
+            .get_or_init(|| Arc::new(self.adapter(&ctx.http)))
             .clone();
 
         let channel_id = msg.channel_id.get();
@@ -2082,7 +2094,7 @@ impl EventHandler for Handler {
 
         let adapter = self
             .adapter
-            .get_or_init(|| Arc::new(DiscordAdapter { http: ctx.http.clone(), owner_bots: self.owner_bots.is_some(), is_patient: false }))
+            .get_or_init(|| Arc::new(self.adapter(&ctx.http)))
             .clone();
 
         let channel_id = reaction.channel_id;
@@ -2461,7 +2473,13 @@ impl EventHandler for Handler {
 const STOPPED: &str = "My answer stopped halfway.";
 const STOPPED_ZH: &str = "我的回答停在一半。";
 
-/// fork: what the server says, asked a few times while it can't: right after it began it knows nothing of its channels.
+/// fork: that may be because the server has just begun: of a team it is still loading it says that the bot isn't in it.
+fn may_come(e: &serenity::Error) -> bool {
+    let is_refused = matches!(e, serenity::Error::Http(e) if e.status_code().is_some_and(|status| status.as_u16() == 403));
+    is_refused || crate::wakes::may_pass(e)
+}
+
+/// fork: what the server says, asked a few times while it can't.
 async fn asked<T, F>(ask: impl Fn() -> F) -> serenity::Result<T>
 where
     F: std::future::Future<Output = serenity::Result<T>>,
@@ -2469,7 +2487,7 @@ where
     let mut tried = 1;
     loop {
         match ask().await {
-            Err(e) if tried < 4 && crate::wakes::may_pass(&e) => {
+            Err(e) if tried < 7 && may_come(&e) => {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 tried += 1;
             }
@@ -2490,7 +2508,7 @@ async fn find(http: &Http, place: ChannelId, id: &str) -> serenity::Result<Optio
         for channel in above.into_iter().chain([place]) {
             match channel.message(http, id).await {
                 // Not there, or that is a board, which has none.
-                Err(e) if !crate::wakes::may_pass(&e) => {}
+                Err(e) if !may_come(&e) => {}
                 found => return found.map(Some),
             }
         }
@@ -2818,6 +2836,11 @@ impl Handler {
         can_be.then_some(text)
     }
 
+    /// fork: by which it answers.
+    fn adapter(&self, http: &Arc<Http>) -> DiscordAdapter {
+        DiscordAdapter { owner_bots: self.owner_bots.is_some(), waits: http.proxy.is_some(), ..DiscordAdapter::new(http.clone()) }
+    }
+
     /// fork: gives the agent once more, now that the bot is connected, what OpenAB was cut off from as it last ended.
     async fn goes_on(&self, ctx: &Context, connected: serenity::model::Timestamp) {
         // Once for each message, however often the bot connects meanwhile.
@@ -2853,12 +2876,7 @@ impl Handler {
             "/reset" => Some(said.id.get()),
             _ => None,
         });
-        // So is a command that has its answer below, which has no reaction.
-        let last = since.iter().find(|said| said.author.id == me).map(|said| said.id);
-        let is_over = |said: &Message| {
-            called_off.is_some_and(|from| said.id.get() < from)
-                || (last > Some(said.id) && typed(said).is_some_and(|text| text.starts_with('/')))
-        };
+        let is_over = |said: &Message| called_off.is_some_and(|from| said.id.get() < from);
         // What it had written of an answer looks as if it still did.
         for written in since.iter().filter(|said| said.author.id == me) {
             let Some(text) = written.content.trim_end().strip_suffix(crate::owner_bots::DRAFT) else {
@@ -2880,7 +2898,8 @@ impl Handler {
             match found {
                 Ok(Some(msg)) if is_over(&msg) => is_there |= on.is_given || msg.channel_id != place,
                 Ok(Some(msg)) if on.is_again => {
-                    let adapter = DiscordAdapter { http: ctx.http.clone(), owner_bots: self.owner_bots.is_some(), is_patient: true };
+                    let adapter = self.adapter(&ctx.http);
+                    let adapter = DiscordAdapter { is_patient: adapter.waits, ..adapter };
                     // Another bot isn't waiting for it: its owner sees what became of that one.
                     if !msg.author.bot {
                         let text = if self.chinese { STOPPED_ZH } else { STOPPED };
@@ -4376,8 +4395,7 @@ async fn get_or_create_thread(
 /// Unit tests pin the expected patterns so serenity formatting changes are caught.
 fn is_thread_already_exists_error(err: &anyhow::Error) -> bool {
     let msg = err.to_string();
-    // fork: Serenity can't read the code of a server whose codes are words, and says that.
-    msg.contains("160004") || msg.contains("already been created") || msg.contains("THREAD_ALREADY_CREATED")
+    msg.contains("160004") || msg.contains("already been created")
 }
 
 static ROLE_MENTION_RE: LazyLock<regex::Regex> =
@@ -5473,14 +5491,18 @@ done"#;
             static ASKED: AtomicUsize = AtomicUsize::new(0);
             static SENT: AtomicUsize = AtomicUsize::new(0);
             let (origin, _) = stub(|path, _| match path {
-                "/api/v10/channels/7" if ASKED.fetch_add(1, Relaxed) == 0 => ("503 Service Unavailable", "{}".into()),
-                "/api/v10/channels/7" => ("200 OK", THREAD.into()),
+                "/api/v10/channels/7" => match ASKED.fetch_add(1, Relaxed) {
+                    0 => ("503 Service Unavailable", "{}".into()),
+                    1 => ("403 Forbidden", "{}".into()),
+                    _ => ("200 OK", THREAD.into()),
+                },
                 "/api/v10/channels/7/messages" if SENT.fetch_add(1, Relaxed) % 2 == 0 => ("503 Service Unavailable", "{}".into()),
                 "/api/v10/channels/7/messages" => ("200 OK", message(7, 8)),
                 _ => ("200 OK", "{}".into()),
             })
             .await;
-            let adapter = DiscordAdapter::new(Arc::new(build_http(&config_for(&origin))));
+            let http = Arc::new(build_http(&config_for(&origin)));
+            let adapter = DiscordAdapter { waits: true, ..DiscordAdapter::new(http.clone()) };
             let place = in_place_channel(ChannelId::new(7), None);
             assert!(adapter.reach(&place).await, "it had to wait");
             assert!(!adapter.reach(&place).await);
@@ -5488,6 +5510,11 @@ done"#;
             assert_eq!(SENT.swap(0, Relaxed), 1);
             let sent = adapter.patient().unwrap().send_message(&place, "the answer").await.unwrap();
             assert_eq!((sent.message_id.as_str(), SENT.load(Relaxed)), ("8", 2));
+            // Of what else says something, as a schedule of OpenAB's own, nothing waits.
+            let asked = ASKED.swap(0, Relaxed);
+            let other = DiscordAdapter::new(http);
+            assert!(!other.reach(&place).await && other.patient().is_none());
+            assert_eq!((asked, ASKED.load(Relaxed)), (5, 0));
         }
 
         /// The first message of a thread is in the channel above, but of a post, whose board has no messages, in the post.
@@ -6278,13 +6305,6 @@ done"#;
     #[test]
     fn is_thread_already_exists_matches_message() {
         let err = anyhow::anyhow!("A thread has already been created for this message.");
-        assert!(is_thread_already_exists_error(&err));
-    }
-
-    /// fork: what Serenity makes of a SoloCrew server's answer.
-    #[test]
-    fn is_thread_already_exists_matches_a_code_in_words() {
-        let err = anyhow::anyhow!("[Serenity] Could not decode json when receiving error response from discord:, invalid type: string \"THREAD_ALREADY_CREATED_FOR_MESSAGE\", expected isize at line 1 column 44");
         assert!(is_thread_already_exists_error(&err));
     }
 

@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{RwLock, RwLockReadGuard};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 static BUSY: OnceLock<Arc<Busy>> = OnceLock::new();
 static POSTING: RwLock<()> = RwLock::const_new(());
@@ -59,14 +59,16 @@ pub async fn posting() -> RwLockReadGuard<'static, ()> {
     POSTING.read().await
 }
 
-/// OpenAB ends: what isn't done by now is cut off, but for an answer that is going out. No other does any more.
-pub async fn end() {
-    std::mem::forget(tokio::time::timeout(Duration::from_secs(3), POSTING.write()).await);
+/// OpenAB ends: what isn't done by now is cut off, but for an answer that is going out. No other does while what it returns
+/// is held.
+pub async fn end() -> Option<RwLockWriteGuard<'static, ()>> {
+    let rest = tokio::time::timeout(Duration::from_secs(3), POSTING.write()).await.ok();
     // One that is out has its message taken off right after.
     tokio::time::sleep(Duration::from_millis(50)).await;
     if let Some(busy) = BUSY.get() {
         busy.end();
     }
+    rest
 }
 
 /// What the agent does in that conversation was called off: nobody goes on with it, should it still be at it when it ends.
