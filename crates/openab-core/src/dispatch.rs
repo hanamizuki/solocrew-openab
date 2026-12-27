@@ -686,9 +686,13 @@ async fn dispatch_batch(
     let dispatch_start = Instant::now();
     let batch_size = batch.len();
     let session_key = Dispatcher::session_key(thread_channel);
-    // fork: all that is posted from here on is for whoever wrote any of these.
-    let asked_by: Option<Vec<_>> = batch.iter().map(|m| m.asked_by.clone()).collect();
-    let adapter = &adapter.asked_by(asked_by.map(|all| all.concat())).unwrap_or_else(|| adapter.clone());
+    // A fresh session can leave interrupted messages out of the turn.
+    let posting_for = |messages: &[BufferedMessage]| {
+        let users: Option<Vec<_>> = messages.iter().map(|m| m.asked_by.clone()).collect();
+        adapter
+            .asked_by(users.map(|all| all.concat()))
+            .unwrap_or_else(|| adapter.clone())
+    };
 
     // Apply 👀 reaction to every message in the batch before dispatch (§6.7).
     // Skip when assistant status API is active — uses
@@ -772,7 +776,7 @@ async fn dispatch_batch(
         Ok(created) => created,
         Err(e) => {
             let user_msg = format_user_error(&e.to_string());
-            let _ = adapter
+            let _ = posting_for(&batch)
                 .send_message(&dispatch_channel, &format!("{to}⚠️ {user_msg}"))
                 .await;
             error!("pool error in dispatch_batch: {e}");
@@ -786,13 +790,22 @@ async fn dispatch_batch(
         batch = rest;
         // Another bot isn't waiting for it: its owner sees what became of that one.
         for msg in gone.iter().filter(|msg| msg.recipient.is_none()) {
-            crate::busy::say_it_stopped(adapter.as_ref(), &dispatch_channel, &msg.trigger_msg, msg.stopped.unwrap_or_default()).await;
+            let notice = posting_for(std::slice::from_ref(msg));
+            crate::busy::say_it_stopped(
+                notice.as_ref(),
+                &dispatch_channel,
+                &msg.trigger_msg,
+                msg.stopped.unwrap_or_default(),
+            )
+            .await;
         }
         if batch.is_empty() {
             target.discard_session(&session_key).await;
             return;
         }
     }
+
+    let adapter = &posting_for(&batch);
 
     // fork: taken here, as the owner's own `[[title:…]]` comes before the agent's.
     let mut opened_as = batch.first_mut().and_then(|m| m.opened_as.take());
@@ -1761,6 +1774,15 @@ mod tests {
         ] {
             assert_eq!(run_consumer_with_messages(batch, 10, 100).await[0].adapter, posts_for);
         }
+        // A new session discards an interrupted message before taking the rest.
+        for user in [Some("501"), None] {
+            let gone = BufferedMessage {
+                stopped: Some("Stopped."),
+                ..by(user)
+            };
+            let calls = run_consumer_with_messages(vec![gone, by(Some("500"))], 10, 100).await;
+            assert_eq!(calls[0].adapter, "500");
+        }
         // The next turn starts over.
         let turns = run_consumer_with_messages(vec![by(Some("501")), by(Some("500"))], 1, 100).await;
         assert_eq!(turns.iter().map(|turn| turn.adapter).collect::<Vec<_>>(), ["501", "500"]);
@@ -1775,10 +1797,11 @@ mod tests {
             ..Default::default()
         });
         let mock = Arc::new(MockDispatchTarget::new());
-        for id in ["500", "501", "502", "502"] {
+        for id in ["500", "501", "502", "502", "500", "503"] {
             let msg = crate::ambient::AmbientMessage {
                 sender_name: "u".into(),
                 sender_id: id.into(),
+                is_bot: id == "503",
                 prompt: "hi".into(),
                 extra_blocks: vec![],
                 arrived_at: std::time::Instant::now(),
@@ -1786,7 +1809,13 @@ mod tests {
             ambient.submit("T", make_channel("T"), Arc::new(MockChatAdapter("mock")), mock.clone(), msg).await;
         }
         tokio::time::sleep(Duration::from_secs(300)).await;
-        assert_eq!(mock.calls().iter().map(|turn| turn.adapter).collect::<Vec<_>>(), ["500 501", "502 502"]);
+        assert_eq!(
+            mock.calls()
+                .iter()
+                .map(|turn| turn.adapter)
+                .collect::<Vec<_>>(),
+            ["500 501", "502 502", "mock"]
+        );
     }
 
     /// fork: the owner's `[[title:…]]` is taken and carried out, one in a request reaches the agent as it is.

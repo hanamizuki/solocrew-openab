@@ -119,6 +119,8 @@ pub struct AmbientMessage {
     pub sender_name: String,
     /// Discord UID of the sender (for @mentions in replies).
     pub sender_id: String,
+    /// A bot in the ambient buffer has no verified caller.
+    pub is_bot: bool,
     /// User-visible prompt text.
     pub prompt: String,
     /// Attachment blocks.
@@ -570,8 +572,13 @@ async fn ambient_consumer_loop(
         let session_key = format!("ambient:{}:{}", channel_ref.platform, channel_id);
         let content_blocks = build_ambient_payload(&batch, &instructions);
         // fork: what it posts is for them all, also who may not talk to the bot itself.
-        let senders = batch.iter().map(|msg| msg.sender_id.clone()).collect();
-        let adapter = adapter.asked_by(Some(senders)).unwrap_or_else(|| Arc::clone(&adapter));
+        let senders = batch
+            .iter()
+            .map(|msg| (!msg.is_bot).then(|| msg.sender_id.clone()))
+            .collect();
+        let adapter = adapter
+            .asked_by(senders)
+            .unwrap_or_else(|| Arc::clone(&adapter));
 
         // Debug mode: notify channel that a flush is happening.
         if config.debug {
@@ -733,6 +740,7 @@ mod tests {
         AmbientMessage {
             sender_name: "Pahud".into(),
             sender_id: "845835116920307722".into(),
+            is_bot: false,
             prompt: s.into(),
             extra_blocks: Vec::new(),
             arrived_at: std::time::Instant::now(),
