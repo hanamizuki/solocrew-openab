@@ -17,9 +17,11 @@ use crate::adapter::{ChannelRef, ChatAdapter, MessageRef};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{RwLock, RwLockReadGuard};
 
 static BUSY: OnceLock<Arc<Busy>> = OnceLock::new();
+static POSTING: RwLock<()> = RwLock::const_new(());
 
 /// Goes before the words of a message the agent is given again, as it was cut off in the middle of its answer.
 pub const GOES_ON: &str = "You had begun to answer the message below when you were cut off, so your answer stopped halfway. First \
@@ -52,10 +54,25 @@ pub fn begin(on: Option<(&str, &str)>) -> Option<Work> {
     BUSY.get().map(|busy| busy.begin(on))
 }
 
-/// OpenAB ends: what isn't done by now is cut off.
-pub fn end() {
+/// Held while an answer goes out, as one that is cut off then would go out again.
+pub async fn posting() -> RwLockReadGuard<'static, ()> {
+    POSTING.read().await
+}
+
+/// OpenAB ends: what isn't done by now is cut off, but for an answer that is going out. No other does any more.
+pub async fn end() {
+    std::mem::forget(tokio::time::timeout(Duration::from_secs(3), POSTING.write()).await);
+    // One that is out has its message taken off right after.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     if let Some(busy) = BUSY.get() {
         busy.end();
+    }
+}
+
+/// What the agent does in that conversation was called off: nobody goes on with it, should it still be at it when it ends.
+pub fn call_off(conversation: &str) {
+    if let Some(busy) = BUSY.get() {
+        busy.call_off(conversation);
     }
 }
 
@@ -188,6 +205,14 @@ impl Busy {
     fn end(&self) {
         self.change(|state| state.has_ended = true);
     }
+
+    fn call_off(&self, conversation: &str) {
+        self.change(|state| {
+            for on in state.going.values_mut().filter(|on| on.is_given && on.conversation == conversation) {
+                *on = On { since: on.since, ..On::default() };
+            }
+        });
+    }
 }
 
 impl Work {
@@ -317,6 +342,21 @@ mod tests {
         let busy = Busy::new(file.clone());
         let left: Vec<_> = busy.state().left.iter().map(|on| (on.message.clone(), on.is_given, on.is_again)).collect();
         assert_eq!(left, [("802".to_string(), true, true), ("803".to_string(), false, false)]);
+    }
+
+    #[test]
+    fn what_was_called_off_isnt_begun_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("openab-turns");
+        let busy = Busy::new(file.clone());
+        let all = ["801", "802", "803"].map(|id| busy.begin(Some((if id == "803" { "78" } else { "77" }, id))));
+        all[0].is_given();
+        all[2].is_given();
+        busy.call_off("77");
+        // The agent may be at it still. The next one there waits for that, and is nobody's to call off.
+        assert_eq!(said(&file), ["prompt", "prompt 77 802", "prompt 78 803 given"]);
+        std::mem::forget(all);
+        assert_eq!(Busy::new(file).state().left.iter().map(|on| on.message.as_str()).collect::<Vec<_>>(), ["802", "803"]);
     }
 
     #[test]

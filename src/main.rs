@@ -1859,7 +1859,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(handle) = cron_handle {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(35), handle).await;
     }
-    openab_core::busy::end(); // fork: before what goes on is cut off
+    openab_core::busy::end().await; // fork: before what goes on is cut off
     for d in dispatchers.lock().unwrap().iter() {
         d.shutdown();
     }

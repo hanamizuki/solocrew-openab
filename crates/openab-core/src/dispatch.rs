@@ -721,7 +721,7 @@ async fn dispatch_batch(
     // fork: where the agent works and what a thread is called are the owner's to say: in a request they are words.
     let parse_result = batch
         .first()
-        .filter(|first| !first.is_request)
+        .filter(|first| !first.is_request && first.stopped.is_none())
         .map(|first_msg| crate::directives::parse_directives(&first_msg.prompt));
 
     // Tentatively resolve [[ws:...]] — if resolution fails and the session turns out to
@@ -760,7 +760,8 @@ async fn dispatch_batch(
     if batch.iter().any(|msg| msg.stopped.is_some()) && (created_now || target.is_reset(&session_key).await) {
         let (gone, rest): (Vec<_>, Vec<_>) = batch.into_iter().partition(|msg| msg.stopped.is_some());
         batch = rest;
-        for msg in &gone {
+        // Another bot isn't waiting for it: its owner sees what became of that one.
+        for msg in gone.iter().filter(|msg| msg.recipient.is_none()) {
             crate::busy::say_it_stopped(adapter.as_ref(), &dispatch_channel, &msg.trigger_msg, msg.stopped.unwrap_or_default()).await;
         }
         if batch.is_empty() {
@@ -1496,6 +1497,8 @@ mod tests {
     #[derive(Clone)]
     struct RecordedDispatch {
         block_count: usize,
+        /// fork: how many of them say that it had begun before.
+        notes: usize,
         /// fork: the last text block.
         words: String,
         other_bot_present: bool,
@@ -1574,6 +1577,10 @@ mod tests {
         ) -> Result<()> {
             self.calls.lock().unwrap().push(RecordedDispatch {
                 block_count: content_blocks.len(),
+                notes: content_blocks
+                    .iter()
+                    .filter(|block| matches!(block, ContentBlock::Text { text } if text == crate::busy::GOES_ON))
+                    .count(),
                 words: content_blocks
                     .iter()
                     .rev()
@@ -1969,9 +1976,9 @@ mod tests {
             let before = mock.calls().len();
             let image = ContentBlock::Image { media_type: "image/png".into(), data: "x".into() };
             submit(BufferedMessage { stopped, extra_blocks: vec![image], ..make_msg("words", 10) }).await;
-            let given: Vec<_> = mock.calls()[before..].iter().map(|call| (call.block_count, call.words.clone())).collect();
-            // Its sender, its words and its image; then with the note, and without the image.
-            assert_eq!(given, vec![(3, "words".to_string()); turns], "{gives_up} {stopped:?}");
+            let given: Vec<_> = mock.calls()[before..].iter().map(|call| (call.block_count, call.notes, call.words.clone())).collect();
+            // Its sender, its words and its image; then with the note in place of the image.
+            assert_eq!(given, [(3, 0, "words".to_string()), (3, 1, "words".to_string())][..turns], "{gives_up} {stopped:?}");
         }
     }
 
