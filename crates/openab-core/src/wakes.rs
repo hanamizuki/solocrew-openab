@@ -403,6 +403,8 @@ impl Wakes {
         mut wake: Wake,
         blocks: Vec<ContentBlock>,
     ) -> Result<Wake> {
+        // Not while its report waits to be posted, which it still is after a restart.
+        let _work = crate::busy::begin(None);
         let (wakes, id, key) = (self.clone(), id.to_string(), format!("{WAKE_KEY}{id}"));
         self.pool
             .with_connection(&key, |conn| {

@@ -5,6 +5,7 @@ pub mod at_work;
 pub mod acp_mcp;
 pub mod redact;
 pub mod bot_turns;
+pub mod busy;
 pub mod config;
 pub mod cron;
 pub mod directives;

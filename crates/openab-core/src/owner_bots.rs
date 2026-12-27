@@ -128,6 +128,8 @@ pub struct OnItsWay {
     id: MessageId,
     /// Not already on its way when an edit brought it again.
     is_new: bool,
+    /// Says that the bot is at work on it, for whoever takes it from here.
+    pub work: std::sync::Mutex<Option<crate::busy::Work>>,
 }
 
 impl OnItsWay {
@@ -205,7 +207,7 @@ impl OwnerBots {
             let line = waiting.entry(key).or_insert_with(|| Line { ids: BTreeSet::new(), since: Instant::now() });
             line.ids.insert(msg.id);
         }
-        OnItsWay { lines: self.lines.clone(), checking: self.checking.clone(), key, id: msg.id, is_new }
+        OnItsWay { lines: self.lines.clone(), checking: self.checking.clone(), key, id: msg.id, is_new, work: Default::default() }
     }
 
     /// The owner's bots as far as they matter in `channel`: the ones that answer there, and those the settings name.
@@ -259,6 +261,8 @@ impl OwnerBots {
             info!(bot = %incoming.author.id, "not one of the owner's bots, ignoring");
             return None;
         }
+        // Its author may take minutes to finish it, and won't say it again.
+        *on_its_way.work.lock().unwrap() = crate::busy::begin(Some((&incoming.channel_id.to_string(), &incoming.id.to_string())));
         // An edit meanwhile makes it another message.
         for _ in 0..3 {
             let mut msg = settled(http, &incoming).await?;

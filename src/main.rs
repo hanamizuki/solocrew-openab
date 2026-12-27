@@ -463,6 +463,7 @@ async fn main() -> anyhow::Result<()> {
         hooks::validate_hook("pre_shutdown", hook)?;
     }
 
+    openab_core::busy::start(); // fork
     // Resolve secrets (after pre_boot hooks so exec:// scripts are available)
     if !cfg.secrets.refs.is_empty() {
         let resolved = secrets::resolve(&cfg.secrets).await?;
@@ -1858,6 +1859,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(handle) = cron_handle {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(35), handle).await;
     }
+    openab_core::busy::end(); // fork: before what goes on is cut off
     for d in dispatchers.lock().unwrap().iter() {
         d.shutdown();
     }
