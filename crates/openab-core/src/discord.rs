@@ -2878,8 +2878,7 @@ impl Handler {
         // The newest first. What the bot said something below it had seen: it was there then.
         let last = since.iter().find(|said| said.author.id == me && said.timestamp < connected).map(|said| said.id);
         let is_unseen = |said: &&Message| last < Some(said.id);
-        // What was called off while the bot was away is over, with what was said before that. A `/reset` is still to be carried
-        // out.
+        // What was called off while the bot was away is over, with what was said before that.
         let typed = |said: &Message| takes_typed_commands(&ctx.http).then(|| self.typed_text(said, me, true, false)).flatten();
         let called_off = since.iter().filter(is_unseen).find_map(|said| match typed(said)?.as_str() {
             "/cancel" => Some(said.id.get() + 1),
@@ -2887,6 +2886,8 @@ impl Handler {
             _ => None,
         });
         let is_over = |said: &Message| called_off.is_some_and(|from| said.id.get() < from);
+        // But for the last `/reset`, which is still to be carried out.
+        let reset = since.iter().filter(is_unseen).find(|said| typed(said).as_deref() == Some("/reset")).map(|said| said.id);
         // What it had written of an answer looks as if it still did.
         for written in since.iter().filter(|said| said.author.id == me) {
             let Some(text) = written.content.trim_end().strip_suffix(crate::owner_bots::DRAFT) else {
@@ -2905,8 +2906,9 @@ impl Handler {
             // As old as what a bot is still told of that was said while it was off.
             let is_old = connected.unix_timestamp() - on.since as i64 > 24 * 3600;
             let found = if is_old { Ok(None) } else { find(&ctx.http, place, &on.message).await };
+            is_there |= matches!(&found, Ok(Some(msg)) if on.is_given || msg.channel_id != place);
             match found {
-                Ok(Some(msg)) if is_over(&msg) => is_there |= on.is_given || msg.channel_id != place,
+                Ok(Some(msg)) if is_over(&msg) => {}
                 Ok(Some(msg)) if on.is_again => {
                     let adapter = self.adapter(&ctx.http);
                     let adapter = DiscordAdapter { is_patient: adapter.waits, ..adapter };
@@ -2918,7 +2920,6 @@ impl Handler {
                 }
                 Ok(Some(msg)) => {
                     info!(channel_id = %place, message_id = %msg.id, "going on with what was cut off");
-                    is_there |= on.is_given || msg.channel_id != place;
                     self.message(ctx.clone(), msg).await;
                 }
                 Ok(None) => {}
@@ -2930,8 +2931,7 @@ impl Handler {
             // Unless it is at work on it now: then it isn't left any more.
             crate::busy::leave(&on.message);
         }
-        let is_reset = |said: &Message| called_off == Some(said.id.get());
-        for said in since.iter().rev().filter(is_unseen).filter(|said| is_reset(said) || (is_there && !is_over(said))) {
+        for said in since.iter().rev().filter(is_unseen).filter(|said| reset == Some(said.id) || (is_there && !is_over(said))) {
             // One it had taken on has its reaction.
             let is_new = !said.reactions.iter().any(|its| its.me) && !all.iter().any(|on| on.message == said.id.to_string());
             if is_new && !said.author.bot && said.timestamp < connected {
