@@ -657,7 +657,7 @@ See [#455](https://github.com/openabdev/openab/issues/455) for details.
 
 ### "Failed to create thread"
 
-Discord only allows one thread per message. If another bot already created a thread on the same message, this error appears. The message is dropped. This is a known limitation for multi-bot setups (#457).
+Discord only allows one thread per message. When several bots are named in one message, the first one to answer opens the thread and the others join it. This error appears when a thread can't be opened and there is none to join either, for example because the bot lacks the permission. The message is dropped.
 
 ### "Sent invalid authentication"
 

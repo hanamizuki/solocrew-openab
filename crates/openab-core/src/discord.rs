@@ -1836,7 +1836,7 @@ impl EventHandler for Handler {
         let (thread_channel, opened_as) = if route == Route::InPlace {
             (in_place_channel(msg.channel_id, thread_parent_id.clone()), None)
         } else {
-            match get_or_create_thread(&ctx, &adapter, &msg, &prompt).await {
+            match get_or_create_thread(&ctx.http, &adapter, &msg, &prompt).await {
                 Ok(ch) => ch,
                 Err(e) => {
                     error!("failed to create thread: {e}");
@@ -4088,12 +4088,12 @@ fn sanitize_filename_component(input: &str) -> String {
 
 /// fork: with the name of the thread, where this opened one whose name the agent's title may take the place of.
 async fn get_or_create_thread(
-    ctx: &Context,
+    http: &Http,
     adapter: &Arc<dyn ChatAdapter>,
     msg: &Message,
     prompt: &str,
 ) -> anyhow::Result<(ChannelRef, Option<String>)> {
-    let channel = msg.channel_id.to_channel(&ctx.http).await?;
+    let channel = msg.channel_id.to_channel(http).await?;
     if let serenity::model::channel::Channel::Guild(ref gc) = channel {
         // Already in a thread — reuse it. Uses thread_metadata (see detect_thread()).
         if gc.thread_metadata.is_some() {
@@ -4121,35 +4121,33 @@ async fn get_or_create_thread(
         .await
     {
         // On a server given by `base_url` alone, so nothing changes on Discord.
-        Ok(ch) => Ok((ch, ctx.http.proxy.is_some().then_some(thread_name))),
+        Ok(ch) => Ok((ch, http.proxy.is_some().then_some(thread_name))),
         Err(e) if is_thread_already_exists_error(&e) => {
-            // Another bot won the race from the same trigger message. Discord
-            // only allows one thread per message, so refetch the message and
-            // join the thread our sibling just created.
-            let refreshed = msg
-                .channel_id
-                .message(&ctx.http, msg.id)
-                .await
-                .map_err(|fe| {
-                    anyhow::anyhow!("thread_already_exists (race), but refetch failed: {fe}")
-                })?;
-            let existing = refreshed.thread.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "thread_already_exists (race), but message has no thread after refetch"
-                )
-            })?;
-            tracing::info!(
-                channel_id = %msg.channel_id,
-                thread_id = %existing.id,
-                "joining thread created by sibling bot from same trigger message"
-            );
-            Ok((ChannelRef {
-                platform: "discord".into(),
-                channel_id: existing.id.to_string(),
-                thread_id: None,
-                parent_id: Some(msg.channel_id.get().to_string()),
-                origin_event_id: None,
-            }, None))
+            // Another bot won the race from the same trigger message. A thread has
+            // the ID of the message it was started from, and may be refused to us
+            // a moment before it can be read.
+            let id = ChannelId::new(msg.id.get());
+            for wait_ms in [0, 200, 400, 800] {
+                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                match id.to_channel(http).await {
+                    Ok(serenity::model::channel::Channel::Guild(ch)) if ch.thread_metadata.is_some() => {
+                        tracing::info!(
+                            channel_id = %msg.channel_id,
+                            thread_id = %id,
+                            "joining thread created by sibling bot from same trigger message"
+                        );
+                        return Ok((ChannelRef {
+                            platform: "discord".into(),
+                            channel_id: id.to_string(),
+                            thread_id: None,
+                            parent_id: Some(msg.channel_id.get().to_string()),
+                            origin_event_id: None,
+                        }, None));
+                    }
+                    other => tracing::debug!(thread_id = %id, "no thread to join yet: {:?}", other.err()),
+                }
+            }
+            Err(e)
         }
         Err(e) => Err(e),
     }
@@ -4164,7 +4162,8 @@ async fn get_or_create_thread(
 /// Unit tests pin the expected patterns so serenity formatting changes are caught.
 fn is_thread_already_exists_error(err: &anyhow::Error) -> bool {
     let msg = err.to_string();
-    msg.contains("160004") || msg.contains("already been created")
+    // fork: a Discord-compatible server may name its errors where Discord numbers them.
+    ["160004", "already been created", "THREAD_ALREADY_CREATED_FOR_MESSAGE"].iter().any(|said| msg.contains(said))
 }
 
 static ROLE_MENTION_RE: LazyLock<regex::Regex> =
@@ -6021,6 +6020,78 @@ done"#;
         assert!(!is_thread_already_exists_error(&err));
         let err = anyhow::anyhow!("rate limit exceeded");
         assert!(!is_thread_already_exists_error(&err));
+    }
+
+    /// Two bots named in one message both open its thread, on a server that says so in its own words
+    /// (THREAD_ALREADY_CREATED_FOR_MESSAGE, no number) and has the first one's thread a moment later: both get it.
+    #[tokio::test]
+    async fn the_bot_that_comes_second_joins_the_thread_of_the_first() {
+        let (first, second) = both_open(true).await;
+        for thread in [first, second] {
+            let (thread, _) = thread.unwrap();
+            assert_eq!((thread.channel_id.as_str(), thread.parent_id.as_deref()), ("3", Some("2")));
+        }
+    }
+
+    /// With no thread there after all, it says so soon, and works nowhere else.
+    #[tokio::test]
+    async fn without_a_thread_to_join_it_gives_up() {
+        let (first, second) = both_open(false).await;
+        for thread in [first, second] {
+            assert!(is_thread_already_exists_error(&thread.unwrap_err()));
+        }
+    }
+
+    type Opened = anyhow::Result<(ChannelRef, Option<String>)>;
+
+    /// What two bots get that open a thread on message 3 of channel 2 at once. `opens`: the first of them does, and it can
+    /// be read from the third time on that anyone looks; otherwise each is told that there is one, and none is.
+    async fn both_open(opens: bool) -> (Opened, Opened) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let thread = r#"{"id":"3","type":11,"guild_id":"1","parent_id":"2","name":"plans","owner_id":"9","thread_metadata":{"archived":false,"auto_archive_duration":1440,"archive_timestamp":"2026-01-01T00:00:00Z","locked":false}}"#;
+            let (mut asked, mut looked) = (0, 0);
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut head = String::new();
+                let mut buf = [0u8; 4096];
+                while !head.contains("\r\n\r\n") || (head.starts_with("POST") && !head.ends_with('}')) {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "{head}");
+                    head += std::str::from_utf8(&buf[..n]).unwrap();
+                }
+                let (status, body) = match head.split(" HTTP").next().unwrap() {
+                    "GET /api/v10/channels/2" => ("200 OK", r#"{"id":"2","type":0,"guild_id":"1","name":"work","position":0,"permission_overwrites":[]}"#),
+                    "POST /api/v10/channels/2/messages/3/threads" => {
+                        asked += 1;
+                        if opens && asked == 1 { ("201 Created", thread) } else { ("400 Bad Request", r#"{"code":"THREAD_ALREADY_CREATED_FOR_MESSAGE","message":"This message already has a thread."}"#) }
+                    }
+                    "GET /api/v10/channels/3" => {
+                        looked += 1;
+                        if opens && looked > 2 { ("200 OK", thread) } else { ("404 Not Found", r#"{"code":"UNKNOWN_CHANNEL","message":"Unknown channel."}"#) }
+                    }
+                    other => panic!("{other}"),
+                };
+                let answer = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                sock.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let msg: Message = serde_json::from_value(serde_json::json!({
+            "id": "3", "channel_id": "2", "content": "<@8> <@9> plans?", "timestamp": "2026-01-01T00:00:00Z",
+            "author": {"id": "7", "username": "juno", "discriminator": "0", "avatar": null},
+            "edited_timestamp": null, "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+            "attachments": [], "embeds": [], "pinned": false, "type": 0
+        }))
+        .unwrap();
+        let opened = || async {
+            // No proxy from the environment, which reqwest uses for 127.0.0.1 too.
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let http = Arc::new(HttpBuilder::new("fake-test-token").client(client).proxy(&origin).ratelimiter_disabled(true).build());
+            let adapter: Arc<dyn ChatAdapter> = Arc::new(super::DiscordAdapter::new(http.clone()));
+            get_or_create_thread(&http, &adapter, &msg, "plans?").await
+        };
+        tokio::join!(opened(), opened())
     }
 
     // --- thread export helpers ---
