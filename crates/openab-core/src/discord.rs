@@ -1548,6 +1548,11 @@ impl EventHandler for Handler {
             Route::InPlace | Route::NewThread => {}
         }
 
+        // fork: from here on it is answered, which may take a while to begin: a command waits for the turn that goes on, what
+        // came before is read, a thread is opened, files come. One from another bot was waited for as well.
+        let since_it_came = on_its_way.as_ref().and_then(|its| its.work.lock().unwrap().take());
+        let work = since_it_came.or_else(|| crate::busy::begin(Some((&msg.channel_id.to_string(), &msg.id.to_string()))));
+
         let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
 
         // fork: a command typed to the bot is answered where it was sent.
@@ -1937,6 +1942,7 @@ impl EventHandler for Handler {
                 is_request: from_bot || by_list,
                 may_go_unanswered,
                 opened_as,
+                work,
             };
             if let Err(e) = dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -2205,6 +2211,7 @@ impl EventHandler for Handler {
                 is_request: false,
                 may_go_unanswered: false,
                 opened_as: None,
+                work: None,
             };
 
             if let Err(e) = dispatcher

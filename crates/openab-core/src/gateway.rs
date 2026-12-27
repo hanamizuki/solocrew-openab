@@ -1336,6 +1336,7 @@ pub async fn run_gateway_adapter(
                                             is_request: false,
                                             may_go_unanswered: false,
                                             opened_as: None,
+                                            work: None,
                                         };
                                         if let Err(e) = dispatcher
                                             .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -1789,6 +1790,7 @@ pub async fn process_gateway_event(
             is_request: false,
             may_go_unanswered: false,
             opened_as: None,
+            work: None,
         };
         if let Err(e) = dispatcher
             .submit(thread_key, thread_channel, adapter, buf_msg)

@@ -62,6 +62,8 @@ pub struct BufferedMessage {
     pub may_go_unanswered: bool,
     /// fork: the name of the thread the bot opened for this message; `None` where it opened none, or its name stays.
     pub opened_as: Option<String>,
+    /// fork: says that the bot is at work on it until this is dropped. `submit` puts one here for its conversation.
+    pub work: Option<crate::busy::Work>,
 }
 
 /// How `thread_key` is built for the dispatcher's per-thread map.
@@ -348,8 +350,9 @@ impl Dispatcher {
         thread_key: String,
         thread_channel: ChannelRef,
         adapter: Arc<dyn ChatAdapter>,
-        msg: BufferedMessage,
+        mut msg: BufferedMessage,
     ) -> Result<(), DispatchError> {
+        msg.work = crate::busy::begin(Some((&thread_channel.channel_id, &msg.trigger_msg.message_id))); // fork
         let cap = self.max_buffered_messages;
         let target = Arc::clone(&self.target);
         let max_tokens = self.max_batch_tokens;
@@ -697,6 +700,7 @@ async fn dispatch_batch(
     //   4. Only strip prompt and apply title/workspace if created_now == true
     //   5. If created_now == false, the [[...]] text is preserved verbatim
     let mut batch = batch;
+    let work: Vec<_> = batch.iter_mut().map(|msg| msg.work.take()).collect(); // fork
     // fork: where the agent works and what a thread is called are the owner's to say: in a request they are words.
     let parse_result = batch
         .first()
@@ -823,6 +827,11 @@ async fn dispatch_batch(
             may_go_unanswered,
         )
         .await;
+
+    // fork: it is answered, whatever becomes of its reactions. What went wrong is still to be told.
+    if result.is_ok() {
+        drop(work);
+    }
 
     // In assistant status mode, all status is conveyed via
     // assistant.threads.setStatus — skip emoji reactions entirely.
@@ -1439,6 +1448,8 @@ mod tests {
         ensure_err: Mutex<Option<String>>,
         /// If set, `stream_prompt_blocks` returns this error once.
         stream_err: Mutex<Option<String>>,
+        /// fork: a turn doesn't end while a test holds this.
+        held: tokio::sync::Mutex<()>,
     }
 
     impl MockDispatchTarget {
@@ -1448,6 +1459,7 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
                 ensure_err: Mutex::new(None),
                 stream_err: Mutex::new(None),
+                held: Default::default(),
             }
         }
 
@@ -1508,6 +1520,7 @@ mod tests {
                 may_go_unanswered,
                 dispatch_channel: thread_channel.clone(),
             });
+            let _ = self.held.lock().await;
             if let Some(msg) = self.stream_err.lock().unwrap().take() {
                 return Err(anyhow::anyhow!(msg));
             }
@@ -1584,6 +1597,7 @@ mod tests {
             is_request: false,
             may_go_unanswered: false,
             opened_as: None,
+            work: None,
         }
     }
 
@@ -1832,5 +1846,43 @@ mod tests {
         assert_eq!(calls[0].block_count, 2);
 
         parked.abort();
+    }
+
+    /// fork
+    #[tokio::test]
+    async fn the_file_has_each_message_until_it_is_answered_or_called_off() {
+        let file = crate::busy::file_for_tests();
+        let said = |thread: &str| {
+            let text = std::fs::read_to_string(file).unwrap();
+            let its = format!("prompt {thread} ");
+            text.lines().filter_map(|line| line.split_once(&its)).map(|(_, message)| message.to_string()).collect::<Vec<_>>()
+        };
+        let soon = || tokio::time::sleep(Duration::from_millis(50));
+        let mock = Arc::new(MockDispatchTarget::new());
+        let held = mock.held.lock().await;
+        let d = Dispatcher::with_idle_timeout(
+            mock.clone(),
+            10,
+            24_000,
+            BatchGrouping::Thread,
+            DEFAULT_CONSUMER_IDLE_TIMEOUT,
+        );
+        let submit = |thread: &'static str, words: &'static str| {
+            let adapter = Arc::new(MockChatAdapter("mock"));
+            d.submit(format!("mock:{thread}"), make_channel(thread), adapter, make_msg(words, 10))
+        };
+        submit("busy-1", "one").await.unwrap();
+        soon().await;
+        submit("busy-1", "two").await.unwrap();
+        submit("busy-2", "three").await.unwrap();
+        soon().await;
+        assert_eq!(mock.calls().len(), 2, "one waits");
+        assert_eq!((said("busy-1"), said("busy-2")), (vec!["m-one".into(), "m-two".into()], vec!["m-three".to_string()]));
+        d.cancel_buffered_thread("mock", "busy-2");
+        soon().await;
+        assert_eq!((said("busy-1").len(), said("busy-2").len()), (2, 0), "one was called off");
+        drop(held);
+        soon().await;
+        assert_eq!((said("busy-1").len(), mock.calls().len()), (0, 3), "both are answered");
     }
 }
