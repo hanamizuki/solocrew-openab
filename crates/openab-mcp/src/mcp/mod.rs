@@ -9,6 +9,7 @@ pub mod oauth;
 pub mod runtime;
 pub mod sampling;
 pub mod sources;
+pub mod tools;
 
 use serde_json::json;
 
