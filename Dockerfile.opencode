@@ -1,0 +1,80 @@
+# Pinned so the shipped Node.js version is explicit; bump it on Node security
+# releases. Passing just the major (e.g. NODE22_VERSION=22) floats to the latest.
+ARG NODE22_VERSION=22.23.5
+
+# --- Build stage ---
+FROM rust:1-bookworm AS builder
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY crates/openab-core/Cargo.toml crates/openab-core/Cargo.toml
+COPY crates/openab-gateway/Cargo.toml crates/openab-gateway/Cargo.toml
+COPY crates/openab-mcp/Cargo.toml crates/openab-mcp/Cargo.toml
+COPY crates/openab-cp/Cargo.toml crates/openab-cp/Cargo.toml
+RUN mkdir -p src crates/openab-core/src crates/openab-gateway/src crates/openab-mcp/src crates/openab-cp/src \
+    && echo 'fn main() {}' > src/main.rs \
+    && echo '' > crates/openab-core/src/lib.rs \
+    && echo '' > crates/openab-gateway/src/lib.rs \
+    && echo '' > crates/openab-mcp/src/lib.rs \
+    && echo '' > crates/openab-cp/src/lib.rs \
+    && cargo build --release \
+    && rm -rf src crates/openab-core/src crates/openab-gateway/src crates/openab-mcp/src crates/openab-cp/src
+COPY crates/ crates/
+COPY src/ src/
+RUN touch src/main.rs crates/openab-core/src/lib.rs crates/openab-gateway/src/lib.rs crates/openab-mcp/src/lib.rs crates/openab-cp/src/lib.rs && cargo build --release
+
+# --- Runtime stage ---
+# node:${NODE22_VERSION}-trixie-slim mirrors the base image used by every
+# Node 22-based agent Dockerfile (all pinned via NODE22_VERSION), keeping the
+# project on a single consistent runtime base.
+#
+# opencode is published to npm as `opencode-ai`; the npm package is a thin
+# postinstall wrapper (~9 KB) that downloads the same pre-compiled binary
+# used by the official install script, so `npm install -g` and
+# `curl | bash` are equivalent in the end result.
+#
+# Version is pinned for reproducible builds.
+# opencode releases very frequently (often daily); bump this version via
+# a dedicated PR when a new release is needed.
+#
+# Note: opencode does not publish SHA256 checksums for its releases,
+# so checksum verification is not possible at this time.
+#
+# Floor: 1.17.3. Earlier 1.16.x releases (and likely 1.15.x) ship an ACP
+# regression where OpenRouter reasoning models (e.g. google/gemini-3-flash)
+# never emit a final `agent_message_chunk` over ACP — opencode's internal
+# session storage holds the assistant text part, but the ACP server only
+# emits `usage_update` + `stopReason: end_turn`. From OpenAB's side this
+# surfaces as `(no response)` because there is no message content to render.
+# The upstream fix landed in 1.17.0 (sst/opencode#30332,
+# "fix(opencode): generate reasoning variants for all OpenRouter models").
+# 1.17.3 is the latest 1.17.x verified by users to recover correctly.
+FROM node:${NODE22_VERSION}-trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl procps ripgrep tini unzip && rm -rf /var/lib/apt/lists/*
+
+# Install opencode
+ARG OPENCODE_VERSION=1.19.5
+RUN npm install -g opencode-ai@${OPENCODE_VERSION} --retry 3
+
+# Install gh CLI (matches Dockerfile.claude / Dockerfile.gemini / Dockerfile.codex)
+RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+      -o /usr/share/keyrings/githubcli-archive-keyring.gpg && \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+      > /etc/apt/sources.list.d/github-cli.list && \
+    apt-get update && apt-get install -y --no-install-recommends gh && \
+    rm -rf /var/lib/apt/lists/*
+
+ENV HOME=/home/node
+WORKDIR /home/node
+
+COPY --from=builder --chown=node:node /build/target/release/openab /usr/local/bin/openab
+
+RUN mkdir -p /home/node/.opencode && chown -R node:node /home/node
+
+USER node
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
+  CMD pgrep -x openab || exit 1
+ENV OPENAB_AGENT_COMMAND="opencode acp"
+ENV OPENAB_AGENT_AUTH_COMMAND="opencode auth login"
+
+ENTRYPOINT ["tini", "--"]
+CMD ["openab", "run", "-c", "/etc/openab/config.toml"]

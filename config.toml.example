@@ -1,0 +1,431 @@
+# Enable one or more adapters. At least one [discord] or [slack] section is required.
+
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+# base_url = "https://chat.example.com"  # a Discord-compatible server instead of discord.com
+#                                        # (https://, or http:// to localhost); see docs/discord.md
+# allow_all_channels = true            # true = allow all channels; false = only allowed_channels
+#                                      # omitted = auto-detect from list (non-empty → false, empty → true)
+allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-detected as false
+# allow_all_users = true               # true = any user; false = only allowed_users
+#                                      # omitted = auto-detect from list (non-empty → false, empty → true)
+# allowed_users = ["<YOUR_DISCORD_USER_ID>"]  # ↑ omitted + empty/absent list → auto-detected as true
+# allow_bot_messages = "off"  # "off" (default) | "mentions" | "all"
+                               # "mentions" is recommended for multi-agent collaboration
+# trusted_bot_ids = []         # empty = any bot (mode permitting); set to restrict
+# allowed_role_ids = []        # role IDs that trigger the bot (same as direct @mention)
+                               # note: if multiple bots share the same role, all will respond simultaneously
+# allow_user_messages = "multibot-mentions"  # "multibot-mentions" (default) | "involved" | "mentions"
+                                     # "involved" = reply in threads bot owns or has participated in
+                                     # "mentions" = always require @mention
+# allow_dm = false                     # true = respond to Discord DMs; false (default) = ignore DMs
+                                       # allowed_users still applies in DMs
+# member_thread_channels = []          # threads/forum posts under these channels: answered without
+#                                      # @mention while the bot is a member of the thread (allowed users only)
+# new_thread_channels = []             # the first message of each new thread/forum post here: answered
+#                                      # without @mention (allowed users only); see docs/discord.md
+# forum_guidelines = false             # true = tell the agent the post guidelines of the forum it answers in
+# owner_bots = false                   # true = the owner's other bots can hand this one work (SoloCrew servers)
+# wakes = ""                           # folder where what runs the owner's schedules asks for their work; see docs/discord.md
+# allowed_guilds = []                  # server IDs to work in; empty = every one the bot is in
+
+# [slack]
+# bot_token = "${SLACK_BOT_TOKEN}"     # Bot User OAuth Token (xoxb-...)
+# app_token = "${SLACK_APP_TOKEN}"     # App-Level Token (xapp-...) for Socket Mode
+# allow_all_channels = true            # true (default) = allow all channels; false = only allowed_channels
+# allowed_channels = ["C0123456789"]   # only checked when allow_all_channels = false
+# allow_all_users = true               # true (default) = any user; false = only allowed_users
+# allowed_users = ["U0123456789"]      # only checked when allow_all_users = false
+# allow_bot_messages = "off"           # "off" (default) | "mentions" | "all"
+# trusted_bot_ids = []                 # empty = any bot (mode permitting); set to restrict
+# allow_user_messages = "multibot-mentions"     # "multibot-mentions" (default) | "involved" | "mentions"
+                                        # "involved" = reply in threads bot has participated in
+                                        # "mentions" = always require @mention
+                                        # "multibot-mentions" = like "involved", but require @mention
+                                        #   once another bot has posted in the thread
+# max_bot_turns = 100                  # soft cap on consecutive bot turns per thread (human msg resets)
+# assistant_mode = true                # default true: native streaming (chat.startStream) +
+#                                       # assistant.threads.setStatus status line instead of
+#                                       # post+edit + emoji reactions. Requires the Slack app to be
+#                                       # an AI app with the `assistant:write` scope (plus chat:write).
+#                                       # Set false for non-AI Slack apps to keep emoji reactions.
+# streaming = true                     # default true: stream the reply live (native or post+edit).
+#                                       # Set false to always post a single final message (send-once),
+#                                       # regardless of assistant_mode — useful in multi-agent threads
+#                                       # to avoid streamed-edit states re-firing app_mention.
+#                                       # What a send-once message *contains* is controlled by [reactions] narration_display.
+
+# [gateway]
+# url = "ws://openab-gateway:8080/ws"  # WebSocket URL of the custom gateway
+# platform = "line"                     # "telegram" (default) | "line" | "googlechat"
+# token = "${GATEWAY_TOKEN}"            # shared token for WebSocket auth (optional but recommended)
+# bot_username = "my_bot"               # for @mention gating in groups
+# allow_all_channels = true             # true = allow all channels; false = only allowed_channels
+#                                       # omitted = auto-detect from list (non-empty → false, empty → true)
+# allowed_channels = ["C1234"]          # only checked when allow_all_channels = false
+# allow_all_users = true                # true = any user; false = only allowed_users
+#                                       # omitted = auto-detect from list (non-empty → false, empty → true)
+# allowed_users = ["U5678"]             # only checked when allow_all_users = false
+# streaming = true                      # enable streaming (typewriter) mode
+#                                       # note: LINE has no message-edit API, so it is always
+#                                       #       send-once (streaming is forced off to avoid
+#                                       #       posting duplicate, growing messages)
+# streaming_placeholder = false         # set false for draft-based platforms (e.g. Telegram Rich Messages)
+
+# --- Telegram (first-class section; alternative to TELEGRAM_* env vars) ---
+# Config-authoritative with ${} expansion; each field falls back to its
+# TELEGRAM_* env var when unset, then to a default. Symmetric with [discord].
+# [telegram]
+# bot_token           = "${TELEGRAM_BOT_TOKEN}"     # env fallback: TELEGRAM_BOT_TOKEN
+# secret_token        = "${TELEGRAM_SECRET_TOKEN}"  # env fallback: TELEGRAM_SECRET_TOKEN
+# trusted_source_only = true            # reject IPs outside Telegram subnets (default false)
+# rich_messages       = true            # sendRichMessage rendering (default true)
+# streaming           = true            # override; defaults to follow rich_messages
+# webhook_path        = "/webhook/telegram"   # default /webhook/telegram
+
+# --- LINE (first-class trust section; replaces uniform GATEWAY_* env for LINE) ---
+# L3 identity trust for the LINE adapter (identity-trust-none ADR). Each field
+# falls back to its LINE_* env var when unset, then to deny-all. Channel
+# credentials stay on LINE_CHANNEL_SECRET / LINE_CHANNEL_ACCESS_TOKEN env vars.
+# NOTE: relying on GATEWAY_ALLOW_ALL_USERS / GATEWAY_ALLOWED_USERS for LINE is
+# deprecated (warns at startup; becomes an error in Phase 2).
+# [line]
+# channel_secret       = "${LINE_CHANNEL_SECRET}"        # L1 webhook HMAC key; env fallback: LINE_CHANNEL_SECRET
+# channel_access_token = "${LINE_CHANNEL_ACCESS_TOKEN}"  # Reply/Push API; env fallback: LINE_CHANNEL_ACCESS_TOKEN
+# webhook_path = "/webhook/line"        # env fallback: LINE_WEBHOOK_PATH (default /webhook/line)
+# allow_all_users = false               # true = any user; omitted/false = deny-all except allowed_users
+#                                       # env fallback: LINE_ALLOW_ALL_USERS
+# allowed_users = ["U1234567890abcdef0123456789abcdef"]  # LINE user IDs (U…, 33 chars)
+#                                       # env fallback: LINE_ALLOWED_USERS (comma-separated)
+
+# [lineworks]
+# bot_id           = "${LINEWORKS_BOT_ID}"          # env fallback: LINEWORKS_BOT_ID
+# bot_secret       = "${LINEWORKS_BOT_SECRET}"      # L1 webhook HMAC key; env fallback: LINEWORKS_BOT_SECRET
+# client_id        = "${LINEWORKS_CLIENT_ID}"       # JWT iss; env fallback: LINEWORKS_CLIENT_ID
+# client_secret    = "${LINEWORKS_CLIENT_SECRET}"   # env fallback: LINEWORKS_CLIENT_SECRET
+# service_account  = "bot@example.serviceaccount"   # JWT sub; env fallback: LINEWORKS_SERVICE_ACCOUNT
+# private_key_file = "/etc/openab/lineworks_key.pem" # RS256 key from Developer Console
+#                                       # env fallback: LINEWORKS_PRIVATE_KEY_FILE (inline: LINEWORKS_PRIVATE_KEY)
+# webhook_path = "/webhook/lineworks"   # env fallback: LINEWORKS_WEBHOOK_PATH (default /webhook/lineworks)
+# allow_all_users = false               # L3 identity trust; default deny-all. env fallback: LINEWORKS_ALLOW_ALL_USERS
+# allowed_users = ["userId-uuid"]       # userIds admitted when allow_all_users=false. env fallback: LINEWORKS_ALLOWED_USERS
+
+# --- WeCom / Google Chat / MS Teams (first-class trust sections) ---
+# Same shape as [line]: L3 identity trust per platform, replacing the uniform
+# GATEWAY_ALLOW_ALL_USERS / GATEWAY_ALLOWED_USERS env for that platform
+# (deprecated: warns at startup; becomes an error in Phase 2). Platform
+# credentials stay on their gateway env vars (WECOM_CORP_ID/WECOM_SECRET,
+# GOOGLE_CHAT_*, TEAMS_APP_ID/TEAMS_APP_SECRET).
+# [wecom]
+# corp_id          = "${WECOM_CORP_ID}"          # env fallback: WECOM_CORP_ID
+# secret           = "${WECOM_SECRET}"           # env fallback: WECOM_SECRET
+# token            = "${WECOM_TOKEN}"            # callback token (L1); env fallback: WECOM_TOKEN
+# encoding_aes_key = "${WECOM_ENCODING_AES_KEY}" # 43 chars (L1); env fallback: WECOM_ENCODING_AES_KEY
+# agent_id         = "1000002"                   # numeric; env fallback: WECOM_AGENT_ID
+# webhook_path = "/webhook/wecom"       # env fallback: WECOM_WEBHOOK_PATH
+# streaming_enabled = false             # env fallback: WECOM_STREAMING_ENABLED
+# debounce_secs = 3                     # env fallback: WECOM_DEBOUNCE_SECS
+# allow_all_users = false               # env fallback: WECOM_ALLOW_ALL_USERS
+# allowed_users = ["zhangsan", "lisi"]  # WeCom UserIDs (tenant-assigned, freeform strings)
+#                                       # env fallback: WECOM_ALLOWED_USERS (comma-separated)
+# [googlechat]
+# enabled = true                        # env fallback: GOOGLE_CHAT_ENABLED
+# sa_key_json = "${GOOGLE_CHAT_SA_KEY_JSON}"   # inline SA key; wins over sa_key_file
+# sa_key_file = "/etc/openab/sa.json"   # env fallback: GOOGLE_CHAT_SA_KEY_FILE
+# access_token = "${GOOGLE_CHAT_ACCESS_TOKEN}" # static token alternative
+# use_adc = true                        # keyless ADC via GCE metadata + IAM Credentials; runtime SA impersonates a DISTINCT target (self-impersonation is prohibited). env: GOOGLE_CHAT_USE_ADC
+# adc_target_service_account = "chat-bot@project.iam.gserviceaccount.com" # required with use_adc; env: GOOGLE_CHAT_ADC_TARGET_SERVICE_ACCOUNT
+# Auth precedence: successfully loaded SA key > ADC > static access_token.
+# audience = "projects/<n>/..."         # enables webhook JWT verification (L1)
+# webhook_path = "/webhook/googlechat"  # env fallback: GOOGLE_CHAT_WEBHOOK_PATH
+# allow_all_users = false               # env fallback: GOOGLE_CHAT_ALLOW_ALL_USERS
+# allowed_users = ["users/123456789"]   # Chat user resource names (users/<id>)
+#                                       # env fallback: GOOGLE_CHAT_ALLOWED_USERS (comma-separated)
+# [teams]
+# app_id     = "${TEAMS_APP_ID}"        # env fallback: TEAMS_APP_ID
+# app_secret = "${TEAMS_APP_SECRET}"    # env fallback: TEAMS_APP_SECRET
+# allowed_tenants = ["<tenant-guid>"]   # env fallback: TEAMS_ALLOWED_TENANTS (empty = all)
+# webhook_path = "/webhook/teams"       # env fallback: TEAMS_WEBHOOK_PATH
+# allow_all_users = false               # env fallback: TEAMS_ALLOW_ALL_USERS
+# allowed_users = ["29:1abc..."]        # Bot Framework activity.from.id values (29:…)
+#                                       # env fallback: TEAMS_ALLOWED_USERS (comma-separated)
+
+# --- Feishu/Lark (first-class section; config-first with FEISHU_* env fallback) ---
+# app_id + app_secret are mandatory (after env fallback); incomplete = adapter disabled.
+# [feishu]
+# app_id     = "${FEISHU_APP_ID}"       # env fallback: FEISHU_APP_ID
+# app_secret = "${FEISHU_APP_SECRET}"   # env fallback: FEISHU_APP_SECRET
+# encrypt_key = "${FEISHU_ENCRYPT_KEY}" # webhook signature key (L1); env fallback: FEISHU_ENCRYPT_KEY
+# verification_token = "${FEISHU_VERIFICATION_TOKEN}"
+# domain = "feishu"                     # "feishu" | "lark"
+# connection_mode = "websocket"         # "websocket" (default, no public URL) | "webhook"
+# webhook_path = "/webhook/feishu"
+# allowed_users  = ["ou_xxxx"]          # open_id allowlist (per-app!); env: FEISHU_ALLOWED_USERS
+# allowed_groups = ["oc_xxxx"]          # env: FEISHU_ALLOWED_GROUPS
+# trusted_bot_ids = ["ou_bot1"]         # env: FEISHU_TRUSTED_BOT_IDS
+# require_mention = true                # env: FEISHU_REQUIRE_MENTION
+# allow_bots = "off"                    # off | mentions | all
+# allow_user_messages = "multibot_mentions"  # multibot_mentions | mentions | involved
+# max_bot_turns = 20
+# dedupe_ttl_secs = 300
+# message_limit = 4000
+# session_ttl_hours = 24                # 0 disables participation tracking
+# card_streaming_mode = "auto"          # auto | post | card
+# card_fallback_to_post = true
+# card_promote_bytes = 4000
+# card_idle_finalize_ms = 3000
+# allow_all_users = false               # L3 shared-gate opt-in; env: FEISHU_ALLOW_ALL_USERS
+
+# --- AgentCore Runtime (alternative to [agent]) ---
+# When [agentcore] is set and [agent].command is not explicitly provided,
+# OAB auto-spawns the bundled agentcore-acp adapter. No manual wiring needed.
+# Region is auto-extracted from the ARN.
+# [agentcore]
+# runtime_arn = "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/my-agent"
+# cancel_strategy = "stop"       # "stop" (default) or "noop"
+
+[agent]
+command = "kiro-cli"
+args = ["acp", "--trust-all-tools"]
+working_dir = "/home/agent"
+
+# [agent]
+# command = "claude-agent-acp"
+# args = []
+# working_dir = "/home/node"
+# # Auth: kubectl exec -it deploy/openab-claude -- claude auth login
+# #       (credentials persist in HOME PVC across restarts; see docs/claude-code.md)
+# ⚠️ SECURITY WARNING: Any env var listed here is accessible to the agent.
+# A user could trick the agent into leaking these values via prompt injection.
+# All supported backends support OAuth login — prefer that over env var API keys.
+# Note: env vars here can override baseline vars (HOME, PATH, USER) if needed.
+# env = {}
+#
+# By default, the agent subprocess only inherits these baseline vars:
+#   Linux/macOS: HOME, PATH, USER
+#   Windows:     USERPROFILE, USERNAME, PATH, SystemRoot, SystemDrive
+#
+# To pass additional env vars from the OAB process (e.g. vars injected via K8s envFrom),
+# list them in inherit_env. Keys in [agent].env take precedence over inherited ones.
+# inherit_env = ["API_BASE_URL", "MODEL_NAME"]
+
+# [agent]
+# command = "codex-acp"
+# working_dir = "/home/node"
+# env = { OPENAI_API_KEY = "${OPENAI_API_KEY}" }
+# More folders codex reads skills from. It takes them anew when a saved session is resumed, so both requests carry them:
+# session_new_meta = { additionalRoots = ["/home/node/team"] }
+# session_load_meta = { additionalRoots = ["/home/node/team"] }
+# system_prompt = "Answer in English."   # added to the agent's own, for one that takes ACP's systemPrompt
+# Recommended for containerized deployments (outer container = security boundary):
+# [pool]
+# default_config_options = { mode = "agent-full-access" }
+
+# [agent]
+# kiro-cli v3 engine with Kiro workflows (see docs/kiro-v3.md):
+# command = "kiro-cli"
+# args = ["acp", "--agent-engine=v3"]
+# session_new_meta = { kiro = { settings = { workflows = { enabled = true } } } }
+
+# [agent]
+# command = "gemini"
+# args = ["--acp"]
+# working_dir = "/home/node"
+# env = { GEMINI_API_KEY = "${GEMINI_API_KEY}" }
+
+# [agent]
+# command = "copilot"
+# args = ["--acp", "--stdio"]
+# working_dir = "/home/node"
+# env = {}  # Auth via: kubectl exec -it <pod> -- gh auth login -p https -w
+
+# [agent]
+# command = "opencode"
+# args = ["acp"]
+# working_dir = "/home/node"
+# # Note: opencode handles tool authorization internally and never emits
+# # session/request_permission — all tools run without user confirmation,
+# # equivalent to --trust-all-tools on other backends.
+# # Run `opencode auth login` once before starting openab.
+
+# [agent]
+# command = "devin"
+# args = ["acp"]
+# working_dir = "/home/agent"
+# # Devin CLI (Cognition AI) with native ACP support.
+# # Requires a Devin subscription (Enterprise or individual).
+# # Auth: kubectl exec -it <pod> -- devin auth login --force-manual-token-flow
+
+# [agent]
+# command = "mimo"
+# args = ["acp"]
+# working_dir = "/home/node"
+# # MiMo-Code (Xiaomi fork of OpenCode) with persistent memory, subagents,
+# # and MiMo Auto (free channel). Same ACP protocol as OpenCode.
+# # Install: npm install -g @mimo-ai/cli
+# # Auth: kubectl exec -it <pod> -- mimo auth login
+
+# [agent]
+# command = "cursor-agent"
+# args = ["acp", "--model", "auto", "--workspace", "/home/agent"]
+# working_dir = "/home/agent"
+# env = {}  # Auth via: kubectl exec -it <pod> -- cursor-agent login
+
+# [agent]
+# command = "grok"
+# args = ["agent", "stdio"]
+# working_dir = "/home/agent"
+# # Auth options:
+# #   1. API key:        env = { GROK_CODE_XAI_API_KEY = "${XAI_API_KEY}" }
+# #   2. Device-code:    kubectl exec -it <pod> -- grok login --device-auth
+# #   3. Deployment key: env = { GROK_DEPLOYMENT_KEY = "${GROK_DEPLOYMENT_KEY}" }
+# # See docs/grok.md for details.
+
+[pool]
+max_sessions = 10
+session_ttl_hours = 24
+# Hard ceiling (sec) per prompt; see #732. Default: 1800 (30 min).
+# prompt_hard_timeout_secs = 1800
+# Liveness-check cadence (sec) for the recv loop; see #732. Default: 30.
+# liveness_check_secs = 30
+# Grace (sec) past prompt_hard_timeout_secs before a hung in-flight session is
+# force-evicted from the pool. Default: 120.
+# hung_grace_secs = 120
+# kiro-cli v3 (see docs/kiro-v3.md): select the agent mode and fail fast when it is missing.
+# default_config_options = { mode = "openab-bot" }
+# strict_default_config_options = true
+# session_options = { model = "gpt-6.1-sol", reasoning_effort = "high" }  # as each conversation begins and is resumed
+# Late Kiro workflow output relay (needs [agent].session_new_meta above).
+# workflow_tail_quiet_secs = 20
+# workflow_tail_max_secs = 900
+
+[markdown]
+tables = "code"  # "code" (default) | "bullets" | "off"
+                 # code: wrap tables in fenced code blocks with aligned columns
+                 # bullets: convert each row into bullet points (• Header: Value)
+                 # off: pass through unchanged
+                 # NOTE: ignored on Slack — Slack messages are sent as Block Kit
+                 # `markdown` blocks (and `markdown_text` stream chunks), which
+                 # render Markdown tables (and headings, lists, code fences)
+                 # natively. This setting applies to platforms that cannot render
+                 # tables (Discord and gateway integrations).
+
+[reactions]
+enabled = true
+remove_after_reply = false
+# tool_display = "full"                 # "full" (default) | "compact" | "none"
+#                                       # Controls how tool calls appear in the final message.
+#                                       # Applies to both assistant_mode and post+edit mode.
+#                                       # Set "none" to hide the tool summary entirely.
+# narration_display = false             # default false: in send-once mode, deliver ONLY the final
+#                                       # answer block (text after the last tool call); inter-tool
+#                                       # narration ("let me check… / now reading X") is dropped.
+#                                       # Set true to keep the full text. Platform-agnostic (Slack
+#                                       # streaming=false, multi-bot threads, gateway). No effect
+#                                       # while streaming — streamed text is shown live as produced.
+
+[reactions.emojis]
+queued = "👀"
+thinking = "🤔"
+tool = "🔥"
+coding = "👨💻"
+web = "⚡"
+done = "🆗"
+error = "😱"
+
+[reactions.timing]
+debounce_ms = 700
+stall_soft_ms = 10000
+stall_hard_ms = 30000
+done_hold_ms = 1500
+error_hold_ms = 2500
+
+# --- Emoji reaction mapping ---
+# Map emoji reactions to text commands. Reacting with a mapped emoji
+# is equivalent to sending the corresponding text message.
+# Requires GUILD_MESSAGE_REACTIONS intent enabled in Discord Developer Portal.
+# Keys can be unicode emoji or Discord shortcodes (e.g. :thumbsup:).
+# [reactions.mapping]
+# "👍" = "OK"
+# ":thumbsdown:" = "不行"
+# ":arrows_counterclockwise:" = "重新 review"
+# ":white_check_mark:" = "approve"
+
+# --- Scheduled messages (config-driven cron) ---
+# Everything cron-related lives under [cron].
+
+# [cron]
+# usercron_enabled = true                      # enable hot-reload (default: false)
+# usercron_path = "cronjob.toml"               # relative to $HOME/.openab/, or absolute
+
+# [[cron.jobs]]
+# enabled = true                               # optional, default: true
+# schedule = "0 9 * * 1-5"                    # weekdays at 9:00 AM
+# channel = "123456789012345678"               # target channel/thread ID
+# message = "summarize yesterday's merged PRs" # prompt for the agent
+# platform = "discord"                         # "discord" or "slack"
+# sender_name = "DailyOps"                     # attribution (default: "openab-cron")
+# timezone = "America/New_York"                # IANA timezone (default: "UTC")
+# thread_id = "234567890123456789"             # optional: post to existing thread (omit for a new thread)
+
+# [[cron.jobs]]
+# schedule = "0 0 * * 0"
+# channel = "123456789"
+# message = "generate weekly status report"
+
+# Workspace aliases for control directives: [[ws:@alias]]
+# Users can specify a workspace when starting a session, e.g.:
+#   @Bot [[ws:@openab]] help me debug the tests
+#
+# [workspace.aliases]
+# openab = "~/projects/openab"
+# infra  = "~/projects/infra-cdk"
+# web    = "~/projects/frontend"
+
+# --- Pre-seed: download & extract S3 zip archives before pre_boot ---
+# Seeds the agent environment (configs, tools, memory) before any hook runs.
+# Archives are extracted in order — later layers overwrite earlier ones (like container layers).
+# Max 5 sources. Only s3:// URIs with .zip format are supported.
+# Requires the `pre-seed` feature flag (opt-in).
+#
+# [hooks.pre_seed]
+# sources = [
+#   "s3://my-bucket/base-env.zip",            # Layer 1: base tools & configs
+#   "s3://my-bucket/shared-memory.zip",       # Layer 2: shared team memory
+#   "s3://my-bucket/agent-specific.zip",      # Layer 3: agent-specific overrides
+# ]
+# target = "/home/agent"                      # extraction target (default: $HOME)
+# max_bytes = 104857600                       # max compressed zip size (default: 100 MiB)
+# timeout_seconds = 300                       # per-source timeout (default: 300)
+# on_failure = "abort"                        # "abort" or "warn" (default: "abort")
+# region = "us-west-2"                        # optional: override AWS region
+# endpoint_url = "http://localhost:4566"      # optional: LocalStack / VPC endpoint
+
+# --- Ambient Mode ---
+# Passive channel observation: bot listens without @mention and decides when to reply.
+# [ambient]
+# enabled = true
+# flush_interval_seconds = 60               # ±20% jitter applied
+# flush_max_messages = 10                   # flush when N messages buffered
+# flush_hard_cap = 50                       # safety cap on buffer
+# max_concurrent_flushes = 3               # global LLM concurrency
+# flush_timeout_seconds = 120              # safety timeout per flush
+# instructions_file = "~/.openab/config/ambient.md"  # custom system prompt (first 2000 chars)
+#
+# [ambient.discord]
+# channels = ["1234567890"]                # channel IDs to observe
+# allow_bot_messages = false               # include other bots in buffer
+
+# --- OAB MCP Facade ---
+# In-process MCP server (Streamable HTTP, loopback-only) exposing
+# search_capabilities / execute_capability over the MCP servers configured in
+# ~/.openab/agent/mcp.json. Any coding CLI on this host (Kiro, Claude Code,
+# Codex, ...) can connect to http://127.0.0.1:8848/mcp.
+# Presence of [mcp] enables the listener; omit the section to disable.
+# With no chat adapter configured, [mcp] alone is a valid config: openab
+# runs in facade-only mode (serves just the MCP listener) — for
+# coding-CLI-only hosts, dev loops, and CI runners (#1451).
+# NOTE: the endpoint has no authentication — it must stay on loopback
+# (non-loopback addresses are refused at startup).
+# [mcp]
+# listen = "127.0.0.1:8848"                  # loopback only
