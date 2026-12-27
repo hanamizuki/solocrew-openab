@@ -38,7 +38,7 @@ const NOTICE_TURN: Duration = Duration::from_secs(3);
 /// How long a post holds up its author's next one at most, from when it is the first in line: it may still be written.
 const ORDER: Duration = Duration::from_secs(10);
 /// Ends a message that is still being written.
-const DRAFT: char = '▉';
+pub(crate) const DRAFT: char = '▉';
 /// How many of the messages looked at are remembered, as an edit brings one again.
 const SEEN: usize = 500;
 /// How old an edited message may be: this bot may have had it before it last started.

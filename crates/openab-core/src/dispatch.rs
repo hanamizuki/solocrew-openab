@@ -62,8 +62,11 @@ pub struct BufferedMessage {
     pub may_go_unanswered: bool,
     /// fork: the name of the thread the bot opened for this message; `None` where it opened none, or its name stays.
     pub opened_as: Option<String>,
-    /// fork: says that the bot is at work on it until this is dropped. `submit` puts one here for its conversation.
+    /// fork: says that the bot is at work on it until this is dropped. `submit` puts one here where there is none.
     pub work: Option<crate::busy::Work>,
+    /// fork: the agent was cut off in the middle of this. It goes on in the same conversation, and where that is gone this
+    /// is said instead.
+    pub stopped: Option<&'static str>,
 }
 
 /// How `thread_key` is built for the dispatcher's per-thread map.
@@ -152,6 +155,11 @@ pub trait DispatchTarget: Send + Sync + 'static {
         None
     }
 
+    /// fork: whether the session couldn't be gone on with, so that its agent begins anew.
+    async fn is_reset(&self, _session_key: &str) -> bool {
+        false
+    }
+
     /// Drive one ACP turn with the pre-packed `content_blocks`.
     #[allow(clippy::too_many_arguments)]
     async fn stream_prompt_blocks(
@@ -192,6 +200,11 @@ impl DispatchTarget for AdapterRouter {
     async fn titles(&self, session_key: &str) -> Option<crate::thread_title::Titles> {
         let titles = self.pool().with_connection(session_key, |conn| Box::pin(async move { Ok(conn.titles()) }));
         titles.await.ok().flatten()
+    }
+
+    async fn is_reset(&self, session_key: &str) -> bool {
+        let is_reset = self.pool().with_connection(session_key, |conn| Box::pin(async move { Ok(conn.session_reset) }));
+        is_reset.await.unwrap_or(false)
     }
 
     async fn stream_prompt_blocks(
@@ -352,7 +365,11 @@ impl Dispatcher {
         adapter: Arc<dyn ChatAdapter>,
         mut msg: BufferedMessage,
     ) -> Result<(), DispatchError> {
-        msg.work = crate::busy::begin(Some((&thread_channel.channel_id, &msg.trigger_msg.message_id))); // fork
+        // fork
+        match &msg.work {
+            Some(work) => work.goes_on_in(&thread_channel.channel_id),
+            None => msg.work = crate::busy::begin(Some((&thread_channel.channel_id, &msg.trigger_msg.message_id))),
+        }
         let cap = self.max_buffered_messages;
         let target = Arc::clone(&self.target);
         let max_tokens = self.max_batch_tokens;
@@ -739,6 +756,19 @@ async fn dispatch_batch(
         }
     };
 
+    // fork: what a new conversation knows nothing of can't be gone on with. What was said there since is answered.
+    if batch.iter().any(|msg| msg.stopped.is_some()) && (created_now || target.is_reset(&session_key).await) {
+        let (gone, rest): (Vec<_>, Vec<_>) = batch.into_iter().partition(|msg| msg.stopped.is_some());
+        batch = rest;
+        for msg in &gone {
+            crate::busy::say_it_stopped(adapter.as_ref(), &dispatch_channel, &msg.trigger_msg, msg.stopped.unwrap_or_default()).await;
+        }
+        if batch.is_empty() {
+            target.discard_session(&session_key).await;
+            return;
+        }
+    }
+
     // fork: taken here, as the owner's own `[[title:…]]` comes before the agent's.
     let mut opened_as = batch.first_mut().and_then(|m| m.opened_as.take());
 
@@ -815,6 +845,7 @@ async fn dispatch_batch(
     ));
     // 👀 already applied above; skip set_queued() to avoid double-reaction.
 
+    work.iter().flatten().for_each(crate::busy::Work::is_given); // fork
     let result = target
         .stream_prompt_blocks(
             adapter,
@@ -831,6 +862,10 @@ async fn dispatch_batch(
     // fork: it is answered, whatever becomes of its reactions. What went wrong is still to be told.
     if result.is_ok() {
         drop(work);
+        // What the bot said of an earlier one that stopped is over.
+        if let Some(message_id) = crate::busy::told(&dispatch_channel.channel_id) {
+            let _ = adapter.delete_message(&MessageRef { channel: dispatch_channel.clone(), message_id }).await;
+        }
     }
 
     // In assistant status mode, all status is conveyed via
@@ -1598,6 +1633,7 @@ mod tests {
             may_go_unanswered: false,
             opened_as: None,
             work: None,
+            stopped: None,
         }
     }
 
@@ -1850,6 +1886,32 @@ mod tests {
 
     /// fork
     #[tokio::test]
+    async fn what_was_cut_off_isnt_gone_on_with_in_a_new_conversation() {
+        let file = crate::busy::file_for_tests();
+        let is_told = || std::fs::read_to_string(file).unwrap().lines().any(|line| line == "told busy-3 mock-msg");
+        let mock = Arc::new(MockDispatchTarget::new());
+        let d = Dispatcher::with_idle_timeout(
+            mock.clone(),
+            10,
+            24_000,
+            BatchGrouping::Thread,
+            DEFAULT_CONSUMER_IDLE_TIMEOUT,
+        );
+        let submit = |words, stopped| {
+            let msg = BufferedMessage { stopped, ..make_msg(words, 10) };
+            d.submit("mock:busy-3".into(), make_channel("busy-3"), Arc::new(MockChatAdapter("mock")), msg)
+        };
+        submit("one", Some("It stopped.")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!((mock.calls().len(), is_told()), (0, true));
+        // The next one is answered there, and with that what was said of the one before is over.
+        submit("two", None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!((mock.calls().len(), is_told()), (1, false));
+    }
+
+    /// fork
+    #[tokio::test]
     async fn the_file_has_each_message_until_it_is_answered_or_called_off() {
         let file = crate::busy::file_for_tests();
         let said = |thread: &str| {
@@ -1877,7 +1939,7 @@ mod tests {
         submit("busy-2", "three").await.unwrap();
         soon().await;
         assert_eq!(mock.calls().len(), 2, "one waits");
-        assert_eq!((said("busy-1"), said("busy-2")), (vec!["m-one".into(), "m-two".into()], vec!["m-three".to_string()]));
+        assert_eq!((said("busy-1"), said("busy-2")), (vec!["m-one given".into(), "m-two".into()], vec!["m-three given".to_string()]));
         d.cancel_buffered_thread("mock", "busy-2");
         soon().await;
         assert_eq!((said("busy-1").len(), said("busy-2").len()), (2, 0), "one was called off");

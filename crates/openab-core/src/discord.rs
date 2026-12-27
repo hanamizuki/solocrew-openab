@@ -4,6 +4,7 @@ use crate::adapter::{
     AdapterRouter, ChannelRef, ChatAdapter, MessageRef, SenderContext, TypingGuard,
 };
 use crate::at_work::AtWork;
+use crate::busy::On;
 use crate::bot_turns::{BotTurnTracker, TurnAction, TurnSeverity, BOT_TURN_LIMIT_WARNING_PREFIX};
 use crate::config::{
     is_discord_host, is_loopback_host, AllowBots, AllowUsers, DiscordConfig, HomeReply, SttConfig,
@@ -1552,6 +1553,8 @@ impl EventHandler for Handler {
         // came before is read, a thread is opened, files come. One from another bot was waited for as well.
         let since_it_came = on_its_way.as_ref().and_then(|its| its.work.lock().unwrap().take());
         let work = since_it_came.or_else(|| crate::busy::begin(Some((&msg.channel_id.to_string(), &msg.id.to_string()))));
+        let was = work.as_ref().and_then(|work| work.was().cloned()); // fork: as it was cut off, when it is gone on with
+        let stopped = was.as_ref().filter(|was| was.is_given).map(|_| if self.chinese { STOPPED_ZH } else { STOPPED });
 
         let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
 
@@ -1786,6 +1789,11 @@ impl EventHandler for Handler {
             }
         }
 
+        // fork: right before its words and what is attached: that it had them before.
+        if stopped.is_some() {
+            extra_blocks.insert(0, ContentBlock::Text { text: GOES_ON.into() });
+        }
+
         // fork: right before its words and what is attached: that it may be for another bot. Not where it starts a thread,
         // which would be left empty when the agent then doesn't answer: there it is answered as any other.
         let aside = (unmentioned && route == Route::InPlace).then(|| crate::owner_bots::also_mentions(&msg, bot_id)).flatten();
@@ -1833,7 +1841,12 @@ impl EventHandler for Handler {
             "processing"
         );
 
-        let (thread_channel, opened_as) = if route == Route::InPlace {
+        let its_thread = was.map(|was| was.conversation).filter(|its| *its != msg.channel_id.to_string());
+        let (thread_channel, opened_as) = if let Some(channel_id) = its_thread {
+            // fork: opened before it was cut off.
+            let parent_id = Some(msg.channel_id.to_string());
+            (ChannelRef { channel_id, ..in_place_channel(msg.channel_id, parent_id) }, None)
+        } else if route == Route::InPlace {
             (in_place_channel(msg.channel_id, thread_parent_id.clone()), None)
         } else {
             match get_or_create_thread(&ctx, &adapter, &msg, &prompt).await {
@@ -1943,6 +1956,7 @@ impl EventHandler for Handler {
                 may_go_unanswered,
                 opened_as,
                 work,
+                stopped,
             };
             if let Err(e) = dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -2212,6 +2226,7 @@ impl EventHandler for Handler {
                 may_go_unanswered: false,
                 opened_as: None,
                 work: None,
+                stopped: None,
             };
 
             if let Err(e) = dispatcher
@@ -2340,6 +2355,8 @@ impl EventHandler for Handler {
                 info!(count, "re-scheduled pending reminders");
             }
         }
+
+        self.goes_on(&ctx).await; // fork
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
@@ -2395,6 +2412,61 @@ impl EventHandler for Handler {
 }
 
 // --- Slash command & interaction handlers ---
+
+/// fork: what the bot says where its answer stopped halfway and it doesn't go on. SoloCrew's apps and server know it by
+/// these words.
+const STOPPED: &str = "My answer stopped halfway.";
+const STOPPED_ZH: &str = "我的回答停在一半。";
+
+/// fork: goes before the words of a message the agent is given again as OpenAB was ended in the middle of its answer.
+const GOES_ON: &str = "You had begun to answer the message below when OpenAB was ended, so your answer stopped halfway. First \
+    look at how far you got. What you did last may be done although you never saw it end: check, and don't do it again. \
+    Then go on, and give your whole answer: what you had written of it isn't kept here, and breaks off in the chat.";
+
+/// fork: the message with that ID that is answered in `place`, as it comes from the gateway. `None` where it is gone.
+async fn find(http: &Http, place: ChannelId, id: &str) -> serenity::Result<Option<Message>> {
+    let Ok(id) = id.parse::<MessageId>() else {
+        return Ok(None);
+    };
+    let mut tried = 0;
+    loop {
+        tried += 1;
+        let found = async {
+            // The message a thread was started from has the thread's ID, and is in the channel above.
+            let is_above = id.get() == place.get();
+            let above = if is_above { place.to_channel(http).await?.guild().and_then(|its| its.parent_id) } else { None };
+            for channel in above.into_iter().chain([place]) {
+                match channel.message(http, id).await {
+                    Err(e) if is_not_found(&e) => {}
+                    found => return found.map(Some),
+                }
+            }
+            Ok(None)
+        };
+        match found.await {
+            Ok(Some(msg)) => return Ok(Some(as_it_comes(http, msg).await)),
+            Ok(None) => return Ok(None),
+            // With the thread it was answered in.
+            Err(e) if is_not_found(&e) => return Ok(None),
+            Err(e) if tried == 4 => return Err(e),
+            Err(_) => tokio::time::sleep(std::time::Duration::from_secs(3)).await,
+        }
+    }
+}
+
+/// fork: with what only the gateway says of a message, which the checks of who may talk to the bot, and where, go by.
+async fn as_it_comes(http: &Http, mut msg: Message) -> Message {
+    let channel = msg.channel_id.to_channel(http).await.ok().and_then(|channel| channel.guild());
+    msg.guild_id = channel.map(|its| its.guild_id);
+    if let (Some(guild), false) = (msg.guild_id, msg.author.bot) {
+        msg.member = http.get_member(guild, msg.author.id).await.ok().map(|member| Box::new(member.into()));
+    }
+    msg
+}
+
+fn is_not_found(e: &serenity::Error) -> bool {
+    matches!(e, serenity::Error::Http(e) if e.status_code().is_some_and(|status| status.as_u16() == 404))
+}
 
 /// fork: how soon a typed command that can't be carried out yet says so.
 const TYPED_COMMAND_NOTICE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -2698,6 +2770,77 @@ impl Handler {
             }
             && (self.is_mentioned(msg, bot_id) || (its_own && !for_another));
         can_be.then_some(text)
+    }
+
+    /// fork: gives the agent once more, now that the bot is connected, what OpenAB was cut off from as it last ended.
+    async fn goes_on(&self, ctx: &Context) {
+        let connected = serenity::model::Timestamp::now();
+        let mut places: Vec<Vec<On>> = Vec::new();
+        for on in crate::busy::left() {
+            match places.iter_mut().find(|all| all[0].conversation == on.conversation) {
+                Some(all) => all.push(on),
+                None => places.push(vec![on]),
+            }
+        }
+        futures_util::future::join_all(places.iter().map(|all| self.goes_on_there(ctx, all, connected))).await;
+    }
+
+    /// The same of one conversation, with what people said there meanwhile. What was cut off twice is said to have stopped.
+    async fn goes_on_there(&self, ctx: &Context, all: &[On], connected: serenity::model::Timestamp) {
+        let me = ctx.cache.current_user().id;
+        let (Ok(place), Ok(first)) = (all[0].conversation.parse::<ChannelId>(), all[0].message.parse::<MessageId>()) else {
+            return all.iter().for_each(|on| crate::busy::leave(&on.message));
+        };
+        let since = GetMessages::new().after(first).limit(100);
+        let since = place.messages(&ctx.http, since).await.unwrap_or_default();
+        // What it had written of an answer looks as if it still did.
+        for written in since.iter().filter(|said| said.author.id == me) {
+            let Some(text) = written.content.trim_end().strip_suffix(crate::owner_bots::DRAFT) else {
+                continue;
+            };
+            let tidied = match text.trim_end() {
+                "" | "…" => place.delete_message(&ctx.http, written.id).await,
+                text => place.edit_message(&ctx.http, written.id, EditMessage::new().content(text)).await.map(|_| ()),
+            };
+            if let Err(e) = tidied {
+                warn!(channel_id = %place, error = %e, "couldn't tidy up an answer that stopped");
+            }
+        }
+        let mut is_there = false;
+        for on in all {
+            // As old as what a bot is still told of that was said while it was off.
+            let is_old = connected.unix_timestamp() - on.since as i64 > 24 * 3600;
+            let found = if is_old { Ok(None) } else { find(&ctx.http, place, &on.message).await };
+            match found {
+                Ok(Some(msg)) if on.is_again => {
+                    let adapter = DiscordAdapter { http: ctx.http.clone(), owner_bots: self.owner_bots.is_some() };
+                    // Another bot isn't waiting for it: its owner sees what became of that one.
+                    if !msg.author.bot {
+                        let text = if self.chinese { STOPPED_ZH } else { STOPPED };
+                        crate::busy::say_it_stopped(&adapter, &in_place_channel(place, None), &discord_msg_ref(&msg), text).await;
+                    }
+                }
+                Ok(Some(msg)) => {
+                    info!(channel_id = %place, message_id = %msg.id, "going on with what was cut off");
+                    is_there |= on.is_given || msg.channel_id != place;
+                    self.message(ctx.clone(), msg).await;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(channel_id = %place, error = %e, "couldn't look up what was cut off, trying again at the next start");
+                    continue;
+                }
+            }
+            // Unless it is at work on it now: then it isn't left any more.
+            crate::busy::leave(&on.message);
+        }
+        for said in since.into_iter().rev().filter(|_| is_there) {
+            // One it had taken on has its reaction.
+            let is_new = !said.reactions.iter().any(|its| its.me) && !all.iter().any(|on| on.message == said.id.to_string());
+            if is_new && !said.author.bot && said.timestamp < connected {
+                self.message(ctx.clone(), as_it_comes(&ctx.http, said).await).await;
+            }
+        }
     }
 
     /// fork: carry out a command typed to the bot and answer it in `here`. False
@@ -4164,7 +4307,8 @@ async fn get_or_create_thread(
 /// Unit tests pin the expected patterns so serenity formatting changes are caught.
 fn is_thread_already_exists_error(err: &anyhow::Error) -> bool {
     let msg = err.to_string();
-    msg.contains("160004") || msg.contains("already been created")
+    // fork: Serenity can't read the code of a server whose codes are words, and says that.
+    msg.contains("160004") || msg.contains("already been created") || msg.contains("THREAD_ALREADY_CREATED")
 }
 
 static ROLE_MENTION_RE: LazyLock<regex::Regex> =
@@ -6010,6 +6154,13 @@ done"#;
     #[test]
     fn is_thread_already_exists_matches_message() {
         let err = anyhow::anyhow!("A thread has already been created for this message.");
+        assert!(is_thread_already_exists_error(&err));
+    }
+
+    /// fork: what Serenity makes of a SoloCrew server's answer.
+    #[test]
+    fn is_thread_already_exists_matches_a_code_in_words() {
+        let err = anyhow::anyhow!("[Serenity] Could not decode json when receiving error response from discord:, invalid type: string \"THREAD_ALREADY_CREATED_FOR_MESSAGE\", expected isize at line 1 column 44");
         assert!(is_thread_already_exists_error(&err));
     }
 
