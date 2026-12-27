@@ -288,9 +288,9 @@ fn site_message_limit(site: &serde_json::Value) -> Option<usize> {
 }
 
 /// One typing request; fork: with what the agent is at, where that is given.
-async fn send_typing(http: &Http, channel_id: ChannelId, at_work: Option<&AtWork>) -> serenity::Result<()> {
+async fn send_typing(http: &Http, channel_id: ChannelId, at_work: Option<&AtWork>) -> anyhow::Result<()> {
     let Some(at_work) = at_work else {
-        return http.broadcast_typing(channel_id).await;
+        return http.broadcast_typing(channel_id).await.map_err(Into::into);
     };
     let route = serenity::http::Route::ChannelTyping { channel_id };
     let body = serde_json::to_vec(&at_work.body())?;
@@ -323,7 +323,7 @@ impl DiscordAdapter {
 
     /// fork: what is sent there. One that `is_patient` sends it again once the place can be reached, or a few times where it
     /// can be and still fails.
-    async fn surely<T, F>(&self, channel: &ChannelRef, send: impl Fn() -> F) -> serenity::Result<T>
+    async fn surely<T, F>(&self, channel: &ChannelRef, send: impl Fn() -> F) -> anyhow::Result<T>
     where
         F: std::future::Future<Output = serenity::Result<T>>,
     {
@@ -336,7 +336,7 @@ impl DiscordAdapter {
                     self.reach(channel).await;
                     tried += 1;
                 }
-                sent => return sent,
+                sent => return sent.map_err(Into::into),
             }
         }
     }
@@ -2492,7 +2492,7 @@ fn may_come(e: &serenity::Error) -> bool {
 }
 
 /// fork: what the server says, asked a few times while it can't.
-async fn asked<T, F>(ask: impl Fn() -> F) -> serenity::Result<T>
+async fn asked<T, F>(ask: impl Fn() -> F) -> Result<T, Box<SerenityError>>
 where
     F: std::future::Future<Output = serenity::Result<T>>,
 {
@@ -2503,13 +2503,13 @@ where
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 tried += 1;
             }
-            said => return said,
+            said => return said.map_err(Box::new),
         }
     }
 }
 
 /// fork: the message with that ID that is answered in `place`, as it comes from the gateway. `None` where it is gone.
-async fn find(http: &Http, place: ChannelId, id: &str) -> serenity::Result<Option<Message>> {
+async fn find(http: &Http, place: ChannelId, id: &str) -> Result<Option<Message>, Box<SerenityError>> {
     let Ok(id) = id.parse::<MessageId>() else {
         return Ok(None);
     };

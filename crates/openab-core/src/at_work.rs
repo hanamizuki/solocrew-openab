@@ -9,12 +9,14 @@ use tokio::time::Instant;
 /// The most seconds the server takes: a week.
 const MOST_SECONDS: u64 = 604_800;
 
+type RunningTool = (String, Option<&'static str>);
+
 /// One turn, from its start on. A clone is of the same turn: the turn loop tells one, the typing loop asks the other.
 #[derive(Clone)]
 pub struct AtWork {
     since: Instant,
     /// The tools that are running by their IDs, the last started last, each with its `doing` when it has one.
-    running: Arc<Mutex<Vec<(String, Option<&'static str>)>>>,
+    running: Arc<Mutex<Vec<RunningTool>>>,
 }
 
 impl AtWork {
