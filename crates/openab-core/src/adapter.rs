@@ -402,6 +402,12 @@ pub trait ChatAdapter: Send + Sync + 'static {
     /// Platform name for logging and session key namespacing.
     fn platform(&self) -> &'static str;
 
+    /// fork: this adapter for what the agent posts for these users, who had it do its work, where the server wants to know
+    /// (`crate::owner_bots`); `None` where it doesn't, or nobody can tell who they are.
+    fn asked_by(&self, _users: Option<Vec<String>>) -> Option<Arc<dyn ChatAdapter>> {
+        None
+    }
+
     /// Maximum message length (chars) for this platform; the router splits longer
     /// replies into multiple messages at this bound. Platform-specific (e.g. 2000
     /// for Discord; Slack uses its Block Kit `markdown` block cap).

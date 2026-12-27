@@ -168,13 +168,15 @@ pub struct Wakes {
 
 impl Wakes {
     pub fn new(setup: Setup, pool: Arc<SessionPool>, client: &serenity::Client) -> Arc<Self> {
+        let owners = setup.owners.iter().map(u64::to_string).collect();
         Arc::new(Self {
             setup,
             pool,
             http: client.http.clone(),
             cache: client.cache.clone(),
             shards: client.shard_manager.clone(),
-            adapter: DiscordAdapter::new(client.http.clone()),
+            // Its owner approved the schedule.
+            adapter: DiscordAdapter::new(client.http.clone()).posting_for(Some(owners)),
             going: Default::default(),
             resting: Default::default(),
             said: Default::default(),
@@ -610,7 +612,7 @@ impl Wakes {
         }
         let mut thread = json!({"name": title_of(wake, self.setup.chinese)});
         match place.is_board {
-            true => thread["message"] = json!({"content": wake.messages[0]}),
+            true => thread["message"] = json!(self.adapter.said(json!({"content": wake.messages[0]}))),
             false => thread["type"] = json!(11),
         }
         if let Some(tags) = &place.tags {

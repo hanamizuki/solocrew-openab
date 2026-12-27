@@ -475,6 +475,7 @@ done"#;
             recipient: None,
             is_request: false,
             may_go_unanswered: false,
+            asked_by: None,
             opened_as: opened_as.map(str::to_string),
         };
         dispatcher.submit("discord:3".into(), place, server.clone(), message).await.unwrap();

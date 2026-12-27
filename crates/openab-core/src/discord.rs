@@ -31,7 +31,7 @@ use serenity::model::gateway::Ready;
 use serenity::model::guild::ThreadMember;
 use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use serenity::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 use std::sync::{Arc, OnceLock};
 use tracing::{debug, error, info, warn};
@@ -303,11 +303,33 @@ pub struct DiscordAdapter {
     http: Arc<Http>,
     /// fork: other bots read what it posts (`[discord] owner_bots`).
     owner_bots: bool,
+    /// fork: whom it posts for, where that is known.
+    asked_by: Option<Vec<String>>,
+}
+
+/// fork: a message as Serenity builds it, with whom it is for, which the owner's other bots go by (`crate::owner_bots`).
+#[derive(serde::Serialize)]
+pub(crate) struct AskedBy<'a, T> {
+    #[serde(flatten)]
+    message: T,
+    #[serde(rename = "solocrew_asked_by", skip_serializing_if = "Option::is_none")]
+    users: Option<&'a [String]>,
 }
 
 impl DiscordAdapter {
     pub fn new(http: Arc<Http>) -> Self {
-        Self { http, owner_bots: false }
+        Self { http, owner_bots: false, asked_by: None }
+    }
+
+    /// fork: the same for these users. More than the server takes go for nobody it can tell.
+    pub(crate) fn posting_for(&self, users: Option<Vec<String>>) -> Self {
+        let users = users.map(|users| users.into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>());
+        let asked_by = users.filter(|users| self.http.proxy.is_some() && (1..=100).contains(&users.len()));
+        Self { http: self.http.clone(), owner_bots: self.owner_bots, asked_by }
+    }
+
+    pub(crate) fn said<T>(&self, message: T) -> AskedBy<'_, T> {
+        AskedBy { message, users: self.asked_by.as_deref() }
     }
 
     /// Resolve the effective Discord channel ID from a ChannelRef.
@@ -321,6 +343,10 @@ impl DiscordAdapter {
 impl ChatAdapter for DiscordAdapter {
     fn platform(&self) -> &'static str {
         "discord"
+    }
+
+    fn asked_by(&self, users: Option<Vec<String>>) -> Option<Arc<dyn ChatAdapter>> {
+        Some(Arc::new(self.posting_for(users)))
     }
 
     fn message_limit(&self) -> usize {
@@ -355,7 +381,7 @@ impl ChatAdapter for DiscordAdapter {
         let builder = serenity::builder::CreateMessage::new().content(content);
         let msg = self
             .http
-            .send_message(ChannelId::new(ch_id), Vec::new(), &builder)
+            .send_message(ChannelId::new(ch_id), Vec::new(), &self.said(&builder))
             .await?;
         Ok(MessageRef {
             channel: channel.clone(),
@@ -380,7 +406,7 @@ impl ChatAdapter for DiscordAdapter {
             .reference_message((ChannelId::new(ch_id), MessageId::new(msg_id)));
         match self
             .http
-            .send_message(ChannelId::new(ch_id), Vec::new(), &builder)
+            .send_message(ChannelId::new(ch_id), Vec::new(), &self.said(&builder))
             .await
         {
             Ok(msg) => Ok(MessageRef {
@@ -409,7 +435,7 @@ impl ChatAdapter for DiscordAdapter {
     ) -> anyhow::Result<MessageRef> {
         let base_url = self.http.proxy.as_deref().ok_or_else(|| anyhow::anyhow!("no base_url"))?;
         let ch_id: u64 = Self::resolve_channel(channel).parse()?;
-        let mut message = serde_json::json!({"content": content});
+        let mut message = serde_json::to_value(self.said(serde_json::json!({"content": content})))?;
         if let Some(id) = reply_to.and_then(|id| id.parse::<u64>().ok()).filter(|id| *id != 0) {
             message["message_reference"] =
                 serde_json::json!({"message_id": id.to_string(), "channel_id": ch_id.to_string()});
@@ -459,7 +485,7 @@ impl ChatAdapter for DiscordAdapter {
             .edit_message(
                 ChannelId::new(ch_id),
                 MessageId::new(msg_id),
-                &EditMessage::new().content(content),
+                &self.said(EditMessage::new().content(content)),
                 Vec::new(),
             )
             .await?;
@@ -1082,7 +1108,7 @@ impl EventHandler for Handler {
 
         let adapter = self
             .adapter
-            .get_or_init(|| Arc::new(DiscordAdapter { http: ctx.http.clone(), owner_bots: self.owner_bots.is_some() }))
+            .get_or_init(|| Arc::new(DiscordAdapter { http: ctx.http.clone(), owner_bots: self.owner_bots.is_some(), asked_by: None }))
             .clone();
 
         let channel_id = msg.channel_id.get();
@@ -1352,6 +1378,7 @@ impl EventHandler for Handler {
         }
 
         // fork: one the owner's other bot said to this one is answered as one that mentions it.
+        let mut asked_by = (!msg.author.bot).then(|| vec![msg.author.id.to_string()]);
         let (msg, is_mentioned) = match &self.owner_bots {
             Some(owner_bots) if from_bot => {
                 // Not in a direct message, nor where the channel couldn't be read.
@@ -1362,7 +1389,10 @@ impl EventHandler for Handler {
                 let place = crate::owner_bots::Place { channel, in_home };
                 let Some(on_its_way) = &on_its_way else { return };
                 match owner_bots.take(&ctx.http, msg, on_its_way, bot_id, place).await {
-                    Some(msg) => (msg, true),
+                    Some((msg, users)) => {
+                        asked_by = users;
+                        (msg, true)
+                    }
                     None => return,
                 }
             }
@@ -1792,7 +1822,7 @@ impl EventHandler for Handler {
         // fork: right before what a bot says, or someone else the owner lets talk to it, and before what is attached: what
         // their word is worth. A conversation begun before is told it as well.
         let worth = if from_bot {
-            Some(crate::owner_bots::about(&msg, bot_id))
+            Some(crate::owner_bots::about(&msg, bot_id, asked_by.as_deref(), &self.allowed_users))
         } else {
             by_list.then(|| crate::talkers::about(&self.allowed_users))
         };
@@ -1936,6 +1966,7 @@ impl EventHandler for Handler {
                 recipient: from_bot.then(|| (sender_id, String::new())),
                 is_request: from_bot || by_list,
                 may_go_unanswered,
+                asked_by,
                 opened_as,
             };
             if let Err(e) = dispatcher
@@ -2020,7 +2051,7 @@ impl EventHandler for Handler {
 
         let adapter = self
             .adapter
-            .get_or_init(|| Arc::new(DiscordAdapter { http: ctx.http.clone(), owner_bots: self.owner_bots.is_some() }))
+            .get_or_init(|| Arc::new(DiscordAdapter { http: ctx.http.clone(), owner_bots: self.owner_bots.is_some(), asked_by: None }))
             .clone();
 
         let channel_id = reaction.channel_id;
@@ -2204,6 +2235,7 @@ impl EventHandler for Handler {
                 recipient: None,
                 is_request: false,
                 may_go_unanswered: false,
+                asked_by: (!is_bot_confirmed).then(|| vec![user_id.to_string()]),
                 opened_as: None,
             };
 
@@ -5316,6 +5348,38 @@ done"#;
             assert_eq!(sent.matches('字').count(), 3000);
             // On Discord itself an answer stays as it is written.
             assert!(!DiscordAdapter::new(Arc::new(Http::new(""))).takes_images());
+        }
+
+        /// fork: each way it posts by, and what it says of whom for.
+        #[tokio::test]
+        async fn what_it_posts_says_whom_it_is_for() {
+            use crate::outbound_images::OutboundImage;
+            let ids = |all: &[&str]| Some(all.iter().map(|id| id.to_string()).collect::<Vec<_>>());
+            let many = Some((0..101).map(|id| id.to_string()).collect::<Vec<_>>());
+            for (users, says) in [
+                (ids(&["500"]), Some(r#""solocrew_asked_by":["500"]"#)),
+                (ids(&["501", "500", "501"]), Some(r#""solocrew_asked_by":["500","501"]"#)),
+                (None, None),
+                (ids(&[]), None),
+                (many, None),
+            ] {
+                let (origin, heads) = stub(|_, _| ("200 OK", MESSAGE.into())).await;
+                let own = DiscordAdapter::new(Arc::new(build_http(&config_for(&origin))));
+                let adapter = own.asked_by(users).unwrap();
+                let sent = adapter.send_message(&channel(), "<@901> a draft").await.unwrap();
+                adapter.send_message_with_reply(&channel(), "<@901> a draft", "8").await.unwrap();
+                adapter.edit_message(&sent, "<@901> a draft").await.unwrap();
+                let image = OutboundImage { line: String::new(), name: "a.png".into(), mime: "image/png", bytes: b"its bytes".to_vec() };
+                adapter.send_images(&channel(), "<@901> a draft", vec![image], None).await.unwrap();
+                let heads = heads.lock().unwrap();
+                assert_eq!(heads.len(), 4);
+                for head in heads.iter() {
+                    assert!(head.contains(r#""content":"<@901> a draft""#), "{head}");
+                    assert!(says.map_or(!head.contains("asked_by"), |says| head.contains(says)), "{says:?}: {head}");
+                }
+            }
+            // Discord knows nothing of it.
+            assert!(DiscordAdapter::new(Arc::new(Http::new(""))).posting_for(ids(&["500"])).asked_by.is_none());
         }
 
         #[tokio::test]

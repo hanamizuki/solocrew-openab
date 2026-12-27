@@ -60,6 +60,8 @@ pub struct BufferedMessage {
     pub is_request: bool,
     /// fork: the agent was told that this may be for another bot, and how to leave it unanswered then (`NO_REPLY`).
     pub may_go_unanswered: bool,
+    /// fork: who wants it: its author, or whom another bot wrote it for. `None` where nobody can tell.
+    pub asked_by: Option<Vec<String>>,
     /// fork: the name of the thread the bot opened for this message; `None` where it opened none, or its name stays.
     pub opened_as: Option<String>,
 }
@@ -645,6 +647,9 @@ async fn dispatch_batch(
     let dispatch_start = Instant::now();
     let batch_size = batch.len();
     let session_key = Dispatcher::session_key(thread_channel);
+    // fork: all that is posted from here on is for whoever wrote any of these.
+    let asked_by: Option<Vec<_>> = batch.iter().map(|m| m.asked_by.clone()).collect();
+    let adapter = &adapter.asked_by(asked_by.map(|all| all.concat())).unwrap_or_else(|| adapter.clone());
 
     // Apply 👀 reaction to every message in the batch before dispatch (§6.7).
     // Skip when assistant status API is active — uses
@@ -1429,6 +1434,7 @@ mod tests {
         other_bot_present: bool,
         may_go_unanswered: bool,
         dispatch_channel: ChannelRef,
+        adapter: &'static str,
     }
 
     /// Mock `DispatchTarget` — records calls; never touches a real session pool.
@@ -1485,7 +1491,7 @@ mod tests {
 
         async fn stream_prompt_blocks(
             &self,
-            _adapter: &Arc<dyn ChatAdapter>,
+            adapter: &Arc<dyn ChatAdapter>,
             _session_key: &str,
             content_blocks: Vec<ContentBlock>,
             thread_channel: &ChannelRef,
@@ -1507,6 +1513,7 @@ mod tests {
                 other_bot_present,
                 may_go_unanswered,
                 dispatch_channel: thread_channel.clone(),
+                adapter: adapter.platform(),
             });
             if let Some(msg) = self.stream_err.lock().unwrap().take() {
                 return Err(anyhow::anyhow!(msg));
@@ -1524,6 +1531,10 @@ mod tests {
     impl ChatAdapter for MockChatAdapter {
         fn platform(&self) -> &'static str {
             self.0
+        }
+        /// Goes by whom it posts for then.
+        fn asked_by(&self, users: Option<Vec<String>>) -> Option<Arc<dyn ChatAdapter>> {
+            Some(Arc::new(Self(users?.join(" ").leak())))
         }
         fn message_limit(&self) -> usize {
             2000
@@ -1583,6 +1594,7 @@ mod tests {
             recipient: None,
             is_request: false,
             may_go_unanswered: false,
+            asked_by: None,
             opened_as: None,
         }
     }
@@ -1616,6 +1628,22 @@ mod tests {
         .await;
 
         mock.calls()
+    }
+
+    /// fork: what a turn posts is for whoever wrote any of its messages, and for nobody known where one of these is.
+    #[tokio::test]
+    async fn a_turn_posts_for_all_who_wrote_its_messages() {
+        let by = |user: Option<&str>| BufferedMessage { asked_by: user.map(|id| vec![id.into()]), ..make_msg("hi", 1) };
+        for (batch, posts_for) in [
+            (vec![by(Some("500"))], "500"),
+            (vec![by(Some("500")), by(Some("501"))], "500 501"),
+            (vec![by(Some("500")), by(None)], "mock"),
+        ] {
+            assert_eq!(run_consumer_with_messages(batch, 10, 100).await[0].adapter, posts_for);
+        }
+        // The next turn starts over.
+        let turns = run_consumer_with_messages(vec![by(Some("501")), by(Some("500"))], 1, 100).await;
+        assert_eq!(turns.iter().map(|turn| turn.adapter).collect::<Vec<_>>(), ["501", "500"]);
     }
 
     /// fork: the owner's `[[title:…]]` is taken and carried out, one in a request reaches the agent as it is.
