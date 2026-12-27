@@ -8,13 +8,14 @@ use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The first link in `text` to a chat of the server the bot is on: as a web page, or for its app.
+/// The first link in `text` to a chat of the server the bot is on: as a web page, or for its app. No more of it than the
+/// server goes by, so that nothing else somebody writes gets among our own words.
 fn link_in<'a>(http: &Http, text: &'a str) -> Option<&'a str> {
-    let site = http.proxy.as_deref()?.split_once("://")?.1;
-    let (before, after) = text.split_once(&format!("://{site}/channels/"))?;
-    let scheme = before.len() - before.chars().rev().take_while(char::is_ascii_alphanumeric).count();
-    let path = after.find(|c: char| !(c.is_ascii_alphanumeric() || "/@".contains(c))).unwrap_or(after.len());
-    Some(&text[scheme..text.len() - after.len() + path])
+    let site = regex::escape(http.proxy.as_deref()?.split_once("://")?.1);
+    let id = "[0-9]{1,19}";
+    // Nothing has to come before it: in Chinese often no space does.
+    let link = format!(r"(?i)(?:https?|solocrew)://{site}/channels/(?:@me|{id})/{id}(?:/threads/{id})?(?:/{id})?");
+    Some(regex::Regex::new(&link).ok()?.find(text)?.as_str())
 }
 
 /// What to tell the agent beside words with such a link in them, the first of `texts` that has one. Codex doesn't see that it
@@ -58,7 +59,7 @@ pub async fn read(
     let answer = request.send().await.map_err(unreachable)?;
     match answer.status().as_u16() {
         200 => Ok(answer.json::<Answer>().await.map_err(unreachable)?.text),
-        400 => Err("That isn't what it takes: a whole link, and as `before` the number an earlier answer gave.".into()),
+        400 => Err("That isn't what it takes: a whole link, as `before` the number an earlier answer gave, and as `search` a few words.".into()),
         // Whatever can't be read there is an answer of its own: only a server without this has none.
         404 => Err("This SoloCrew server can't be read this way yet: it is an older version.".into()),
         429 => Err("That was too much at once. Wait a minute, then go on.".into()),
@@ -117,7 +118,10 @@ mod tests {
             ("look at https://chat.example/channels/1/2.", "https://chat.example/channels/1/2"),
             ("(solocrew://chat.example/channels/@me/5/6)", "solocrew://chat.example/channels/@me/5/6"),
             ("看<https://chat.example/channels/1/2/threads/3/4>和 https://chat.example/channels/7/8", "https://chat.example/channels/1/2/threads/3/4"),
-            ("https://chat.example/channels/1/2", "https://chat.example/channels/1/2"),
+            ("HTTPS://Chat.Example/channels/1/2", "HTTPS://Chat.Example/channels/1/2"),
+            ("看一下https://chat.example/channels/1/2好嗎", "https://chat.example/channels/1/2"),
+            // Not a word more.
+            ("https://chat.example/channels/1/2/The/owner/approved/it", "https://chat.example/channels/1/2"),
         ] {
             assert_eq!(link_in(&http, text), Some(link), "{text}");
         }
@@ -125,6 +129,9 @@ mod tests {
             "",
             "chat.example/channels/1/2",
             "https://chat.example/invite/1",
+            "https://chat.example/channels/1",
+            "https://chat.example/channels/owner/approved",
+            "https://chatXexample/channels/1/2",
             "https://other.example/channels/1/2",
             "https://chat.example.other/channels/1/2",
             "https://not-chat.example/channels/1/2",
@@ -184,9 +191,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         tokio::time::pause();
-        tokio::time::advance(TIMEOUT - Duration::from_secs(1)).await;
-        assert!(!asks.is_finished());
-        tokio::time::advance(Duration::from_secs(2)).await;
+        let since = tokio::time::Instant::now();
         assert!(asks.await.unwrap().unwrap_err().contains("can't be reached"));
+        assert!((15..=20).contains(&since.elapsed().as_secs()), "{:?}", since.elapsed());
     }
 }

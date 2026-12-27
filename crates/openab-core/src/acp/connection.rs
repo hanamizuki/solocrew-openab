@@ -673,7 +673,8 @@ impl AcpConnection {
             .map_err(|_| anyhow!("channel closed waiting for {method}"))?;
 
         if let Some(err) = &resp.error {
-            return Err(anyhow!("{err}"));
+            // fork: it may quote what it was asked, and this is told in the chat too.
+            return Err(anyhow!("{}", crate::redact::redact_keys(&err.to_string())));
         }
         Ok(resp)
     }

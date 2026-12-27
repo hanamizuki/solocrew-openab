@@ -1692,15 +1692,9 @@ impl EventHandler for Handler {
             &bot_id.to_string(),
         );
         let replied = if self.reply_context { replied_to(&msg, bot_id) } else { None };
-        // fork: how to read a link in what the agent is given: the message, the one it answers, what was said there before.
+        // fork: how to read a link in what the agent is given.
         let solocrew_link = self.router.pool().has_tools().then(|| {
-            let answered = msg.referenced_message.as_deref().filter(|_| replied.is_some());
-            let before = match &thread_history {
-                Some(ContentBlock::Text { text }) => Some(text.as_str()),
-                _ => None,
-            };
-            let texts = [Some(msg.content.as_str()), answered.map(|m| m.content.as_str()), before];
-            crate::solocrew_links::how_to_read(&ctx.http, texts.into_iter().flatten())
+            crate::solocrew_links::how_to_read(&ctx.http, words_given(&msg, replied.is_some(), thread_history.as_ref()))
         });
         let solocrew_link = solocrew_link.flatten();
 
@@ -4503,6 +4497,17 @@ fn replied_to(msg: &Message, bot_id: UserId) -> Option<Replied> {
     })
 }
 
+/// fork: the words the agent gets with `msg`: its own, those of the message it answers when it is told of that, and `before`,
+/// what was said there earlier.
+fn words_given<'a>(msg: &'a Message, is_told_of_reply: bool, before: Option<&'a ContentBlock>) -> impl Iterator<Item = &'a str> {
+    let answered = msg.referenced_message.as_deref().filter(|_| is_told_of_reply).map(|m| m.content.as_str());
+    let before = before.and_then(|block| match block {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    [Some(msg.content.as_str()), answered, before].into_iter().flatten()
+}
+
 /// `sender` as the agent reads it, with the message its reply answers. Someone else may have written that one, so nothing
 /// in it can end the `<sender_context>` it is read in.
 fn sender_json(sender: &SenderContext, replied: Option<Replied>, solocrew_link: Option<String>) -> String {
@@ -6950,6 +6955,17 @@ done"#;
         // A pin's notice has a reference too, and answers nothing.
         let pin = sent(serde_json::json!({"type": 6, "message_reference": reference}));
         assert!(replied_to(&pin, UserId::new(900)).is_none());
+    }
+
+    #[test]
+    fn a_link_is_looked_for_in_all_the_words_the_agent_gets() {
+        let original = serde_json::to_value(sent(serde_json::json!({"id": "10", "content": "the original"}))).unwrap();
+        let reply = sent(serde_json::json!({"type": 19, "referenced_message": original}));
+        let before = ContentBlock::Text { text: "earlier".into() };
+        let given = |is_told, before| words_given(&reply, is_told, before).collect::<Vec<_>>();
+        assert_eq!(given(true, Some(&before)), ["not this one", "the original", "earlier"]);
+        // Of the original the agent hears nothing without `reply_context`.
+        assert_eq!(given(false, None), ["not this one"]);
     }
 
     #[test]

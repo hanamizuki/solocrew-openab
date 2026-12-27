@@ -1271,6 +1271,7 @@ impl SessionPool {
         state.cancel_handles.clear();
         state.activity.clear();
         state.pgids.clear();
+        state.tools_keys.clear();
         info!(count, "pool shutdown complete");
     }
 }
@@ -2220,7 +2221,7 @@ done"#;
         pool.get_or_create_in("discord:wake-1", None, Some("5")).await.unwrap();
         pool.get_or_create("discord:wake-2", None).await.unwrap();
         // Whatever isn't in a Discord channel.
-        for elsewhere in ["slack:7", "discord:", "discord:7:ambient", "7"] {
+        for elsewhere in ["slack:7", "discord:", "ambient:discord:7", "7"] {
             pool.get_or_create(elsewhere, None).await.unwrap();
         }
         let none = Vec::<String>::new();
@@ -2233,6 +2234,7 @@ done"#;
         pool.move_session("discord:wake-1", "discord:8").await;
         assert_eq!(keys.out(), ["key-1 for 7", "key-2 for 5"]);
         pool.shutdown().await;
+        assert_eq!(keys.out(), [""; 0]);
         let (again, keys) = tools_pool(dir.path(), 8, 60, true);
         assert!(!again.get_or_create("discord:8", None).await.unwrap(), "resumed");
         assert_eq!(told_keys(dir.path()), [["key-1"]]);

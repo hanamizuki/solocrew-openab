@@ -39,10 +39,11 @@ fn hash_tag(uuid: &str) -> String {
     format!("#{short}")
 }
 
-/// fork: `s` with a `…` for each key it has in an `Authorization` header, as a conversation is told of its tools.
+/// fork: `s` with a `…` for each key it has in an `Authorization` header, as a conversation is told of its tools. A key is long:
+/// "invalid bearer token" stays as it is.
 pub fn redact_keys(s: &str) -> std::borrow::Cow<'_, str> {
     static KEY_RE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(bearer) [\w.~+/=-]+").unwrap());
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(bearer) [\w.~+/=-]{20,}").unwrap());
     KEY_RE.replace_all(s, "$1 …")
 }
 
@@ -52,10 +53,10 @@ mod tests {
 
     #[test]
     fn a_key_in_a_header_is_left_out_whatever_is_around_it() {
-        let told = r#"{"headers":[{"name":"Authorization","value":"Bearer aB3_-x"}],"cwd":"/w"}"#;
+        let told = r#"{"headers":[{"name":"Authorization","value":"Bearer aB3_-xaB3_-xaB3_-xaB3"}],"cwd":"/w"}"#;
         assert_eq!(redact_keys(told), r#"{"headers":[{"name":"Authorization","value":"Bearer …"}],"cwd":"/w"}"#);
-        assert_eq!(redact_keys("authorization: bearer aB3_-x, bearer y"), "authorization: bearer …, bearer …");
-        assert_eq!(redact_keys("forebearer said"), "forebearer said");
+        assert_eq!(redact_keys("authorization: bearer 0123456789012345678901, x"), "authorization: bearer …, x");
+        assert_eq!(redact_keys("invalid bearer token"), "invalid bearer token");
     }
 
     /// A table, not a single vector — the branch structure is what needs pinning.

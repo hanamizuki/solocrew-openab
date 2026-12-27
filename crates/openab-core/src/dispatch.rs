@@ -160,6 +160,11 @@ pub trait DispatchTarget: Send + Sync + 'static {
         false
     }
 
+    /// fork: whether its agent has OpenAB's own tools, which is known once a session has begun.
+    fn has_tools(&self) -> bool {
+        true
+    }
+
     /// Drive one ACP turn with the pre-packed `content_blocks`.
     #[allow(clippy::too_many_arguments)]
     async fn stream_prompt_blocks(
@@ -205,6 +210,10 @@ impl DispatchTarget for AdapterRouter {
     async fn is_reset(&self, session_key: &str) -> bool {
         let is_reset = self.pool().with_connection(session_key, |conn| Box::pin(async move { Ok(conn.session_reset) }));
         is_reset.await.unwrap_or(false)
+    }
+
+    fn has_tools(&self) -> bool {
+        self.pool().has_tools()
     }
 
     async fn stream_prompt_blocks(
@@ -650,6 +659,16 @@ async fn consumer_loop(
     }
 }
 
+/// fork: what a message comes with, without the last field, how to read a link in it: this agent has no tool for that. In a
+/// value a quote has a `\` before it.
+fn without_tools(mut sender_json: String) -> String {
+    if let Some(at) = sender_json.rfind(r#","solocrew_link":""#) {
+        sender_json.truncate(at);
+        sender_json.push('}');
+    }
+    sender_json
+}
+
 // ---------------------------------------------------------------------------
 // dispatch_batch
 // ---------------------------------------------------------------------------
@@ -831,8 +850,9 @@ async fn dispatch_batch(
 
     let goes_on = batch.iter().any(|msg| msg.stopped.is_some()); // fork
     for msg in batch {
+        let sender_json = if target.has_tools() { msg.sender_json } else { without_tools(msg.sender_json) }; // fork
         let mut event_blocks =
-            AdapterRouter::pack_arrival_event(&msg.sender_json, &msg.prompt, msg.extra_blocks);
+            AdapterRouter::pack_arrival_event(&sender_json, &msg.prompt, msg.extra_blocks);
         content_blocks.append(&mut event_blocks);
     }
     let packed_block_count = content_blocks.len();
@@ -985,6 +1005,13 @@ pub fn estimate_tokens(prompt: &str, extra_blocks: &[ContentBlock]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_without_our_tools_hears_nothing_of_them() {
+        let from = |rest: &str| format!(r#"{{"sender_name":"a, \"solocrew_link\":\"b\""{rest}}}"#);
+        assert_eq!(super::without_tools(from(r#","solocrew_link":"To read a link like l, call it.""#)), from(""));
+        assert_eq!(super::without_tools(from("")), from(""));
+    }
 
     #[test]
     fn estimate_tokens_empty() {
