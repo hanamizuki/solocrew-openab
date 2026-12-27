@@ -1,5 +1,5 @@
 //! fork: `[discord] talkers`: on a SoloCrew server the owner of a bot lets others talk to it: people by name, by a role, or
-//! everyone in the guild. The server keeps whom, and is asked again each minute, so a change takes no restart. They may in
+//! everyone in the guild. The server keeps whom, and is asked again every few seconds, so a change takes no restart. They may in
 //! the guild the bot's own channel is in, and never in direct messages; `allowed_users` stays the owner alone.
 
 use serde::Deserialize;
@@ -11,8 +11,9 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::Mutex;
 use tracing::warn;
 
-/// How long the server's answer counts.
-const LOOK_AGAIN: Duration = Duration::from_secs(60);
+/// How long the server's answer counts, which is how long someone taken out of the bot's channel can still talk to it. It is
+/// asked only as they write, and takes 120 a minute from each bot.
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
 /// How long nobody else may talk to the bot once the server gave none, so that not every message asks for one.
 const TRY_AGAIN: Duration = Duration::from_secs(5);
 
@@ -227,7 +228,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_server_is_asked_again_each_minute() {
+    async fn the_server_is_asked_again_every_few_seconds() {
         let (http, server) = server("200 OK", list(json!([]), json!(["7"]))).await;
         let talkers = Talkers::default();
         let sam = || from(7, TEAM, &[]);
@@ -239,16 +240,16 @@ mod tests {
         let head = server.lock().unwrap().1[0].to_lowercase();
         assert!(head.starts_with("get /api/v10/applications/900/solocrew/channels http"), "{head}");
         assert!(head.contains("authorization: bot fake-test-token"), "{head}");
-        // Taken off the list: until the minute is over at most.
+        // Taken off the list: for five seconds at most.
         server.lock().unwrap().0 .1 = list(json!([]), json!([]));
         assert!(may(&talkers, &http, sam()).await);
         assert_eq!(asked(&server), 1);
-        later(61).await;
+        later(5).await;
         assert!(!may(&talkers, &http, sam()).await);
         assert_eq!(asked(&server), 2);
         // Nobody may while it can't be asked, and it is tried again soon, but not for every message.
         server.lock().unwrap().0 = ("500 Internal Server Error", json!({}));
-        later(61).await;
+        later(5).await;
         assert!(!may(&talkers, &http, sam()).await);
         server.lock().unwrap().0 = ("200 OK", list(json!([]), json!(["7"])));
         assert!(!may(&talkers, &http, sam()).await);
