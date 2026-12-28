@@ -54,6 +54,19 @@ impl Talkers {
         let (Some(guild), Some(member), false) = (msg.guild_id, &msg.member, msg.author.bot) else {
             return false;
         };
+        self.allows(http, me, Some(guild), msg.author.id, Some(&member.roles)).await
+    }
+
+    /// Gateway messages already have roles. For history the server has verified the named users' membership.
+    pub(crate) async fn allows(
+        &self,
+        http: &Http,
+        me: UserId,
+        guild: Option<GuildId>,
+        user: UserId,
+        roles: Option<&[RoleId]>,
+    ) -> bool {
+        let Some(guild) = guild else { return false };
         // Held while the server is asked: what comes in meanwhile waits for the same answer, and goes on in its order.
         let mut last = self.last.lock().await;
         let counts = |(since, how_long, _): &(SystemTime, Duration, Answer)| since.elapsed().is_ok_and(|age| age < *how_long);
@@ -70,17 +83,30 @@ impl Talkers {
                 }
             });
         }
-        last.as_ref().is_some_and(|(_, _, answer)| answer.names(guild, msg.author.id, &member.roles))
-    }
-}
-
-impl Answer {
-    fn names(&self, guild: GuildId, user: UserId, roles: &[RoleId]) -> bool {
-        let Named { role_ids, user_ids } = &self.talkers;
+        let Some((_, _, answer)) = last.as_ref() else { return false };
+        if !answer.channels.iter().any(|channel| channel.home && channel.guild_id == guild) {
+            return false;
+        }
+        let Named { role_ids, user_ids } = &answer.talkers;
+        if user_ids.contains(&user) {
+            return true;
+        }
+        if role_ids.is_empty() {
+            return false;
+        }
+        let role_ids = role_ids.clone();
+        drop(last);
+        let member;
+        let roles = match roles {
+            Some(roles) => roles,
+            None => {
+                let Ok(found) = http.get_member(guild, user).await else { return false };
+                member = found;
+                &member.roles
+            }
+        };
         // A member's roles don't have the guild's ID, which is everyone's.
-        let has = |role: &RoleId| role.get() == guild.get() || roles.contains(role);
-        self.channels.iter().any(|channel| channel.home && channel.guild_id == guild)
-            && (user_ids.contains(&user) || role_ids.iter().any(has))
+        role_ids.iter().any(|role| role.get() == guild.get() || roles.contains(role))
     }
 }
 
@@ -165,6 +191,16 @@ mod tests {
 
     async fn may(talkers: &Talkers, http: &Http, msg: Value) -> bool {
         talkers.lets(http, ME, &serde_json::from_value(msg).unwrap()).await
+    }
+
+    #[tokio::test]
+    async fn a_history_page_without_roles_needs_only_the_list() {
+        let (http, server) = server("200 OK", list(json!([]), json!(["7"]))).await;
+        let talkers = Talkers::default();
+        for id in 1..=50 {
+            assert_eq!(talkers.allows(&http, ME, Some(GuildId::new(TEAM)), UserId::new(id), None).await, id == 7);
+        }
+        assert_eq!(asked(&server), 1);
     }
 
     #[tokio::test]
