@@ -100,7 +100,7 @@ impl Talkers {
         let roles = match roles {
             Some(roles) => roles,
             None => {
-                let Ok(found) = crate::discord::asked(|| http.get_member(guild, user)).await else { return false };
+                let Ok(found) = http.get_member(guild, user).await else { return false };
                 member = found;
                 &member.roles
             }

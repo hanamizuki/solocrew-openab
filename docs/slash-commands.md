@@ -76,7 +76,7 @@ This is equivalent to the `sessions close` + `sessions new` pattern used by [Ope
 - ACP process and connection
 - Suspended session state (no resume after reset)
 
-> **Note:** with `[discord] thread_history_messages` set, the next message in a Discord thread starts a new session that is again given the thread's earlier messages, starting after the owner's latest typed `/reset` or the bot's latest reset notice on servers with typed commands (see [Thread history for new sessions](discord.md#thread-history-for-new-sessions)).
+> **Note:** with `[discord] thread_history_messages` set, the next message in a Discord thread starts a new session that is again given the thread's earlier messages, including the ones posted before the reset (see [Thread history for new sessions](discord.md#thread-history-for-new-sessions)).
 
 **What is preserved:**
 - Bot identity and system prompt (re-applied on next session creation)
