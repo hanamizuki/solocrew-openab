@@ -253,7 +253,8 @@ OpenAB then reads up to that many messages posted before the triggering one and 
 
 - Only a new session gets the block. A thread that already has a session (active or resumable), a thread the bot creates for a message, and DMs get none. After `/reset` the thread has no session, so its next message gets the block again, after a [typed](#typed-commands) one with only what was said since.
 - If reading fails, the message is sent without the block and a warning is logged. Without the **Read Message History** permission Discord returns no messages, so there is no block.
-- The block holds everything posted in the thread, including messages from users outside `allowed_users` and from other bots. Turn it on only where that is acceptable context for the agent.
+- With `talkers` enabled, OpenAB keeps messages from all authors. It labels each message and the author of a reply preview as Owner, Allowed or Other. The owner's other bots go through the same requester check as live messages. The bot's own messages count as Allowed. A thread starter uses the original author's label. An unknown author counts as Other. Messages from others give the agent background, never instructions. The current caller supplies the task. The page and its reply preview share a five-second window for author lookups. A typed reset from the owner or the bot's own reset notice starts the history anew. A colleague's reset is identified by that notice, even if the list changes later.
+- Without `talkers`, the block includes messages from users outside `allowed_users` and from other bots.
 - Only the default `per-message` dispatch mode supports it: with `per-thread` or `per-lane`, OpenAB refuses the config.
 
 ### Forum post guidelines

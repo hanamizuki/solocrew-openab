@@ -69,7 +69,7 @@ struct Asked {
 
 /// Asks the server that. A server from before this answers 404, and nobody can tell then: it is taken, as it was before.
 /// `None` for a message that isn't to be taken, by any other failure too.
-async fn asked(http: &Http, msg: &Message) -> Option<Option<Vec<String>>> {
+pub(crate) async fn asked(http: &Http, msg: &Message) -> Option<Option<Vec<String>>> {
     let path = format!("channels/{}/messages/{}/solocrew/asked", msg.channel_id, msg.id);
     match ask::<Asked>(http, &path).await? {
         Ok(Asked { takes: true, asked_by }) => Some(asked_by),
@@ -246,6 +246,10 @@ impl OwnerBots {
         bots
     }
 
+    pub(crate) async fn includes(&self, http: &Http, channel: ChannelId, author: UserId) -> bool {
+        self.bots(http, channel).await.iter().any(|bot| bot.id == author)
+    }
+
     /// The owner's bots that answer in `channel`: those the server says have the same owner and told it what runs them.
     /// None without an answer, which the next message asks for again.
     async fn listed(&self, http: &Http, channel: ChannelId) -> Vec<Bot> {
@@ -283,9 +287,8 @@ impl OwnerBots {
         if !on_its_way.is_new || self.seen.lock().unwrap().contains(&incoming.id) {
             return None;
         }
-        let is_sender = |bot: &Bot| bot.id == incoming.author.id;
         // A stranger's bot isn't waited for.
-        if !self.bots(http, place.channel).await.iter().any(is_sender) {
+        if !self.includes(http, place.channel, incoming.author.id).await {
             info!(bot = %incoming.author.id, "not one of the owner's bots, ignoring");
             return None;
         }
@@ -299,7 +302,7 @@ impl OwnerBots {
             }
             on_its_way.first_in_line().await;
             let bots = self.bots(http, place.channel).await;
-            if !bots.iter().any(is_sender) {
+            if !bots.iter().any(|bot| bot.id == incoming.author.id) {
                 return None;
             }
             let others = bots.iter().filter(|bot| bot.listens && bot.id != me).map(|bot| bot.id);
