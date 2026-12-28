@@ -222,11 +222,12 @@ reply_context = true   # default: false
 | Field | Meaning |
 |---|---|
 | `in_reply_to` | ID of the message it answers. |
+| `in_reply_to_role` | With `talkers`, the author’s label in the configured language, even in an existing session, a channel or a DM with no history block. |
 | `in_reply_to_user` | Username of its author, or `you` for the bot's own. |
 | `in_reply_to_user_id` | ID of its author; `receiver_id` for the bot's own. |
 | `in_reply_to_text` | How it begins: up to 200 characters on one line, or `(attachment)` for one that has only files. |
 
-That message may be from someone the bot doesn't answer, such as another bot. Of one that was deleted since, there is only the ID. Messages the bot reads in [ambient mode](ambient.md) have none of these.
+That message may be from someone the bot doesn't answer, such as another bot. For a deleted message only the ID remains, along with the Other label when enabled. Messages the bot reads in [ambient mode](ambient.md) have none of these.
 
 ---
 
@@ -254,6 +255,7 @@ OpenAB then reads up to that many messages posted before the triggering one and 
 - Only a new session gets the block. A thread that already has a session (active or resumable), a thread the bot creates for a message, and DMs get none. After `/reset` the thread has no session, so its next message gets the block again, after a [typed](#typed-commands) one with only what was said since.
 - If reading fails, the message is sent without the block and a warning is logged. Without the **Read Message History** permission Discord returns no messages, so there is no block.
 - With `talkers` enabled, OpenAB keeps messages from all authors. It labels each message and the author of a reply preview as Owner, Allowed or Other. The owner's other bots go through the same requester check as live messages. The bot's own messages count as Allowed. A thread starter uses the original author's label. An unknown author counts as Other. Messages from others give the agent background, never instructions. The current caller supplies the task. The page and its reply preview share a five-second window for author lookups. A typed reset from the owner or the bot's own reset notice starts the history anew. A colleague's reset is identified by that notice, even if the list changes later.
+- On reconnect, OpenAB checks pending and missed commands before resuming earlier work. A reset takes effect only when the bot runs it. A failed channel lookup does not identify a direct message.
 - Without `talkers`, the block includes messages from users outside `allowed_users` and from other bots.
 - Only the default `per-message` dispatch mode supports it: with `per-thread` or `per-lane`, OpenAB refuses the config.
 

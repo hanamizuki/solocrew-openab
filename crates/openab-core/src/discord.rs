@@ -1058,14 +1058,12 @@ impl Handler {
 
         (involved, other_bot_present)
     }
-}
 
-#[serenity::async_trait]
-impl EventHandler for Handler {
-    async fn message(&self, ctx: Context, msg: Message) {
+    /// Live delivery and catch-up use the same gates. Only a command that actually ran is returned.
+    async fn handle_message(&self, ctx: Context, msg: Message) -> Option<String> {
         // fork: what is said in another server is none of this bot's, whoever says it.
         if self.is_elsewhere(msg.guild_id) {
-            return;
+            return None;
         }
         let bot_id = ctx.cache.current_user().id;
 
@@ -1098,7 +1096,7 @@ impl EventHandler for Handler {
             if msg.author.bot {
                 match tracker.classify_bot_message(&thread_key) {
                     TurnAction::Continue => {}
-                    TurnAction::SilentStop => return,
+                    TurnAction::SilentStop => return None,
                     TurnAction::WarnAndStop {
                         severity,
                         turns,
@@ -1179,7 +1177,7 @@ impl EventHandler for Handler {
                                 }
                             }
                         }
-                        return;
+                        return None;
                     }
                 }
             } else if matches!(msg.kind, MessageType::Regular | MessageType::InlineReply)
@@ -1191,7 +1189,7 @@ impl EventHandler for Handler {
 
         // Ignore own messages (after counting toward bot turns above)
         if msg.author.id == bot_id {
-            return;
+            return None;
         }
 
         let adapter = self
@@ -1211,11 +1209,11 @@ impl EventHandler for Handler {
         // fork: with `owner_bots`, what the owner's other bots say goes by rules of its own, below.
         let from_bot = msg.author.bot && self.owner_bots.is_some();
         if from_bot && msg.webhook_id.is_some() {
-            return;
+            return None;
         }
         if msg.author.bot && !from_bot && !is_mentioned && self.ambient.is_none() {
             match self.allow_bot_messages {
-                AllowBots::Off | AllowBots::Mentions => return,
+                AllowBots::Off | AllowBots::Mentions => return None,
                 AllowBots::All => {} // fall through — still needs thread detection for normal dispatch
             }
         }
@@ -1278,7 +1276,7 @@ impl EventHandler for Handler {
 
         // fork: an edit may come without its server, which the channel then says. One neither says is not known to be its own.
         if !is_dm && !works_in(&self.allowed_guilds, guild) {
-            return;
+            return None;
         }
 
         // A home channel or thread is never ambient, even under an ambient
@@ -1295,7 +1293,7 @@ impl EventHandler for Handler {
         let unmentioned = in_home && !is_mentioned && self.owner_bots.is_some() && !msg.author.bot;
         if unmentioned && crate::owner_bots::is_for_another(&msg, bot_id) {
             tracing::debug!(channel_id = %msg.channel_id, "home channel message said to another bot, ignoring");
-            return;
+            return None;
         }
 
         // Check if message is in an ambient context (resolved early so bot
@@ -1326,7 +1324,7 @@ impl EventHandler for Handler {
                 } else {
                     let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
                     if prompt.is_empty() && msg.attachments.is_empty() {
-                        return;
+                        return None;
                     }
 
                     let display_name = msg
@@ -1364,7 +1362,7 @@ impl EventHandler for Handler {
                     ).await;
                 }
             }
-            return;
+            return None;
         }
 
         // Bot message gating (from upstream #321)
@@ -1391,10 +1389,10 @@ impl EventHandler for Handler {
 
             if !trusted_mention {
                 match self.allow_bot_messages {
-                    AllowBots::Off => return,
+                    AllowBots::Off => return None,
                     AllowBots::Mentions => {
                         if !is_mentioned {
-                            return;
+                            return None;
                         }
                     }
                     AllowBots::All => {
@@ -1431,7 +1429,7 @@ impl EventHandler for Handler {
                                 Ok(msgs) => msgs,
                                 Err(e) => {
                                     tracing::warn!(channel_id = %msg.channel_id, error = %e, "failed to fetch history for bot turn cap, rejecting (fail-closed)");
-                                    return;
+                                    return None;
                                 }
                             }
                         };
@@ -1442,7 +1440,7 @@ impl EventHandler for Handler {
                             .count();
                         if consecutive_bot >= cap {
                             tracing::warn!(channel_id = %msg.channel_id, cap, "bot turn cap reached, ignoring");
-                            return;
+                            return None;
                         }
                     }
                 }
@@ -1451,7 +1449,7 @@ impl EventHandler for Handler {
                     && !self.trusted_bot_ids.contains(&msg.author.id.get())
                 {
                     tracing::debug!(bot_id = %msg.author.id, "bot not in trusted_bot_ids, ignoring");
-                    return;
+                    return None;
                 }
             }
         }
@@ -1459,11 +1457,11 @@ impl EventHandler for Handler {
         // DM gating: allow_dm must be true, otherwise reject
         if is_dm && !self.allow_dm {
             tracing::debug!(channel_id = %msg.channel_id, "DM rejected (allow_dm=false)");
-            return;
+            return None;
         }
 
         if !is_dm && !in_allowed_channel && !in_thread && !in_ambient_context {
-            return;
+            return None;
         }
 
         // fork: one the owner's other bot said to this one is answered as one that mentions it.
@@ -1472,18 +1470,12 @@ impl EventHandler for Handler {
         let (msg, is_mentioned) = match &self.owner_bots {
             Some(owner_bots) if from_bot => {
                 // Not in a direct message, nor where the channel couldn't be read.
-                if kind.is_none() {
-                    return;
-                }
+                kind?;
                 let place = crate::owner_bots::Place { channel, in_home };
-                let Some(on_its_way) = &on_its_way else { return };
-                match owner_bots.take(&ctx.http, msg, on_its_way, bot_id, place).await {
-                    Some((msg, users)) => {
-                        asked_by = users;
-                        (msg, true)
-                    }
-                    None => return,
-                }
+                let on_its_way = on_its_way.as_ref()?;
+                let (msg, users) = owner_bots.take(&ctx.http, msg, on_its_way, bot_id, place).await?;
+                asked_by = users;
+                (msg, true)
             }
             _ => (msg, is_mentioned),
         };
@@ -1507,12 +1499,12 @@ impl EventHandler for Handler {
                     // Route to ambient buffer (not normal dispatch).
                     // Bot messages only if allow_bot_messages is true for ambient.
                     if msg.author.bot && !ambient.allow_bot_messages() {
-                        return;
+                        return None;
                     }
 
                     let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
                     if prompt.is_empty() && msg.attachments.is_empty() {
-                        return;
+                        return None;
                     }
 
                     let display_name = msg
@@ -1547,7 +1539,7 @@ impl EventHandler for Handler {
                         target,
                         ambient_msg,
                     ).await;
-                    return;
+                    return None;
                 }
             }
         }
@@ -1600,10 +1592,10 @@ impl EventHandler for Handler {
         // threads decide (`decided` above).
         if decided.is_none() && !is_mentioned && !is_dm {
             match self.allow_user_messages {
-                AllowUsers::Mentions => return,
+                AllowUsers::Mentions => return None,
                 AllowUsers::Involved => {
                     if !in_thread {
-                        return;
+                        return None;
                     }
                     let (involved, _) = if bot_owns_thread {
                         (true, false) // other_bot_present not needed for Involved mode
@@ -1613,12 +1605,12 @@ impl EventHandler for Handler {
                     };
                     if !involved {
                         tracing::debug!(channel_id = %msg.channel_id, "bot not involved in thread, ignoring");
-                        return;
+                        return None;
                     }
                 }
                 AllowUsers::MultibotMentions => {
                     if !in_thread {
-                        return;
+                        return None;
                     }
                     let (involved, other_bot) = if bot_owns_thread {
                         // Still need to check for other bots
@@ -1632,11 +1624,11 @@ impl EventHandler for Handler {
                     };
                     if !involved {
                         tracing::debug!(channel_id = %msg.channel_id, "bot not involved in thread, ignoring");
-                        return;
+                        return None;
                     }
                     if other_bot {
                         tracing::debug!(channel_id = %msg.channel_id, "multi-bot thread, requiring @mention");
-                        return;
+                        return None;
                     }
                 }
             }
@@ -1646,7 +1638,7 @@ impl EventHandler for Handler {
         match route {
             Route::Ignore => {
                 tracing::debug!(user_id = %msg.author.id, kind = ?msg.kind, "home channel, member thread or new thread message not addressed to the bot, ignoring");
-                return;
+                return None;
             }
             Route::Deny => {
                 tracing::info!(user_id = %msg.author.id, "denied user, ignoring");
@@ -1655,7 +1647,7 @@ impl EventHandler for Handler {
                     let msg_ref = discord_msg_ref(&msg);
                     let _ = adapter.add_reaction(&msg_ref, "🚫").await;
                 }
-                return;
+                return None;
             }
             Route::InPlace | Route::NewThread => {}
         }
@@ -1685,7 +1677,7 @@ impl EventHandler for Handler {
                 .answers_command(&adapter, &here, &text, starts_thread, &bot)
                 .await
             {
-                return;
+                return Some(text);
             }
         }
 
@@ -1720,7 +1712,7 @@ impl EventHandler for Handler {
             && msg.attachments.is_empty()
             && !(is_mentioned && !msg.content.is_empty() && thread_history.is_some())
         {
-            return;
+            return None;
         }
 
         let display_name = msg
@@ -1972,7 +1964,7 @@ impl EventHandler for Handler {
                 Ok(ch) => ch,
                 Err(e) => {
                     error!("failed to create thread: {e}");
-                    return;
+                    return None;
                 }
             }
         };
@@ -2087,6 +2079,14 @@ impl EventHandler for Handler {
             // fork: its author's next one goes in after it.
             drop(on_its_way);
         });
+        None
+    }
+}
+
+#[serenity::async_trait]
+impl EventHandler for Handler {
+    async fn message(&self, ctx: Context, msg: Message) {
+        self.handle_message(ctx, msg).await;
     }
 
     /// fork: another bot may name this one only as it finishes a message, or in one it corrects.
@@ -2949,50 +2949,66 @@ impl Handler {
     }
 
     /// Newest first. A cancellation also stops a later retry, but the last reset still has to run.
-    async fn stopped_while_away<'a>(
+    async fn stopped_while_away<'a, F>(
         &self,
         http: &Http,
         me: UserId,
         unseen: impl Iterator<Item = &'a mut Message>,
-    ) -> (Option<u64>, Option<MessageId>) {
+        mut replay: impl FnMut(Message) -> F,
+    ) -> Option<u64>
+    where
+        F: std::future::Future<Output = Option<String>>,
+    {
         if !takes_typed_commands(http) {
-            return (None, None);
+            return None;
         }
+        use serenity::model::channel::Channel;
+
         let mut called_off = None;
         let channel = tokio::sync::OnceCell::new();
         for said in unseen {
             if !said.content.contains('/') {
                 continue;
             }
-            // REST omits the channel and member data the gateway supplies.
-            let place = channel
-                .get_or_init(|| async { said.channel_id.to_channel(http).await.ok()?.guild() })
-                .await;
-            let parent = place
-                .as_ref()
-                .and_then(|p| p.parent_id.filter(|_| p.thread_metadata.is_some()));
-            let home = place.is_none()
-                || in_home_channel(
-                    said.channel_id.get(),
-                    parent.map(|id| id.get()),
-                    &self.home_channels,
-                );
+            // Cache a known channel only. A failed lookup says nothing about where the message was sent.
+            let (home, guild) = match channel
+                .get_or_try_init(|| said.channel_id.to_channel(http))
+                .await
+            {
+                Ok(Channel::Private(_)) => (true, None),
+                Ok(Channel::Guild(place)) => {
+                    let parent = place.parent_id.filter(|_| place.thread_metadata.is_some());
+                    (
+                        in_home_channel(
+                            said.channel_id.get(),
+                            parent.map(|id| id.get()),
+                            &self.home_channels,
+                        ),
+                        Some(place.guild_id),
+                    )
+                }
+                _ => (false, None),
+            };
             let text = self.typed_text(said, me, home, self.talkers.is_some());
             let reset = match text.as_deref() {
                 Some("/reset") => true,
                 Some("/cancel") if called_off.is_none() => false,
                 _ => continue,
             };
-            fill_member(http, said, place.as_ref().map(|p| p.guild_id)).await;
+            fill_member(http, said, guild).await;
             if !self.user_access(http, me, said).await.0 {
                 continue;
             }
             if reset {
-                return (called_off.or(Some(said.id.get())), Some(said.id));
+                // Delivery checks access again. Keep older work if the command was declined.
+                if replay(said.clone()).await.as_deref() == Some("/reset") {
+                    return called_off.or(Some(said.id.get()));
+                }
+            } else {
+                called_off = Some(said.id.get() + 1);
             }
-            called_off = Some(said.id.get() + 1);
         }
-        (called_off, None)
+        called_off
     }
 
     /// The same of one conversation, with what people said there meanwhile. What was cut off twice is said to have stopped.
@@ -3016,10 +3032,6 @@ impl Handler {
                 && !said.reactions.iter().any(|its| its.me)
                 && !all.iter().any(|on| on.message == said.id.to_string())
         };
-        let (called_off, reset) = self
-            .stopped_while_away(&ctx.http, me, since.iter_mut().filter(|m| replay(m)))
-            .await;
-        let is_over = |said: &Message| called_off.is_some_and(|from| said.id.get() < from);
         // What it had written of an answer looks as if it still did.
         for written in since.iter().filter(|said| said.author.id == me) {
             let Some(text) = written.content.trim_end().strip_suffix(crate::owner_bots::DRAFT) else {
@@ -3033,14 +3045,43 @@ impl Handler {
                 warn!(channel_id = %place, error = %e, "couldn't tidy up an answer that stopped");
             }
         }
-        let mut is_there = false;
+        // A command can already be registered when the process exits. Include it in the scan
+        // before submitting older work, even if it is outside the page of unseen messages.
+        let mut interrupted = Vec::with_capacity(all.len());
         for on in all {
-            // As old as what a bot is still told of that was said while it was off.
             let is_old = connected.unix_timestamp() - on.since as i64 > 24 * 3600;
-            let found = if is_old { Ok(None) } else { find(&ctx.http, place, &on.message).await };
+            let found = if is_old {
+                Ok(None)
+            } else {
+                find(&ctx.http, place, &on.message).await
+            };
+            interrupted.push((on, found));
+        }
+        let pending = interrupted.iter_mut().filter_map(|(on, found)| {
+            let msg = found.as_mut().ok()?.as_mut()?;
+            (!on.is_given && !on.is_again && msg.channel_id == place).then_some(msg)
+        });
+        let mut candidates: Vec<_> = since
+            .iter_mut()
+            .filter(|m| replay(m))
+            .chain(pending)
+            .collect();
+        candidates.sort_unstable_by_key(|msg| std::cmp::Reverse(msg.id));
+        let mut tried = HashSet::new();
+        let called_off = self
+            .stopped_while_away(&ctx.http, me, candidates.into_iter(), |msg| {
+                tried.insert(msg.id);
+                self.handle_message(ctx.clone(), msg)
+            })
+            .await;
+        let skip = |said: &Message| {
+            tried.contains(&said.id) || called_off.is_some_and(|from| said.id.get() < from)
+        };
+        let mut is_there = false;
+        for (on, found) in interrupted {
             is_there |= matches!(&found, Ok(Some(msg)) if on.is_given || msg.channel_id != place);
             match found {
-                Ok(Some(msg)) if is_over(&msg) => {}
+                Ok(Some(msg)) if skip(&msg) => {}
                 Ok(Some(msg)) if on.is_again => {
                     // Another bot isn't waiting for it: its owner sees what became of that one.
                     if !msg.author.bot {
@@ -3068,19 +3109,16 @@ impl Handler {
             // Unless it is at work on it now: then it isn't left any more.
             crate::busy::leave(&on.message);
         }
-        for said in since
-            .into_iter()
-            .rev()
-            .filter(replay)
-            .filter(|said| reset == Some(said.id) || (is_there && !is_over(said)))
-        {
-            // Replay the very member checked above. A second lookup could give a different answer.
-            let msg = if reset == Some(said.id) {
-                said
-            } else {
-                as_it_comes(&ctx.http, said).await
-            };
-            self.message(ctx.clone(), msg).await;
+        if is_there {
+            for said in since
+                .into_iter()
+                .rev()
+                .filter(replay)
+                .filter(|said| !skip(said))
+            {
+                self.message(ctx.clone(), as_it_comes(&ctx.http, said).await)
+                    .await;
+            }
         }
     }
 
@@ -4409,9 +4447,6 @@ async fn new_session_thread_history(
         pool.has_active_session(&format!("discord:{}", msg.channel_id))
             .await
     };
-    if !wants_thread_history(limit, in_existing_thread, has_session).await {
-        return None;
-    }
     // NOTE: the pool lists the session only once the first message's dispatch has opened
     // it (seconds), so a message arriving in that window carries the history too (up to
     // 32 KB of duplicate context, never lost context), and a saved session that fails to
@@ -4419,12 +4454,17 @@ async fn new_session_thread_history(
     // pool outcome that tells a blank session from a resumed one would close both gaps.
     // Like attachment downloads, the read runs before the message reaches the dispatcher,
     // so back-to-back messages in a thread without a session can reach it in either order.
-    let read = asked(|| {
-        msg.channel_id
-            .messages(history.http, GetMessages::new().before(msg.id).limit(limit))
-    })
-    .await
-    .map_err(|error| *error);
+    // A reply preview is provided independently of the page. Classify it in the same pass either way.
+    let read = if wants_thread_history(limit, in_existing_thread, has_session).await {
+        asked(|| {
+            msg.channel_id
+                .messages(history.http, GetMessages::new().before(msg.id).limit(limit))
+        })
+        .await
+        .map_err(|error| *error)
+    } else {
+        Ok(Vec::new())
+    };
     // Today's talker list cannot tell us whether an earlier command was accepted.
     // For a colleague's reset the bot's own answer marks the boundary.
     let is_reset = |m: &Message| {
@@ -4471,11 +4511,13 @@ async fn thread_history_block(
     // One budget for the whole page, including the preview. A retry must not hold up each entry in turn.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let chinese = history.bot.chinese;
-    if let (Some(reply), Some(original)) = (reply, trigger.referenced_message.as_deref()) {
-        reply.in_reply_to_role = history
-            .author(original, &mut checked, deadline)
-            .await
-            .label(chinese);
+    if let Some(reply) = reply {
+        let role = match trigger.referenced_message.as_deref() {
+            Some(original) => history.author(original, &mut checked, deadline).await,
+            None if history.bot.talkers.is_some() => HistoryAuthor::Other,
+            None => HistoryAuthor::Unmarked,
+        };
+        reply.in_reply_to_role = role.label(chinese);
     }
     let messages = read
         .inspect_err(|e| warn!(channel_id = %channel_id, error = %e, "failed to read thread history, dispatching without it"))
@@ -5423,6 +5465,7 @@ done"#;
             let bot = Handler {
                 allow_all_users: false,
                 allowed_users: owners.clone(),
+                home_channels: HashSet::from([77]),
                 owner_bots: Some(crate::owner_bots::OwnerBots::new(
                     owners,
                     HashSet::new(),
@@ -5509,6 +5552,10 @@ done"#;
                         continue;
                     }
                     let body = match path {
+                        "/api/v10/channels/77" if limited.insert(path.to_string()) => json!(null),
+                        "/api/v10/channels/77" => json!({
+                            "id":"77","type":0,"guild_id":"1","name":"plans"
+                        }),
                         "/api/v10/channels/3" => json!({
                             "id":"3","type":11,"guild_id":"1","parent_id":"2","name":"plans","owner_id":"1001",
                             "thread_metadata":{"archived":false,"auto_archive_duration":1440,"archive_timestamp":"2026-01-01T00:00:00Z"}
@@ -5547,6 +5594,7 @@ done"#;
             let mut trigger = as_it_comes(&http, trigger).await;
             assert!(trigger.member.is_some());
             let me = UserId::new(900);
+            let accepted = |_: Message| std::future::ready(Some("/reset".to_string()));
             let mut change = history_message(11, "Ben", false, "<@900> /reset");
             change.channel_id = trigger.channel_id;
             change.author.id = UserId::new(1002);
@@ -5561,9 +5609,9 @@ done"#;
                     .await
             );
             assert_eq!(
-                bot.stopped_while_away(&http, me, std::iter::once(&mut change))
+                bot.stopped_while_away(&http, me, std::iter::once(&mut change), accepted)
                     .await,
-                (None, None)
+                None
             );
             change.author.id = UserId::new(1004);
             let mut refused = change.clone();
@@ -5577,22 +5625,42 @@ done"#;
             let mut other = unaddressed.clone();
             other.author.id = trigger.author.id;
             assert_eq!(
-                bot.stopped_while_away(&http, me, [unaddressed, other].iter_mut())
+                bot.stopped_while_away(&http, me, [unaddressed, other].iter_mut(), accepted)
                     .await,
-                (None, None)
+                None
             );
             let mut missed = [cancel, refused, change];
             assert_eq!(
-                bot.stopped_while_away(&http, me, missed.iter_mut()).await,
-                (Some(14), Some(MessageId::new(11)))
+                bot.stopped_while_away(&http, me, missed.iter_mut(), accepted)
+                    .await,
+                Some(14)
             );
             assert_eq!(
-                bot.stopped_while_away(&http, me, missed[1..].iter_mut())
+                bot.stopped_while_away(&http, me, missed[1..].iter_mut(), accepted)
                     .await,
-                (Some(11), Some(MessageId::new(11)))
+                Some(11)
             );
             assert!(bot.user_access(&http, me, &missed[2]).await.0);
             assert_eq!(missed[2].member.as_ref().unwrap().roles[0].get(), 7);
+            let mut attempts = Vec::new();
+            let declined = bot
+                .stopped_while_away(&http, me, missed[1..].iter_mut(), |msg| {
+                    attempts.push(msg.id.get());
+                    std::future::ready(None)
+                })
+                .await;
+            assert_eq!(attempts, [11]);
+            assert_eq!(declined, None);
+            // A failed channel lookup is not a DM. Check again for the next message.
+            let mut unknown = history_message(16, "Amy", false, "/cancel");
+            unknown.channel_id = ChannelId::new(77);
+            unknown.author.id = trigger.author.id;
+            let mut home = unknown.clone();
+            home.id = MessageId::new(15);
+            home.content = "/reset".into();
+            let retry = bot
+                .stopped_while_away(&http, me, [unknown, home].iter_mut(), accepted)
+                .await;
             let read = async |trigger: &Message| {
                 let mut reply = replied_to(trigger, me);
                 let block = new_session_thread_history(
@@ -5612,7 +5680,11 @@ done"#;
                 .await;
                 (block, reply.unwrap())
             };
-            assert!(read(&trigger).await.0.is_none());
+            let (no_page, preview) = read(&trigger).await;
+            assert!(no_page.is_none());
+            assert_eq!(retry, Some(15));
+            assert_eq!(preview.in_reply_to_role, Some("其他人"));
+            assert_eq!(preview.in_reply_to_text.as_deref(), Some("other"));
             bot.router.pool().reset_session("discord:3").await.unwrap();
             let (block, reply) = read(&trigger).await;
             let Some(ContentBlock::Text { text }) = block else {
@@ -7262,6 +7334,78 @@ done"#;
         let failed = Err(serenity::Error::Other("Missing Access"));
         assert!(history_block(failed, true).await.is_none());
         assert!(history_block(Ok(Vec::new()), true).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reply_labels_do_not_require_thread_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let bot = Handler {
+            allow_all_users: false,
+            allowed_users: HashSet::from([1001]),
+            talkers: Some(Default::default()),
+            ..typed::handler(dir.path())
+        };
+        let http = Http::new("fake-test-token");
+        let me = UserId::new(900);
+        for (guild, in_thread, author, expected) in [
+            (None, false, 1, "Owner"),
+            (Some(GuildId::new(1)), false, 1, "Owner"),
+            (Some(GuildId::new(1)), true, 1, "Owner"),
+            (None, false, 2, "Other"),
+        ] {
+            let mut trigger = history_message(10, "Amy", false, "summary");
+            trigger.channel_id = ChannelId::new(4);
+            trigger.kind = MessageType::InlineReply;
+            trigger.message_reference = Some(
+                serde_json::from_value(
+                    serde_json::json!({"message_id": author.to_string(),"channel_id":"4"}),
+                )
+                .unwrap(),
+            );
+            trigger.referenced_message =
+                Some(Box::new(history_message(author, "Amy", false, "earlier")));
+            let mut reply = replied_to(&trigger, me).unwrap();
+            let history = ThreadHistory {
+                bot: &bot,
+                http: &http,
+                bot_id: me,
+                guild,
+                channel: trigger.channel_id,
+            };
+            assert!(new_session_thread_history(
+                history,
+                &trigger,
+                Some(&mut reply),
+                true,
+                in_thread,
+                true
+            )
+            .await
+            .is_none());
+            assert_eq!(reply.in_reply_to_role, Some(expected));
+            assert_eq!(reply.in_reply_to_text.as_deref(), Some("earlier"));
+            trigger.referenced_message = None;
+            let mut gone = replied_to(&trigger, me).unwrap();
+            let history = ThreadHistory {
+                bot: &bot,
+                http: &http,
+                bot_id: me,
+                guild,
+                channel: trigger.channel_id,
+            };
+            assert!(new_session_thread_history(
+                history,
+                &trigger,
+                Some(&mut gone),
+                true,
+                in_thread,
+                true
+            )
+            .await
+            .is_none());
+            assert_eq!(gone.in_reply_to_role, Some("Other"));
+            assert_eq!(gone.in_reply_to_text, None);
+        }
     }
 
     #[tokio::test]
