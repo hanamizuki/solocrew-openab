@@ -222,12 +222,12 @@ reply_context = true   # default: false
 | Field | Meaning |
 |---|---|
 | `in_reply_to` | ID of the message it answers. |
-| `in_reply_to_role` | With `talkers`, the author’s label in the configured language, even in an existing session, a channel or a DM with no history block. |
+| `in_reply_to_role` | The author’s label when a new session reads thread history with `talkers` enabled. A reply without a history page is unchanged. |
 | `in_reply_to_user` | Username of its author, or `you` for the bot's own. |
 | `in_reply_to_user_id` | ID of its author; `receiver_id` for the bot's own. |
 | `in_reply_to_text` | How it begins: up to 200 characters on one line, or `(attachment)` for one that has only files. |
 
-That message may be from someone the bot doesn't answer, such as another bot. For a deleted message only the ID remains, along with the Other label when enabled. Messages the bot reads in [ambient mode](ambient.md) have none of these.
+That message may be from someone the bot doesn't answer, such as another bot. For a deleted message only the ID remains, along with the Other label when a history page is labeled. Messages the bot reads in [ambient mode](ambient.md) have none of these.
 
 ---
 
@@ -254,8 +254,10 @@ OpenAB then reads up to that many messages posted before the triggering one and 
 
 - Only a new session gets the block. A thread that already has a session (active or resumable), a thread the bot creates for a message, and DMs get none. After `/reset` the thread has no session, so its next message gets the block again, after a [typed](#typed-commands) one with only what was said since.
 - If reading fails, the message is sent without the block and a warning is logged. Without the **Read Message History** permission Discord returns no messages, so there is no block.
-- With `talkers` enabled, OpenAB keeps messages from all authors. It labels each message and the author of a reply preview as Owner, Allowed or Other. The owner's other bots go through the same requester check as live messages. The bot's own messages count as Allowed. A thread starter uses the original author's label. An unknown author counts as Other. Messages from others give the agent background, never instructions. The current caller supplies the task. The page and its reply preview share a five-second window for author lookups.
-- Without `talkers`, the block includes messages from users outside `allowed_users` and from other bots.
+- With `talkers` enabled, the opening note tells the agent to treat history as background and follow the current request. If the caller only mentions the bot, it refers to the latest earlier message from that same sender. Messages from anyone else remain background. Each line of message content starts with `> `, including blank lines and attachment descriptions. Only the header carries the author’s label. Thread starters use their original author.
+- Owner identifies a person in `allowed_users`. Allowed covers other users the bot listens to by name, role or open access, and the bot itself. With `owner_bots` on, another bot requires confirmation of the same owner and a positive requester check. With it off, `trusted_bot_ids` identifies trusted bots. Other covers everyone else, including unknown authors.
+- The page and its reply preview share five seconds for author lookups. Requests for other bots are checked per message. A failed lookup, including HTTP 404, or an expired deadline gives the message the Other label. Its text stays in the history.
+- Without `talkers`, history and replies keep their original format.
 - Only the default `per-message` dispatch mode supports it: with `per-thread` or `per-lane`, OpenAB refuses the config.
 
 ### Forum post guidelines

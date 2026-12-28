@@ -67,17 +67,21 @@ struct Asked {
     asked_by: Option<Vec<String>>,
 }
 
-/// Asks the server that. A server from before this answers 404, and nobody can tell then: it is taken, as it was before.
-/// `None` for a message that isn't to be taken, by any other failure too.
-pub(crate) async fn asked(http: &Http, msg: &Message) -> Option<Option<Vec<String>>> {
+/// A positive answer may omit the requester. A legacy server gives no answer at all.
+pub(crate) enum Request {
+    Accepted(Option<Vec<String>>),
+    Unsupported,
+}
+
+pub(crate) async fn asked(http: &Http, msg: &Message) -> Option<Request> {
     let path = format!("channels/{}/messages/{}/solocrew/asked", msg.channel_id, msg.id);
     match ask::<Asked>(http, &path).await? {
-        Ok(Asked { takes: true, asked_by }) => Some(asked_by),
+        Ok(Asked { takes: true, asked_by }) => Some(Request::Accepted(asked_by)),
         Ok(_) => {
             info!(bot = %msg.author.id, message = %msg.id, "for somebody the owner doesn't let talk to this bot, ignoring");
             None
         }
-        Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => Some(None),
+        Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => Some(Request::Unsupported),
         Err(e) => {
             warn!(message = %msg.id, error = %e, "couldn't ask whom another bot's message is for, so it isn't taken");
             None
@@ -309,7 +313,10 @@ impl OwnerBots {
             let mut listening: Vec<UserId> = others.chain(place.in_home.then_some(me)).collect();
             listening.sort();
             let at = reached(&msg, &bots, me, &listening).iter().position(|id| *id == me)?;
-            let asked_by = asked(http, &msg).await?;
+            let asked_by = match asked(http, &msg).await? {
+                Request::Accepted(users) => users,
+                Request::Unsupported => None, // Keep accepting live messages on older servers.
+            };
             let (turns, begun) = self.earlier(http, &msg, &bots, me, &listening, false).await?;
             // Waiting its turn and reading take a while: it may have been taken back or changed since.
             let now = http.get_message(msg.channel_id, msg.id).await.ok()?;
