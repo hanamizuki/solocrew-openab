@@ -343,27 +343,21 @@
 	},
 	{
 		"program": "Vercel",
-		"args": [
-			"-t"
-		],
+		"args": ["-t"],
 		"ok": false,
 		"via": "stdin",
 		"destination": "Local inventory"
 	},
 	{
 		"program": "FLYCTL",
-		"args": [
-			"-t"
-		],
+		"args": ["-t"],
 		"ok": false,
 		"via": "stdin",
 		"destination": "Local inventory"
 	},
 	{
 		"program": "wc",
-		"args": [
-			"-t"
-		],
+		"args": ["-t"],
 		"ok": true,
 		"via": "stdin",
 		"destination": "Local inventory"
@@ -371,9 +365,7 @@
 	{
 		"name": "GIT_CONFIG",
 		"program": "wc",
-		"args": [
-			"-c"
-		],
+		"args": ["-c"],
 		"ok": false,
 		"via": "stdin",
 		"destination": "Local inventory"
@@ -381,9 +373,7 @@
 	{
 		"name": "PATH",
 		"program": "wc",
-		"args": [
-			"-c"
-		],
+		"args": ["-c"],
 		"ok": false,
 		"via": "stdin",
 		"destination": "Local inventory"
@@ -391,9 +381,7 @@
 	{
 		"name": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 		"program": "wc",
-		"args": [
-			"-c"
-		],
+		"args": ["-c"],
 		"ok": true,
 		"via": "stdin",
 		"destination": "Local inventory"
@@ -401,9 +389,7 @@
 	{
 		"name": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 		"program": "wc",
-		"args": [
-			"-c"
-		],
+		"args": ["-c"],
 		"ok": false,
 		"via": "stdin",
 		"destination": "Local inventory"
@@ -411,9 +397,7 @@
 	{
 		"name": "1_B",
 		"program": "wc",
-		"args": [
-			"-c"
-		],
+		"args": ["-c"],
 		"ok": false,
 		"via": "stdin",
 		"destination": "Local inventory"
@@ -421,9 +405,7 @@
 	{
 		"purpose": "X\u2028Y",
 		"program": "wc",
-		"args": [
-			"-c"
-		],
+		"args": ["-c"],
 		"ok": false,
 		"via": "stdin",
 		"destination": "Local inventory"
@@ -431,9 +413,7 @@
 	{
 		"purpose": "X\u202eY",
 		"program": "wc",
-		"args": [
-			"-c"
-		],
+		"args": ["-c"],
 		"ok": false,
 		"via": "stdin",
 		"destination": "Local inventory"
