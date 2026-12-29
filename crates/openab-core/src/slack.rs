@@ -413,7 +413,7 @@ impl SlackAdapter {
 /// Qualify a Slack `thread_ts` with its parent `channel_id` (`<channel_id>:<thread_ts>`).
 /// Slack timestamps are guaranteed unique only within a channel, not across channels.
 fn slack_thread_key(channel_id: &str, thread_ts: &str) -> String {
-    format!("{channel_id}:{thread_ts}")
+    crate::adapter::conversation_id("slack", channel_id, Some(thread_ts)).into_owned()
 }
 
 /// Shared eviction policy for positive-only caches.

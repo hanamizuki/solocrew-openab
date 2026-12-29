@@ -279,15 +279,26 @@ impl DispatchTarget for AdapterRouter {
         session_key: &str,
         channel: &ChannelRef,
         adapter: &Arc<dyn ChatAdapter>,
-        message: BufferedMessage,
+        mut message: BufferedMessage,
     ) -> Result<()> {
-        let options = message.task_options.ok_or(DispatchError::TaskUnsupported)?;
+        let options = message
+            .task_options
+            .take()
+            .ok_or(DispatchError::TaskUnsupported)?;
         let correlation = crate::acp::task::tag(&message.trigger_msg.message_id);
         let task = crate::acp::task::Task {
             correlation,
             options,
         };
-        self.pool().get_or_create(session_key, None).await?;
+        self.ensure_session(session_key, None).await?;
+        let work = prepare_turn(
+            self,
+            session_key,
+            adapter,
+            channel,
+            std::slice::from_mut(&mut message),
+        )
+        .await;
         let blocks = AdapterRouter::pack_arrival_event(
             &message.sender_json,
             &message.prompt,
@@ -301,18 +312,29 @@ impl DispatchTarget for AdapterRouter {
             config.emojis.clone(),
             config.timing.clone(),
         ));
-        self.stream_turn(
-            adapter,
-            session_key,
-            blocks,
+        let result = self
+            .stream_turn(
+                adapter,
+                session_key,
+                blocks,
+                channel,
+                reactions.clone(),
+                message.other_bot_present,
+                message.recipient,
+                message.may_go_unanswered,
+                Some(task),
+            )
+            .await;
+        finish_turn(
+            adapter.as_ref(),
             channel,
+            work,
             reactions,
-            message.other_bot_present,
-            message.recipient,
-            message.may_go_unanswered,
-            Some(task),
+            config,
+            result.is_ok(),
         )
-        .await
+        .await;
+        result
     }
 
     async fn stream_prompt_blocks(
@@ -747,6 +769,7 @@ async fn consumer_loop(
             let key = Dispatcher::session_key(&thread_channel);
             let correlation = crate::acp::task::tag(&first.trigger_msg.message_id);
             let adapter = posting_for(&adapter, std::slice::from_ref(&first));
+            let to = crate::adapter::asking_bot(adapter.platform(), first.recipient.as_ref());
             if let Err(error) = target
                 .dispatch_task(&key, &thread_channel, &adapter, first)
                 .await
@@ -760,7 +783,7 @@ async fn consumer_loop(
                 let _ = adapter
                     .send_message(
                         &thread_channel,
-                        "Task failed. Check the task audit before retrying.",
+                        &format!("{to}Task failed. Check the task audit before retrying."),
                     )
                     .await;
             }
@@ -824,6 +847,62 @@ fn posting_for(
     adapter
         .asked_by(users.map(|all| all.concat()))
         .unwrap_or_else(|| adapter.clone())
+}
+
+// Tasks and batches share these rules only after their session is ready.
+async fn prepare_turn(
+    target: &dyn DispatchTarget,
+    session_key: &str,
+    adapter: &Arc<dyn ChatAdapter>,
+    channel: &ChannelRef,
+    batch: &mut [BufferedMessage],
+) -> Vec<crate::busy::Work> {
+    // fork: on its own, so that nothing about the title can hold up the answer or fail it.
+    if let Some(opened_as) = batch.first_mut().and_then(|m| m.opened_as.take()) {
+        if let Some(titles) = target.titles(session_key).await {
+            tokio::spawn(crate::thread_title::name_after(
+                titles,
+                adapter.clone(),
+                channel.clone(),
+                opened_as,
+                batch.iter().flat_map(said).collect::<Vec<_>>().join("\n"),
+                batch.iter().map(|m| m.sender_json.clone()).collect(),
+            ));
+        }
+    }
+
+    if !target.has_tools() {
+        for msg in batch.iter_mut() {
+            msg.sender_json = without_tools(std::mem::take(&mut msg.sender_json));
+        }
+    }
+    let work: Vec<_> = batch.iter_mut().filter_map(|msg| msg.work.take()).collect();
+    work.iter().for_each(crate::busy::Work::is_given);
+    work
+}
+
+async fn finish_turn(
+    adapter: &dyn ChatAdapter,
+    channel: &ChannelRef,
+    work: Vec<crate::busy::Work>,
+    reactions: Arc<StatusReactionController>,
+    config: &ReactionsConfig,
+    success: bool,
+) {
+    if success {
+        drop(work);
+        if let Some(message_id) = crate::busy::told(&channel.channel_id) {
+            let _ = adapter
+                .delete_message(&MessageRef {
+                    channel: channel.clone(),
+                    message_id,
+                })
+                .await;
+        }
+    }
+    if !adapter.uses_assistant_status() {
+        reactions.complete(config, success).await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -892,7 +971,6 @@ async fn dispatch_batch(
     //   4. Only strip prompt and apply title/workspace if created_now == true
     //   5. If created_now == false, the [[...]] text is preserved verbatim
     let mut batch = batch;
-    let work: Vec<_> = batch.iter_mut().map(|msg| msg.work.take()).collect(); // fork
     // fork: where the agent works and what a thread is called are the owner's to say: in a request they are words.
     let parse_result = batch
         .first()
@@ -954,9 +1032,6 @@ async fn dispatch_batch(
 
     let adapter = &posting_for(adapter, &batch);
 
-    // fork: taken here, as the owner's own `[[title:…]]` comes before the agent's.
-    let mut opened_as = batch.first_mut().and_then(|m| m.opened_as.take());
-
     // Only apply directives if this is genuinely the first message (fresh session).
     if created_now {
         if let Some(pr) = parse_result {
@@ -989,7 +1064,7 @@ async fn dispatch_batch(
                 // Apply title on success path.
                 if let Some(ref title) = title_to_apply {
                     if !title.is_empty() {
-                        opened_as = None;
+                        batch[0].opened_as = None; // The owner's title takes precedence.
                         if let Err(e) = adapter.rename_thread(&dispatch_channel, title).await {
                             warn!(session_key, error = %e, "failed to apply title directive");
                         }
@@ -999,30 +1074,23 @@ async fn dispatch_batch(
         }
     }
 
-    // fork: on its own, so that nothing about the title can hold up the answer or fail it.
-    if let Some(opened_as) = opened_as {
-        if let Some(titles) = target.titles(&session_key).await {
-            tokio::spawn(crate::thread_title::name_after(
-                titles,
-                adapter.clone(),
-                dispatch_channel.clone(),
-                opened_as,
-                batch.iter().flat_map(said).collect::<Vec<_>>().join("\n"),
-                batch.iter().map(|m| m.sender_json.clone()).collect(),
-            ));
-        }
-    }
-
+    let work = prepare_turn(
+        target.as_ref(),
+        &session_key,
+        adapter,
+        &dispatch_channel,
+        &mut batch,
+    )
+    .await;
     let goes_on = batch.iter().any(|msg| msg.stopped.is_some()); // fork
     for msg in batch {
-        let sender_json = if target.has_tools() { msg.sender_json } else { without_tools(msg.sender_json) }; // fork
         let mut event_blocks =
-            AdapterRouter::pack_arrival_event(&sender_json, &msg.prompt, msg.extra_blocks);
+            AdapterRouter::pack_arrival_event(&msg.sender_json, &msg.prompt, msg.extra_blocks);
         content_blocks.append(&mut event_blocks);
     }
     let packed_block_count = content_blocks.len();
 
-    let reactions_config = target.reactions_config().clone();
+    let reactions_config = target.reactions_config();
     let reactions = Arc::new(StatusReactionController::new(
         reactions_config.enabled,
         adapter.clone(),
@@ -1032,7 +1100,6 @@ async fn dispatch_batch(
     ));
     // 👀 already applied above; skip set_queued() to avoid double-reaction.
 
-    work.iter().flatten().for_each(crate::busy::Work::is_given); // fork
     // fork: for when it has to go on, which is once, whatever it was cut off by: all but the images, which it has by then.
     let is_text = |block: &&ContentBlock| matches!(block, ContentBlock::Text { .. });
     let mut again: Vec<_> = content_blocks.iter().filter(is_text).cloned().collect();
@@ -1056,7 +1123,7 @@ async fn dispatch_batch(
         && !target.is_reset(&session_key).await
     {
         info!(session_key, "the network is back: going on with an answer");
-        work.iter().flatten().for_each(crate::busy::Work::is_again);
+        work.iter().for_each(crate::busy::Work::is_again);
         // Within the first message, which its sender's context begins.
         again.insert(1, ContentBlock::Text { text: crate::busy::GOES_ON.into() });
         result = target
@@ -1073,36 +1140,15 @@ async fn dispatch_batch(
             .await;
     }
 
-    // fork: it is answered, whatever becomes of its reactions. What went wrong is still to be told.
-    if result.is_ok() {
-        drop(work);
-        // What the bot said of an earlier one that stopped is over.
-        if let Some(message_id) = crate::busy::told(&dispatch_channel.channel_id) {
-            let _ = adapter.delete_message(&MessageRef { channel: dispatch_channel.clone(), message_id }).await;
-        }
-    }
-
-    // In assistant status mode, all status is conveyed via
-    // assistant.threads.setStatus — skip emoji reactions entirely.
-    if !assistant_status {
-        match &result {
-            Ok(()) => reactions.set_done().await,
-            Err(_) => reactions.set_error().await,
-        }
-
-        let hold_ms = if result.is_ok() {
-            reactions_config.timing.done_hold_ms
-        } else {
-            reactions_config.timing.error_hold_ms
-        };
-        if reactions_config.remove_after_reply {
-            let reactions = reactions;
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
-                reactions.clear().await;
-            });
-        }
-    }
+    finish_turn(
+        adapter.as_ref(),
+        &dispatch_channel,
+        work,
+        reactions,
+        reactions_config,
+        result.is_ok(),
+    )
+    .await;
 
     if let Err(ref e) = result {
         let _ = adapter

@@ -329,9 +329,15 @@ async fn stripped_task_reaches_acp_once_with_correlated_audit() {
     .unwrap();
     let mut msg = make_msg(&body, 1);
     msg.task_options = options;
+    msg.sender_json.pop();
+    msg.sender_json.push_str(r#","solocrew_link":"Read a link"}"#);
+    crate::busy::file_for_tests();
+    let channel = make_channel("task-done");
+    msg.work = crate::busy::begin(Some((&channel.channel_id, "task-msg")));
     let correlation = crate::acp::task::tag(&msg.trigger_msg.message_id);
     let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("mock"));
-    r.dispatch_task("mock:T", &make_channel("T"), &adapter, msg)
+    crate::busy::say_it_stopped(adapter.as_ref(), &channel, &msg.trigger_msg, "Stopped").await;
+    r.dispatch_task("mock:task-done", &channel, &adapter, msg)
         .with_subscriber(subscriber)
         .await
         .unwrap();
@@ -362,6 +368,7 @@ async fn stripped_task_reaches_acp_once_with_correlated_audit() {
     let request: Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("synthetic-request.json")).unwrap())
             .unwrap();
+    assert!(crate::busy::told(&channel.channel_id).is_none());
     assert_eq!(request["params"]["prompt"], expected);
     let logs = std::fs::read_to_string(file.path()).unwrap();
     let events: Vec<_> = logs

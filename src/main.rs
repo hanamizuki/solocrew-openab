@@ -1390,7 +1390,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Run Discord adapter (foreground, blocking) or wait for ctrl_c
     #[cfg(feature = "discord")]
-    if let Some(discord_cfg) = cfg.discord {
+    if let Some(mut discord_cfg) = cfg.discord {
         let allow_all_channels = config::resolve_allow_all(
             discord_cfg.allow_all_channels,
             &discord_cfg.allowed_channels,
@@ -1508,7 +1508,7 @@ async fn main() -> anyhow::Result<()> {
             filestore: filestore.clone(),
             allow_bot_messages: discord_cfg.allow_bot_messages,
             trusted_bot_ids,
-            task_policy: discord::TaskPolicy::new(discord_cfg.task_grants)?,
+            task_policy: discord::TaskPolicy::new(std::mem::take(&mut discord_cfg.task_grants))?,
             allow_user_messages: discord_cfg.allow_user_messages,
             allowed_role_ids,
             participated_threads: tokio::sync::Mutex::new(std::collections::HashMap::new()),

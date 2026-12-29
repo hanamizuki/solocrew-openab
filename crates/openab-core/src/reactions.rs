@@ -1,5 +1,5 @@
 use crate::adapter::{ChatAdapter, MessageRef};
-use crate::config::{ReactionEmojis, ReactionTiming};
+use crate::config::{ReactionEmojis, ReactionTiming, ReactionsConfig};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::time::Duration;
@@ -90,6 +90,22 @@ impl StatusReactionController {
             classify_tool(tool_name, &inner.emojis).to_string()
         };
         self.schedule_debounced(&emoji).await;
+    }
+
+    pub(crate) async fn complete(self: Arc<Self>, config: &ReactionsConfig, success: bool) {
+        let hold_ms = if success {
+            self.set_done().await;
+            config.timing.done_hold_ms
+        } else {
+            self.set_error().await;
+            config.timing.error_hold_ms
+        };
+        if config.remove_after_reply {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(hold_ms)).await;
+                self.clear().await;
+            });
+        }
     }
 
     pub async fn set_done(&self) {

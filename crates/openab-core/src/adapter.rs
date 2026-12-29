@@ -834,23 +834,9 @@ impl AdapterRouter {
             .await;
 
         if !assistant_status {
-            match &result {
-                Ok(()) => reactions.set_done().await,
-                Err(_) => reactions.set_error().await,
-            }
-
-            let hold_ms = if result.is_ok() {
-                self.reactions_config.timing.done_hold_ms
-            } else {
-                self.reactions_config.timing.error_hold_ms
-            };
-            if self.reactions_config.remove_after_reply {
-                let reactions = reactions;
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
-                    reactions.clear().await;
-                });
-            }
+            reactions
+                .complete(&self.reactions_config, result.is_ok())
+                .await;
         }
 
         if let Err(ref e) = result {
