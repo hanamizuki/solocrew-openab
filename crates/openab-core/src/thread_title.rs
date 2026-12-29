@@ -474,23 +474,14 @@ done"#;
             parent_id: Some("2".into()),
             origin_event_id: None,
         };
-        let message = crate::dispatch::BufferedMessage {
-            sender_json: SENDER.into(),
-            sender_name: "amy".into(),
-            prompt: format!("{before}幫我想三個週末活動"),
-            extra_blocks: vec![],
-            trigger_msg: MessageRef { channel: place.clone(), message_id: "3".into() },
-            arrived_at: std::time::Instant::now(),
-            estimated_tokens: 1,
-            other_bot_present: false,
-            recipient: None,
-            is_request: false,
-            may_go_unanswered: false,
-            asked_by: None,
-            opened_as: opened_as.map(str::to_string),
-            work: None,
-            stopped: None,
-        };
+        let mut message = crate::dispatch::BufferedMessage::new(
+            SENDER.into(),
+            "amy".into(),
+            format!("{before}幫我想三個週末活動"),
+            vec![],
+            MessageRef { channel: place.clone(), message_id: "3".into() },
+        );
+        message.opened_as = opened_as.map(str::to_string);
         dispatcher.submit("discord:3".into(), place, server.clone(), message).await.unwrap();
         // Past the agent's title, so that a second rename is seen.
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;

@@ -214,6 +214,7 @@ pub struct AcpConnection {
     /// fork: an MCP server the conversation is told of, if the agent takes one by HTTP, which it says as it starts.
     pub tools: Option<Value>,
     pub takes_http_servers: bool,
+    pub(crate) reported_config: bool,
     pub last_active: Instant,
     pub activity: Arc<SessionActivity>,
     pub session_reset: bool,
@@ -464,6 +465,7 @@ impl AcpConnection {
         working_dir: &str,
         env: &std::collections::HashMap<String, String>,
         inherit_env: &[String],
+        runtime_env: &std::collections::HashMap<String, String>,
     ) -> Result<Self> {
         info!(cmd = command, ?args, cwd = working_dir, "spawning agent");
 
@@ -538,6 +540,13 @@ impl AcpConnection {
         // explicit values take precedence.
         let (agent_env, inherited_keys) = build_agent_env(env, inherit_env);
         for (k, v) in &agent_env {
+            cmd.env(k, v);
+        }
+        // Variables openab sets for its own use (for example `OPENAB_THREAD_KEY`). They go in
+        // last, so neither `[agent].env` nor `inherit_env` can override them. They skip
+        // `expand_env`, since they are runtime values rather than operator config, and they stay
+        // out of the warning below, which is about what the operator configured.
+        for (k, v) in runtime_env {
             cmd.env(k, v);
         }
         if !agent_env.is_empty() {
@@ -618,6 +627,7 @@ impl AcpConnection {
             system_prompt: String::new(),
             tools: None,
             takes_http_servers: false,
+            reported_config: false,
             last_active: Instant::now(),
             activity,
             session_reset: false,
@@ -674,7 +684,7 @@ impl AcpConnection {
 
         if let Some(err) = &resp.error {
             // fork: it may quote what it was asked, and this is told in the chat too.
-            return Err(anyhow!("{}", crate::redact::redact_keys(&err.to_string())));
+            return Err(anyhow!(RpcRejection(crate::redact::redact_keys(&err.to_string()).into_owned())));
         }
         Ok(resp)
     }
@@ -760,6 +770,7 @@ impl AcpConnection {
         self.acp_session_id = Some(session_id.clone());
         if let Some(result) = resp.result.as_ref() {
             self.config_options = parse_config_options(result);
+            self.reported_config = true;
             if !self.config_options.is_empty() {
                 info!(count = self.config_options.len(), "parsed configOptions");
             }
@@ -802,6 +813,7 @@ impl AcpConnection {
             .ok_or_else(|| anyhow!("no session"))?
             .clone();
 
+        self.reported_config = false;
         let resp = self
             .send_request(
                 "session/set_config_option",
@@ -817,11 +829,12 @@ impl AcpConnection {
             Ok(r) => {
                 if let Some(result) = r.result.as_ref() {
                     self.config_options = parse_config_options(result);
+                    self.reported_config = true;
                 } else if !allow_fallback {
                     // Strict path: never compare against pre-switch cached options.
                     self.config_options.clear();
                 }
-                info!(config_id, value, "config option set");
+                info!("config option set");
             }
             Err(e) if !allow_fallback => return Err(e),
             Err(_) => {
@@ -1038,6 +1051,7 @@ impl AcpConnection {
         self.acp_session_id = Some(session_id.to_string());
         if let Some(result) = resp.result.as_ref() {
             self.config_options = parse_config_options(result);
+            self.reported_config = true;
         }
         Ok(())
     }
@@ -1762,6 +1776,7 @@ mod workflow_meta_tests {
             "/tmp",
             &HashMap::new(),
             &[],
+            &HashMap::new(),
         )
         .await
         .expect("spawn mock agent");
@@ -1902,3 +1917,13 @@ done"#
         assert_eq!(texts, vec!["late-4".to_string()]);
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct RpcRejection(String);
+
+impl std::fmt::Display for RpcRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for RpcRejection {}

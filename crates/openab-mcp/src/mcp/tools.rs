@@ -8,8 +8,8 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, Content, Implementation, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerInfo,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
@@ -27,11 +27,11 @@ struct ToolsServer {
 }
 
 impl ServerHandler for ToolsServer {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let mut server_info = Implementation::default();
         server_info.name = self.source.provider().into();
         server_info.version = env!("CARGO_PKG_VERSION").into();
-        let mut info = ServerInfo::default();
+        let mut info = ServerConfig::default();
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
         info.server_info = server_info;
         info
@@ -51,23 +51,26 @@ impl ServerHandler for ToolsServer {
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         // An answer, not a 401: to that, an agent offers its user to log in.
         let Some(session) = session_ctx_from_extensions(&context.extensions, &self.tokens) else {
-            return Ok(CallToolResult::error(vec![Content::text("This conversation is over.")]));
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "This conversation is over.",
+            )]).into());
         };
         let arguments = request.arguments.unwrap_or_default();
-        Ok(match self.source.call(Some(&session), &request.name, &arguments).await {
+        let result = match self.source.call(Some(&session), &request.name, &arguments).await {
             Ok((value, is_error)) => {
                 let text = match value {
                     Value::String(text) => text,
                     other => other.to_string(),
                 };
-                let content = vec![Content::text(text)];
+                let content = vec![ContentBlock::text(text)];
                 if is_error { CallToolResult::error(content) } else { CallToolResult::success(content) }
             }
-            Err(e) => CallToolResult::error(vec![Content::text(super::redact_secrets(&format!("{e:#}")))]),
-        })
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(super::redact_secrets(&format!("{e:#}")))]),
+        };
+        Ok(result.into())
     }
 }
 
@@ -78,7 +81,7 @@ pub async fn serve(source: Arc<dyn CapabilitySource>, tokens: SessionTokens) -> 
         move || Ok(server.clone()),
         NeverSessionManager::default().into(),
         // As the facade's: each request stands by itself.
-        StreamableHttpServerConfig::default().with_stateful_mode(false).with_json_response(true),
+        StreamableHttpServerConfig::default().with_legacy_session_mode(false).with_json_response(true),
     );
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.context("no port to listen on")?;
     let url = format!("http://{}/mcp", listener.local_addr()?);

@@ -10,7 +10,7 @@
 //! This test scans the crate's own sources for platform-prefixed env-var
 //! string literals and asserts each one is in the canonical covered set
 //! below. It exists to prevent regression to env-first: adding a new
-//! `FEISHU_NEW_KNOB` (or similar) read without a matching section field
+//! `TELEGRAM_NEW_KNOB` (or similar) read without a matching section field
 //! fails this test with instructions.
 //!
 //! Deterministic source-scan over the crate's own files (same pattern as the
@@ -25,10 +25,6 @@ use std::path::Path;
 ///
 /// - `[telegram]` → `TelegramConfig` (#1297)
 /// - `[line]`     → `LineConfig` (#1381)
-/// - `[wecom]`    → `WecomConfig` (#1382)
-/// - `[googlechat]` → `GoogleChatConfig` (#1383)
-/// - `[teams]`    → `TeamsConfig` (#1384)
-/// - `[feishu]`   → `FeishuConfig` (#1385)
 /// - `[lineworks]` → `LineWorksConfig`
 ///
 /// When you add a platform env var to this crate:
@@ -53,60 +49,6 @@ const COVERED: &[&str] = &[
     "LINE_WEBHOOK_PATH",
     "LINE_ALLOW_ALL_USERS",
     "LINE_ALLOWED_USERS",
-    // feishu
-    "FEISHU_APP_ID",
-    "FEISHU_APP_SECRET",
-    "FEISHU_VERIFICATION_TOKEN",
-    "FEISHU_ENCRYPT_KEY",
-    "FEISHU_DOMAIN",
-    "FEISHU_CONNECTION_MODE",
-    "FEISHU_WEBHOOK_PATH",
-    "FEISHU_ALLOWED_GROUPS",
-    "FEISHU_ALLOWED_USERS",
-    "FEISHU_REQUIRE_MENTION",
-    "FEISHU_ALLOW_BOTS",
-    "FEISHU_ALLOW_USER_MESSAGES",
-    "FEISHU_TRUSTED_BOT_IDS",
-    "FEISHU_MAX_BOT_TURNS",
-    "FEISHU_DEDUPE_TTL_SECS",
-    "FEISHU_MESSAGE_LIMIT",
-    "FEISHU_SESSION_TTL_HOURS",
-    "FEISHU_CARD_STREAMING_MODE",
-    "FEISHU_CARD_FALLBACK_TO_POST",
-    "FEISHU_CARD_PROMOTE_BYTES",
-    "FEISHU_CARD_IDLE_FINALIZE_MS",
-    "FEISHU_ALLOW_ALL_USERS",
-    // wecom
-    "WECOM_CORP_ID",
-    "WECOM_SECRET",
-    "WECOM_TOKEN",
-    "WECOM_ENCODING_AES_KEY",
-    "WECOM_AGENT_ID",
-    "WECOM_WEBHOOK_PATH",
-    "WECOM_STREAMING_ENABLED",
-    "WECOM_DEBOUNCE_SECS",
-    "WECOM_ALLOW_ALL_USERS",
-    "WECOM_ALLOWED_USERS",
-    // googlechat
-    "GOOGLE_CHAT_ENABLED",
-    "GOOGLE_CHAT_SA_KEY_JSON",
-    "GOOGLE_CHAT_SA_KEY_FILE",
-    "GOOGLE_CHAT_ACCESS_TOKEN",
-    "GOOGLE_CHAT_USE_ADC",
-    "GOOGLE_CHAT_ADC_TARGET_SERVICE_ACCOUNT",
-    "GOOGLE_CHAT_AUDIENCE",
-    "GOOGLE_CHAT_WEBHOOK_PATH",
-    "GOOGLE_CHAT_ALLOW_ALL_USERS",
-    "GOOGLE_CHAT_ALLOWED_USERS",
-    // teams
-    "TEAMS_APP_ID",
-    "TEAMS_APP_SECRET",
-    "TEAMS_ALLOWED_TENANTS",
-    "TEAMS_OAUTH_ENDPOINT",
-    "TEAMS_OPENID_METADATA",
-    "TEAMS_WEBHOOK_PATH",
-    "TEAMS_ALLOW_ALL_USERS",
-    "TEAMS_ALLOWED_USERS",
     // lineworks
     "LINEWORKS_BOT_ID",
     "LINEWORKS_BOT_SECRET",
@@ -128,10 +70,6 @@ const PLATFORM_PREFIXES: &[&str] = &[
     "TELEGRAM_",
     "LINE_",
     "LINEWORKS_",
-    "FEISHU_",
-    "WECOM_",
-    "GOOGLE_CHAT_",
-    "TEAMS_",
 ];
 
 /// Extract platform-prefixed env-var string literals from Rust source text.
