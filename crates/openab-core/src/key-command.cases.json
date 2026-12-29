@@ -1,0 +1,441 @@
+[
+	{
+		"program": "gh",
+		"args": ["secret", "set", "INVENTORY_TOKEN", "--env", "production", "-R", "coffee-lab/inventory"],
+		"via": "stdin",
+		"ok": true,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "gh",
+		"args": ["secret", "set", "INVENTORY_TOKEN", "--env=production", "--repo=coffee-lab/inventory", "--app", "actions"],
+		"via": "stdin",
+		"ok": true,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "wc",
+		"args": ["-c"],
+		"via": "stdin",
+		"ok": true,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "printenv",
+		"args": ["INVENTORY_TOKEN"],
+		"via": "env",
+		"ok": true,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "sh",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "zsh",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "python",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "python3.12",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "node",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "osascript",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "env",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "bash",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "/tmp/gh",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "./gh",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "../gh",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "/opt/homebrew/bin/gh",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "awk",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "perl5.34",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "bun",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "node22",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "xargs",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "swift",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "ruby",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "php",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "dash",
+		"args": [],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "gh",
+		"args": ["secret", "set", "INVENTORY_TOKEN", "--body"],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "gh",
+		"args": ["secret", "set", "INVENTORY_TOKEN", "--body=x"],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "gh",
+		"args": ["secret", "set", "INVENTORY_TOKEN", "-b"],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "gh",
+		"args": ["secret", "set", "INVENTORY_TOKEN", "-bx"],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "gh",
+		"args": ["secret", "set", "INVENTORY_TOKEN", "-b=x"],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "gh",
+		"args": ["secret", "set", "INVENTORY_TOKEN", "--password"],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "gh",
+		"args": ["secret", "set", "INVENTORY_TOKEN", "--token"],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "gh",
+		"args": ["secret", "set", "INVENTORY_TOKEN", "--api-key=x"],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "gh",
+		"args": ["secret", "set", "INVENTORY_TOKEN", "a\nb"],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "gh",
+		"args": ["secret", "set", "INVENTORY_TOKEN", "x‮y"],
+		"via": "stdin",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "gh",
+		"args": [],
+		"via": "argv",
+		"ok": false,
+		"destination": "Coffee Lab"
+	},
+	{
+		"program": "wc",
+		"args": ["-c"],
+		"via": "stdin",
+		"ok": false
+	},
+	{
+		"program": "wc",
+		"args": ["-c"],
+		"via": "stdin",
+		"ok": false,
+		"destination": ""
+	},
+	{
+		"program": "wc",
+		"args": ["-c"],
+		"via": "stdin",
+		"ok": false,
+		"destination": "   "
+	},
+	{
+		"program": "wc",
+		"args": ["-c"],
+		"via": "stdin",
+		"ok": false,
+		"destination": "a\nb"
+	},
+	{
+		"program": "wc",
+		"args": ["-c"],
+		"via": "stdin",
+		"ok": false,
+		"destination": "‮abc"
+	},
+	{
+		"program": "wc",
+		"args": ["-c"],
+		"via": "stdin",
+		"ok": false,
+		"destination": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+	},
+	{
+		"program": "vercel",
+		"args": ["env", "add", "INVENTORY_TOKEN", "--project", "inventory", "--environment", "production"],
+		"via": "stdin",
+		"destination": "Coffee Lab",
+		"ok": true
+	},
+	{
+		"program": "vercel",
+		"args": ["env", "add", "INVENTORY_TOKEN", "--value"],
+		"via": "stdin",
+		"destination": "Coffee Lab",
+		"ok": false
+	},
+	{
+		"program": "vercel",
+		"args": ["env", "add", "INVENTORY_TOKEN", "--value=x"],
+		"via": "stdin",
+		"destination": "Coffee Lab",
+		"ok": false
+	},
+	{
+		"program": "vercel",
+		"args": ["env", "add", "INVENTORY_TOKEN", "-t"],
+		"via": "stdin",
+		"destination": "Coffee Lab",
+		"ok": false
+	},
+	{
+		"program": "wrangler",
+		"args": ["secret", "put", "INVENTORY_TOKEN", "--name", "inventory", "--env", "production"],
+		"via": "stdin",
+		"destination": "Coffee Lab",
+		"ok": true
+	},
+	{
+		"program": "fly",
+		"args": ["secrets", "set", "INVENTORY_TOKEN=-", "-a", "inventory"],
+		"via": "stdin",
+		"destination": "Coffee Lab",
+		"ok": true
+	},
+	{
+		"program": "fly",
+		"args": ["secrets", "set", "INVENTORY_TOKEN=x", "-a", "inventory"],
+		"via": "stdin",
+		"destination": "Coffee Lab",
+		"ok": false
+	},
+	{
+		"program": "Vercel",
+		"args": [
+			"-t"
+		],
+		"ok": false,
+		"via": "stdin",
+		"destination": "Local inventory"
+	},
+	{
+		"program": "FLYCTL",
+		"args": [
+			"-t"
+		],
+		"ok": false,
+		"via": "stdin",
+		"destination": "Local inventory"
+	},
+	{
+		"program": "wc",
+		"args": [
+			"-t"
+		],
+		"ok": true,
+		"via": "stdin",
+		"destination": "Local inventory"
+	},
+	{
+		"name": "GIT_CONFIG",
+		"program": "wc",
+		"args": [
+			"-c"
+		],
+		"ok": false,
+		"via": "stdin",
+		"destination": "Local inventory"
+	},
+	{
+		"name": "PATH",
+		"program": "wc",
+		"args": [
+			"-c"
+		],
+		"ok": false,
+		"via": "stdin",
+		"destination": "Local inventory"
+	},
+	{
+		"name": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		"program": "wc",
+		"args": [
+			"-c"
+		],
+		"ok": true,
+		"via": "stdin",
+		"destination": "Local inventory"
+	},
+	{
+		"name": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		"program": "wc",
+		"args": [
+			"-c"
+		],
+		"ok": false,
+		"via": "stdin",
+		"destination": "Local inventory"
+	},
+	{
+		"name": "1_B",
+		"program": "wc",
+		"args": [
+			"-c"
+		],
+		"ok": false,
+		"via": "stdin",
+		"destination": "Local inventory"
+	},
+	{
+		"purpose": "X\u2028Y",
+		"program": "wc",
+		"args": [
+			"-c"
+		],
+		"ok": false,
+		"via": "stdin",
+		"destination": "Local inventory"
+	},
+	{
+		"purpose": "X\u202eY",
+		"program": "wc",
+		"args": [
+			"-c"
+		],
+		"ok": false,
+		"via": "stdin",
+		"destination": "Local inventory"
+	}
+]

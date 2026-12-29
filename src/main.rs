@@ -581,6 +581,12 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    #[cfg(feature = "discord")]
+    let can_request_keys = cfg
+        .agent
+        .env
+        .get("SOLOCREW_RUN_RECORD")
+        .is_some_and(|record| !record.is_empty());
     let pool_inner = acp::SessionPool::new(
         cfg.agent,
         cfg.pool.max_sessions,
@@ -610,7 +616,8 @@ async fn main() -> anyhow::Result<()> {
     // fork
     #[cfg(feature = "discord")]
     let pool_inner = match &cfg.discord {
-        Some(discord) => pool_inner.with_tools(solocrew_tools::start(discord, cli.text_only).await),
+        Some(discord) => pool_inner
+            .with_tools(solocrew_tools::start(discord, cli.text_only, can_request_keys).await),
         None => pool_inner,
     };
     let pool = Arc::new(pool_inner);
@@ -1748,7 +1755,7 @@ async fn main() -> anyhow::Result<()> {
         };
 
         let (owners, others) = (allowed_users.clone(), trusted_bot_ids.clone());
-        let chinese = discord_cfg.locale.to_ascii_lowercase().starts_with("zh");
+        let chinese = discord_cfg.chinese();
         let wakes = discord_cfg.wakes.clone().map(|folder| openab_core::wakes::Setup {
             folder,
             owners: allowed_users.clone(),

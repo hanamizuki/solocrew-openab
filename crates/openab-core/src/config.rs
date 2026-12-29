@@ -650,6 +650,12 @@ impl<'de> Deserialize<'de> for AllowUsers {
     }
 }
 
+impl DiscordConfig {
+    pub fn chinese(&self) -> bool {
+        self.locale.to_ascii_lowercase().starts_with("zh")
+    }
+}
+
 /// Where the bot answers a message posted directly in one of its
 /// `home_channels` (messages in their threads and forum posts are always
 /// answered in that thread or post).

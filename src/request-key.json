@@ -1,0 +1,55 @@
+{
+  "name": "request_key",
+  "description": "Request a key in this conversation with its variable name and one-line purpose. Never supply a value. To save it, omit command. Wait for approval, then use solocrew-key run NAME -- program args. For one use include command with a tool name, separate arguments and a short destination, without a shell or value flags. The Mac runs it once. Wait for the result. Stop if declined. If uncertain, check the destination before proposing another attempt. Never run it yourself.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string"
+      },
+      "purpose": {
+        "type": "string"
+      },
+      "command": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "program",
+          "args",
+          "destination"
+        ],
+        "properties": {
+          "destination": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "description": "Where the key will go, in one short line. Name the service, project and environment as applicable. Never include a value."
+          },
+          "program": {
+            "type": "string",
+            "description": "Installed tool name without a path."
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "via": {
+            "type": "string",
+            "enum": [
+              "stdin",
+              "env"
+            ],
+            "description": "Standard input by default, or the variable named by name."
+          }
+        }
+      }
+    },
+    "required": [
+      "name",
+      "purpose"
+    ],
+    "additionalProperties": false
+  }
+}
