@@ -17,9 +17,7 @@ upstream doesn't publish.
 
 Files only the fork has live in `fork/`.
 
-Until the next `sync/<version>`, `dogfood` is based on upstream's `main` at
-`12beb4b6`, after the 0.10.1 release: the commit the typing patch below was
-built on.
+`dogfood` is based on upstream release `openab-0.12.0` (`3756933f`).
 
 ### Take a new upstream release
 
