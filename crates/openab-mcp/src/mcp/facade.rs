@@ -615,6 +615,7 @@ mod tests {
     async fn session_source_discovers_and_executes_with_ctx() {
         let facade = facade_with_source(true);
         let ctx = super::SessionCtx {
+            session_id: "test".into(),
             channel_id: "chan-42".into(),
         };
         let v = facade

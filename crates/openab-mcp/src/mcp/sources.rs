@@ -37,6 +37,8 @@ use serde_json::{Map, Value};
 pub struct SessionCtx {
     /// The chat-session/channel id the broker keyed this session by.
     pub channel_id: String,
+    /// Public identifier for this registration, independent of its bearer credential.
+    pub session_id: String,
 }
 
 /// An in-process capability provider behind the facade.
@@ -103,9 +105,9 @@ impl SessionTokens {
     /// still presenting. Each token is retired individually through [`Self::revoke_token`], which
     /// is what keeps the map bounded.
     pub fn mint(&self, channel_id: &str) -> String {
-        let mut buf = [0u8; 32];
+        let mut buf = [0u8; 48];
         getrandom::fill(&mut buf).expect("os rng");
-        let token = B64_URL.encode(buf);
+        let token = B64_URL.encode(&buf[..32]);
         let mut map = self.inner.write().expect("session token lock");
         // Deliberately does NOT evict the channel's existing tokens. Session lifetimes overlap:
         // two builders can race for one channel, and a pool reset can start a replacement while
@@ -118,6 +120,7 @@ impl SessionTokens {
             token.clone(),
             SessionCtx {
                 channel_id: channel_id.to_string(),
+                session_id: B64_URL.encode(&buf[32..]),
             },
         );
         token

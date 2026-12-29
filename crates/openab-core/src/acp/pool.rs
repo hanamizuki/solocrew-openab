@@ -37,6 +37,7 @@ pub trait SessionTokenRegistrar: Send + Sync {
 
 /// fork: the MCP server OpenAB has on this machine for its own conversations, which each know it by a key of their own.
 pub struct Tools {
+    pub name: String,
     /// `http://127.0.0.1:<port>/mcp`
     pub url: String,
     pub keys: Arc<dyn SessionTokenRegistrar>,
@@ -46,7 +47,7 @@ impl Tools {
     /// As ACP's `mcpServers` has it.
     fn for_conversation(&self, key: &str) -> serde_json::Value {
         let headers = [serde_json::json!({"name": "Authorization", "value": format!("Bearer {key}")})];
-        serde_json::json!({"type": "http", "name": "solocrew", "url": self.url, "headers": headers})
+        serde_json::json!({"type": "http", "name": self.name, "url": self.url, "headers": headers})
     }
 }
 
@@ -124,9 +125,8 @@ pub struct SessionPool {
     strict_default_config_options: bool,
     /// fork: `[pool] session_options`.
     session_options: BTreeMap<String, String>,
-    /// fork: tools of OpenAB's own, and whether the agent has said that it takes no such server.
+    /// fork: the optional conversation tool server.
     tools: Option<Tools>,
-    takes_no_tools: std::sync::atomic::AtomicBool,
     #[cfg(feature = "acp-mcp")]
     session_registrar: Option<Arc<dyn crate::acp_mcp::SessionTokenRegistrar>>,
     #[cfg(feature = "acp-mcp")]
@@ -462,7 +462,6 @@ impl SessionPool {
             strict_default_config_options: false,
             session_options: BTreeMap::new(),
             tools: None,
-            takes_no_tools: Default::default(),
             #[cfg(feature = "acp-mcp")]
             session_registrar: None,
             #[cfg(feature = "acp-mcp")]
@@ -513,11 +512,6 @@ impl SessionPool {
     pub fn with_tools(mut self, tools: Option<Tools>) -> Self {
         self.tools = tools;
         self
-    }
-
-    /// fork: whether they have them, as far as is known: an agent says what it takes once its first conversation begins.
-    pub fn has_tools(&self) -> bool {
-        self.tools.is_some() && !self.takes_no_tools.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn load_mapping(path: &Path) -> HashMap<String, String> {
@@ -725,7 +719,6 @@ impl SessionPool {
             ToolsKey { key, keys }
         });
         new_conn.initialize().await?;
-        self.takes_no_tools.store(!new_conn.takes_http_servers, std::sync::atomic::Ordering::Relaxed);
 
         let mut resumed = false;
         let mut load_failed: Option<&str> = None;
@@ -2576,7 +2569,7 @@ done"#;
             ..Default::default()
         };
         let keys = Arc::new(Keys::default());
-        let tools = super::Tools { url: "http://127.0.0.1:9/mcp".into(), keys: keys.clone() };
+        let tools = super::Tools { name: "example".into(), url: "http://127.0.0.1:9/mcp".into(), keys: keys.clone() };
         let pool = SessionPool::new_in(agent, max, hung_secs, HashMap::new(), dir.to_path_buf());
         (pool.with_tools(Some(tools)), keys)
     }
@@ -2591,7 +2584,7 @@ done"#;
                 servers.into_iter().map(|mut server| {
                     let key = server["headers"][0]["value"].take();
                     let rest = serde_json::json!({
-                        "type": "http", "name": "solocrew", "url": "http://127.0.0.1:9/mcp",
+                        "type": "http", "name": "example", "url": "http://127.0.0.1:9/mcp",
                         "headers": [{"name": "Authorization", "value": null}],
                     });
                     assert_eq!(server, rest);
@@ -2630,7 +2623,6 @@ done"#;
         assert!(!again.get_or_create("discord:8", None).await.unwrap(), "resumed");
         assert_eq!(told_keys(dir.path()), [["key-1"]]);
         assert_eq!(keys.out(), ["key-1 for 8"]);
-        assert!(again.has_tools());
     }
 
     #[tokio::test]
@@ -2675,11 +2667,8 @@ done"#;
     async fn an_agent_that_takes_no_server_by_http_is_told_of_none() {
         let dir = tempfile::tempdir().unwrap();
         let (pool, _) = tools_pool(dir.path(), 4, 60, false);
-        assert!(pool.has_tools(), "not known yet");
         pool.get_or_create("discord:7", None).await.unwrap();
         assert_eq!(told_keys(dir.path()), [Vec::<String>::new()]);
-        assert!(!pool.has_tools());
-        assert!(!options_pool(dir.path(), &[]).has_tools());
     }
 
     #[tokio::test]

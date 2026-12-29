@@ -382,9 +382,6 @@ async fn stripped_task_reaches_acp_once_with_correlated_audit() {
     .unwrap();
     let mut msg = make_msg(&body, 1);
     msg.task_options = options;
-    msg.sender_json.pop();
-    msg.sender_json
-        .push_str(r#","solocrew_link":"Read a link"}"#);
     crate::busy::file_for_tests();
     let channel = make_channel("task-done");
     msg.work = crate::busy::begin(Some((&channel.channel_id, "task-msg")));

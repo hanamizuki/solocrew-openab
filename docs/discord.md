@@ -645,14 +645,22 @@ locale = "zh-TW"                        # for what it names its threads; English
 - `[pool] prompt_hard_timeout_secs` is for what people ask; one of these is ended after six hours.
 - In a forum where each post needs a tag, the agent is told those the bot can give and begins its report with one, as `[[tag:NAME]]`. Without that the post gets the first of them.
 
-### Links to the server's own chats
+### Optional conversation tools
 
-On a SoloCrew server (`base_url`), the agent has a tool in every conversation in a channel, thread or direct message, `read_solocrew`, for links to a channel, thread, board or message there. Opened as a web page, such a link shows a login. There is nothing to turn on. [Ambient mode](ambient.md) has none of this.
+Set `[conversation_tools]` with a server `name`, a trusted stdio `command`, and optional `args`
+and `inherit_env` arrays. The child gets the normal MCP environment plus only those named
+variables. Keep credentials out of arguments. Only configure a program you trust with those
+variables and every conversation's requests.
 
-- **Who may hear what:** the server says (`POST /users/@me/solocrew/read`), by who hears the bot where it is asked, and writes the text the agent gets, which goes on as it is. An agent can't say where it is asked: the key its conversation has says so, also for one of the [owner's schedules](#the-owners-schedules), which is asked where it reports.
-- **How the agent has it:** OpenAB serves it by MCP on a port of `127.0.0.1` that the system chooses, and tells the agent as a conversation begins and again as it is resumed, with a key of that conversation's own. The key ends with it (`/reset`, idle, stuck, or its place taken by another) and is in neither the agent's environment nor the log. Antigravity keeps what it was told in its own file of the conversation; the key there opens nothing any more once that is over. This isn't the facade of `[mcp]`.
-- **When to use it:** Codex doesn't see that it has the tool, and Grok and Antigravity see its name at most. So a message with such a link comes with how to read it, in `solocrew_link` beside the sender's fields, and so does one that answers it, with [`reply_context`](#replies). So does one that brings along [what was said before](#thread-history-for-new-sessions) with a link in it, and a schedule's words. The jobs of `[[cron.jobs]]` have the tool, without that note.
-- An agent that takes no MCP server by HTTP goes without, and so does any when no port can be had: the bot answers all the same. On a server too old for this the tool says that.
+OpenAB starts one child and offers HTTP-capable agents the existing loopback MCP endpoint
+when a channel, thread or direct message starts or resumes. The broker replaces incoming
+`_meta` on `tools/list` and `tools/call` with `openab/channel_id` and `openab/session_id`.
+The latter identifies one live registration and cannot authorize a request. Tools should
+use these fields for routing and ignore any source supplied in the arguments.
+
+**Migration.** The former built-in link reader moves to the host's tool program.
+Without configuration, in text-only mode, or when the child cannot start, conversations
+continue without these tools. A failed call is never automatically retried.
 
 ## Troubleshooting
 

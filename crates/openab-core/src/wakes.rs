@@ -20,7 +20,6 @@ use crate::discord::{works_in, DiscordAdapter};
 use crate::forum_guidelines;
 use crate::markdown::{convert_tables, TableMode};
 use crate::outbound_images::{self, OutboundImage};
-use crate::solocrew_links;
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Local};
 use futures_util::future::join_all;
@@ -357,8 +356,7 @@ impl Wakes {
                 return Ok(End::NotYet);
             }
             let now = Local::now();
-            let to_read = self.pool.has_tools().then(|| solocrew_links::how_to_read(&self.http, [wake.text.as_str()]));
-            let blocks = blocks(&wake, &place, now, to_read.flatten());
+            let blocks = blocks(&wake, &place, now);
             wake.times += 1;
             wake.at.get_or_insert(now.timestamp());
             // Unless it says otherwise.
@@ -959,14 +957,14 @@ fn write_whole(file: &Path, text: &str) -> io::Result<()> {
 }
 
 /// What the agent is given: how posts are written where it reports, what this is, and the words its owner approved.
-fn blocks(wake: &Wake, place: &Place, now: DateTime<Local>, to_read: Option<String>) -> Vec<ContentBlock> {
+fn blocks(wake: &Wake, place: &Place, now: DateTime<Local>) -> Vec<ContentBlock> {
     let guidelines = place
         .guidelines
         .as_deref()
         .map(|text| forum_guidelines::framed(text.trim()));
     let texts = [
         guidelines,
-        Some([Some(note_of(wake, place, now)), to_read].into_iter().flatten().collect::<Vec<_>>().join(" ")),
+        Some(note_of(wake, place, now)),
         Some(wake.text.clone()),
     ];
     texts
@@ -1258,16 +1256,12 @@ mod tests {
     }
 
     #[test]
-    fn how_to_read_a_link_in_its_words_comes_before_them() {
+    fn the_note_precedes_the_wake_text() {
         let place = Place { id: ChannelId::new(201), is_board: false, guidelines: None, tags: None };
         let (wake, now) = (wake(json!({"text": "Look at it"})), local(at(25, 9, 0)).unwrap());
-        let given = |to_read: Option<&str>| {
-            let blocks = blocks(&wake, &place, now, to_read.map(String::from)).into_iter();
-            blocks.map(|block| match block { ContentBlock::Text { text } => text, _ => panic!("no text") }).collect::<Vec<_>>()
-        };
-        let note = note_of(&wake, &place, now);
-        assert_eq!(given(None), [note.clone(), "Look at it".into()]);
-        assert_eq!(given(Some("To read it, call it.")), [format!("{note} To read it, call it."), "Look at it".into()]);
+        let given: Vec<_> = blocks(&wake, &place, now).into_iter()
+            .map(|block| match block { ContentBlock::Text { text } => text, _ => panic!("no text") }).collect();
+        assert_eq!(given, [note_of(&wake, &place, now), "Look at it".into()]);
     }
 
     #[test]

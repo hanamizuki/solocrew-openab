@@ -10,8 +10,6 @@ mod unified_adapter;
 mod acp_tunnel;
 #[cfg(feature = "acp")]
 mod acp_tunnel_source;
-#[cfg(feature = "discord")]
-mod solocrew_tools; // fork
 use openab_core::acp;
 use openab_core::adapter::{self, AdapterRouter};
 use openab_core::bot_turns;
@@ -564,11 +562,23 @@ async fn main() -> anyhow::Result<()> {
             )
         }),
     );
-    // fork
     #[cfg(feature = "discord")]
-    let pool_inner = match &cfg.discord {
-        Some(discord) => pool_inner.with_tools(solocrew_tools::start(discord, cli.text_only).await),
-        None => pool_inner,
+    let pool_inner = if let Some(server) = cfg.conversation_tools.as_ref().filter(|_| !cli.text_only && cfg.discord.is_some()) {
+        let keys = openab_mcp::mcp::sources::SessionTokens::new();
+        let start = openab_mcp::mcp::tools::serve(
+            &server.name, &server.command, &server.args, &server.inherit_env, keys.clone(),
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(5), start).await {
+            Ok(Ok(url)) => pool_inner.with_tools(Some(acp::Tools {
+                name: server.name.clone(), url, keys: Arc::new(Registrar(keys)),
+            })),
+            _ => {
+                tracing::warn!("Conversation tools unavailable, continuing without them");
+                pool_inner
+            }
+        }
+    } else {
+        pool_inner
     };
     let pool = Arc::new(pool_inner);
     let ttl_secs = cfg.pool.session_ttl_hours * 3600;
