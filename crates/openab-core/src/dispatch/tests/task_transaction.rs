@@ -107,7 +107,7 @@ async fn turn(router: &AdapterRouter, model: &str, effort: &str) -> Result<()> {
     });
     let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("mock"));
     router
-        .dispatch_task("mock:T", &make_channel("T"), &adapter, msg)
+        .dispatch_task("mock:T", &make_channel("T"), &adapter, &mut msg)
         .await
 }
 
@@ -121,6 +121,59 @@ fn operations(dir: &Path) -> String {
         .lines()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[tokio::test]
+async fn errors_stay_busy_until_the_asking_bot_is_notified() {
+    let file = crate::busy::file_for_tests();
+    for failure in ["ordinary", "missing", "startup"] {
+        let dir = tempfile::tempdir().unwrap();
+        let channel = make_channel("T");
+        let mut msg = make_msg("test", 1);
+        msg.work = crate::busy::begin(Some((failure, "failed-turn")));
+        msg.recipient = Some(("901".into(), String::new()));
+        let target: Arc<dyn DispatchTarget> = if failure == "ordinary" {
+            let mock = MockDispatchTarget::new();
+            *mock.stream_err.lock().unwrap() = Some("failed".into());
+            Arc::new(mock)
+        } else {
+            msg.task_options = Some(crate::directives::TaskOptions {
+                model: Some("next".into()),
+                effort: None,
+            });
+            let router = router(dir.path(), failure);
+            if failure == "startup" {
+                std::fs::write(marker(dir.path()), "pending").unwrap();
+            }
+            Arc::new(router)
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(msg).await.unwrap();
+        drop(tx);
+        let key = format!("prompt {failure} failed-turn");
+        NOTICES
+            .scope(Default::default(), async {
+                consumer_loop(
+                    "mock:T".into(),
+                    channel,
+                    rx,
+                    target,
+                    Arc::new(MockChatAdapter("discord")),
+                    10,
+                    100,
+                    Duration::from_secs(1),
+                )
+                .await;
+                NOTICES.with(|sent| {
+                    let sent = sent.borrow();
+                    assert_eq!(sent.len(), 1, "{failure}");
+                    assert!(sent[0].0.starts_with("<@901> "), "{failure}");
+                    assert!(sent[0].1.contains(&key), "{failure}");
+                });
+            })
+            .await;
+        assert!(!std::fs::read_to_string(file).unwrap().contains(&key));
+    }
 }
 
 #[tokio::test]
@@ -330,14 +383,15 @@ async fn stripped_task_reaches_acp_once_with_correlated_audit() {
     let mut msg = make_msg(&body, 1);
     msg.task_options = options;
     msg.sender_json.pop();
-    msg.sender_json.push_str(r#","solocrew_link":"Read a link"}"#);
+    msg.sender_json
+        .push_str(r#","solocrew_link":"Read a link"}"#);
     crate::busy::file_for_tests();
     let channel = make_channel("task-done");
     msg.work = crate::busy::begin(Some((&channel.channel_id, "task-msg")));
     let correlation = crate::acp::task::tag(&msg.trigger_msg.message_id);
     let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("mock"));
     crate::busy::say_it_stopped(adapter.as_ref(), &channel, &msg.trigger_msg, "Stopped").await;
-    r.dispatch_task("mock:task-done", &channel, &adapter, msg)
+    r.dispatch_task("mock:task-done", &channel, &adapter, &mut msg)
         .with_subscriber(subscriber)
         .await
         .unwrap();

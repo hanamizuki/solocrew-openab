@@ -1314,9 +1314,11 @@ impl EventHandler for Handler {
 
         let inspect = |msg: &Message| {
             let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
-            self.task_policy.inspect(msg, bot_id, prompt).map_err(|reason| {
-                task_policy::audit(msg, bot_id, None, None, reason);
-            })
+            self.task_policy
+                .inspect(msg, bot_id, prompt)
+                .map_err(|reason| {
+                    task_policy::audit(msg, bot_id, None, None, reason);
+                })
         };
 
         // Check if message is in an ambient context (resolved early so bot
@@ -1345,7 +1347,9 @@ impl EventHandler for Handler {
                 if !ambient.allow_bot_messages() {
                     debug!(channel_id = %msg.channel_id, bot_id = %msg.author.id, "ambient early-route: bot msg rejected (allow_bot_messages=false)");
                 } else {
-                    let Ok((prompt, _)) = inspect(&msg) else { return };
+                    let Ok((prompt, _)) = inspect(&msg) else {
+                        return;
+                    };
                     if prompt.is_empty() && msg.attachments.is_empty() {
                         return;
                     }
@@ -1486,7 +1490,7 @@ impl EventHandler for Handler {
         // fork: one the owner's other bot said to this one is answered as one that mentions it.
         let mut asked_by = (!msg.author.bot).then(|| vec![msg.author.id.to_string()]);
         let channel = structural_parent_id.map_or(msg.channel_id, ChannelId::new);
-        let (msg, is_mentioned) = match &self.owner_bots {
+        let (mut msg, is_mentioned) = match &self.owner_bots {
             Some(owner_bots) if from_bot => {
                 // Not in a direct message, nor where the channel couldn't be read.
                 if kind.is_none() {
@@ -1507,8 +1511,11 @@ impl EventHandler for Handler {
             _ => (msg, is_mentioned),
         };
 
-        // An owner bot can finish editing its message while we wait for it.
-        let Ok((prompt, task_options)) = inspect(&msg) else { return };
+        // An edit can omit the guild. Use the same resolved guild as the channel check.
+        msg.guild_id = guild;
+        let Ok((prompt, task_options)) = inspect(&msg) else {
+            return;
+        };
 
         // Another bot was @mentioned in this message (#1653). Used to stay
         // silent on the transition turn that first pulls a second bot into a

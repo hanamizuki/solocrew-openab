@@ -218,7 +218,7 @@ pub trait DispatchTarget: Send + Sync + 'static {
         _session_key: &str,
         _channel: &ChannelRef,
         _adapter: &Arc<dyn ChatAdapter>,
-        _message: BufferedMessage,
+        _message: &mut BufferedMessage,
     ) -> Result<()> {
         Err(DispatchError::TaskUnsupported.into())
     }
@@ -279,7 +279,7 @@ impl DispatchTarget for AdapterRouter {
         session_key: &str,
         channel: &ChannelRef,
         adapter: &Arc<dyn ChatAdapter>,
-        mut message: BufferedMessage,
+        message: &mut BufferedMessage,
     ) -> Result<()> {
         let options = message
             .task_options
@@ -291,24 +291,24 @@ impl DispatchTarget for AdapterRouter {
             options,
         };
         self.ensure_session(session_key, None).await?;
-        let work = prepare_turn(
+        prepare_turn(
             self,
             session_key,
             adapter,
             channel,
-            std::slice::from_mut(&mut message),
+            std::slice::from_mut(message),
         )
         .await;
         let blocks = AdapterRouter::pack_arrival_event(
             &message.sender_json,
             &message.prompt,
-            message.extra_blocks,
+            std::mem::take(&mut message.extra_blocks),
         );
         let config = self.reactions_config();
         let reactions = Arc::new(StatusReactionController::new(
             config.enabled,
             adapter.clone(),
-            message.trigger_msg,
+            message.trigger_msg.clone(),
             config.emojis.clone(),
             config.timing.clone(),
         ));
@@ -320,7 +320,7 @@ impl DispatchTarget for AdapterRouter {
                 channel,
                 reactions.clone(),
                 message.other_bot_present,
-                message.recipient,
+                message.recipient.take(),
                 message.may_go_unanswered,
                 Some(task),
             )
@@ -328,7 +328,7 @@ impl DispatchTarget for AdapterRouter {
         finish_turn(
             adapter.as_ref(),
             channel,
-            work,
+            std::slice::from_mut(message),
             reactions,
             config,
             result.is_ok(),
@@ -744,7 +744,7 @@ async fn consumer_loop(
         // exits, freeing the task and mpsc. The next `submit` for this thread_key
         // will observe `SendError`, evict the stale entry, and lazily spawn a
         // fresh consumer (§2.5 generation check prevents mis-eviction).
-        let first = match pending.take() {
+        let mut first = match pending.take() {
             Some(msg) => msg,
             None => match tokio::time::timeout(idle_timeout, rx.recv()).await {
                 Ok(Some(msg)) => msg,
@@ -771,7 +771,7 @@ async fn consumer_loop(
             let adapter = posting_for(&adapter, std::slice::from_ref(&first));
             let to = crate::adapter::asking_bot(adapter.platform(), first.recipient.as_ref());
             if let Err(error) = target
-                .dispatch_task(&key, &thread_channel, &adapter, first)
+                .dispatch_task(&key, &thread_channel, &adapter, &mut first)
                 .await
             {
                 // Never log arbitrary adapter errors: they can contain prompt content.
@@ -856,7 +856,7 @@ async fn prepare_turn(
     adapter: &Arc<dyn ChatAdapter>,
     channel: &ChannelRef,
     batch: &mut [BufferedMessage],
-) -> Vec<crate::busy::Work> {
+) {
     // fork: on its own, so that nothing about the title can hold up the answer or fail it.
     if let Some(opened_as) = batch.first_mut().and_then(|m| m.opened_as.take()) {
         if let Some(titles) = target.titles(session_key).await {
@@ -876,21 +876,24 @@ async fn prepare_turn(
             msg.sender_json = without_tools(std::mem::take(&mut msg.sender_json));
         }
     }
-    let work: Vec<_> = batch.iter_mut().filter_map(|msg| msg.work.take()).collect();
-    work.iter().for_each(crate::busy::Work::is_given);
-    work
+    for work in batch.iter().filter_map(|msg| msg.work.as_ref()) {
+        work.is_given();
+    }
 }
 
 async fn finish_turn(
     adapter: &dyn ChatAdapter,
     channel: &ChannelRef,
-    work: Vec<crate::busy::Work>,
+    batch: &mut [BufferedMessage],
     reactions: Arc<StatusReactionController>,
     config: &ReactionsConfig,
     success: bool,
 ) {
     if success {
-        drop(work);
+        // On failure the caller still has a notice to send before it is idle.
+        for msg in batch {
+            msg.work = None;
+        }
         if let Some(message_id) = crate::busy::told(&channel.channel_id) {
             let _ = adapter
                 .delete_message(&MessageRef {
@@ -1074,7 +1077,7 @@ async fn dispatch_batch(
         }
     }
 
-    let work = prepare_turn(
+    prepare_turn(
         target.as_ref(),
         &session_key,
         adapter,
@@ -1083,9 +1086,12 @@ async fn dispatch_batch(
     )
     .await;
     let goes_on = batch.iter().any(|msg| msg.stopped.is_some()); // fork
-    for msg in batch {
-        let mut event_blocks =
-            AdapterRouter::pack_arrival_event(&msg.sender_json, &msg.prompt, msg.extra_blocks);
+    for msg in &mut batch {
+        let mut event_blocks = AdapterRouter::pack_arrival_event(
+            &msg.sender_json,
+            &msg.prompt,
+            std::mem::take(&mut msg.extra_blocks),
+        );
         content_blocks.append(&mut event_blocks);
     }
     let packed_block_count = content_blocks.len();
@@ -1123,7 +1129,9 @@ async fn dispatch_batch(
         && !target.is_reset(&session_key).await
     {
         info!(session_key, "the network is back: going on with an answer");
-        work.iter().for_each(crate::busy::Work::is_again);
+        for work in batch.iter().filter_map(|msg| msg.work.as_ref()) {
+            work.is_again();
+        }
         // Within the first message, which its sender's context begins.
         again.insert(1, ContentBlock::Text { text: crate::busy::GOES_ON.into() });
         result = target
@@ -1143,7 +1151,7 @@ async fn dispatch_batch(
     finish_turn(
         adapter.as_ref(),
         &dispatch_channel,
-        work,
+        &mut batch,
         reactions,
         reactions_config,
         result.is_ok(),
@@ -1819,10 +1827,10 @@ mod tests {
             session_key: &str,
             channel: &ChannelRef,
             adapter: &Arc<dyn ChatAdapter>,
-            message: BufferedMessage,
+            message: &mut BufferedMessage,
         ) -> Result<()> {
             assert_eq!(
-                message.task_options.unwrap().model.as_deref(),
+                message.task_options.as_ref().unwrap().model.as_deref(),
                 Some(message.prompt.as_str())
             );
             self.calls.lock().unwrap().push(RecordedDispatch {
@@ -1833,7 +1841,7 @@ mod tests {
                 may_go_unanswered: message.may_go_unanswered,
                 other_bot_present: message.other_bot_present,
                 dispatch_channel: channel.clone(),
-                prompts: vec![message.prompt],
+                prompts: vec![message.prompt.clone()],
             });
             Ok(())
         }
@@ -1888,6 +1896,10 @@ mod tests {
     /// `send_message`; nothing else needs real behavior here.
     struct MockChatAdapter(&'static str);
 
+    tokio::task_local! {
+        static NOTICES: std::cell::RefCell<Vec<(String, String)>>;
+    }
+
     #[async_trait]
     impl ChatAdapter for MockChatAdapter {
         fn platform(&self) -> &'static str {
@@ -1901,7 +1913,11 @@ mod tests {
             2000
         }
 
-        async fn send_message(&self, channel: &ChannelRef, _content: &str) -> Result<MessageRef> {
+        async fn send_message(&self, channel: &ChannelRef, content: &str) -> Result<MessageRef> {
+            let _ = NOTICES.try_with(|sent| {
+                let busy = std::fs::read_to_string(crate::busy::file_for_tests()).unwrap();
+                sent.borrow_mut().push((content.to_string(), busy));
+            });
             Ok(MessageRef {
                 channel: channel.clone(),
                 message_id: "mock-msg".into(),
@@ -2125,7 +2141,10 @@ mod tests {
             [4, 0, 0, 2]
         );
         assert!(calls.iter().all(|c| c.session_key == calls[0].session_key));
-        assert_eq!(calls.iter().map(|c| c.adapter).collect::<Vec<_>>(), ["mock", "X", "Y", "mock"]);
+        assert_eq!(
+            calls.iter().map(|c| c.adapter).collect::<Vec<_>>(),
+            ["mock", "X", "Y", "mock"]
+        );
     }
 
     #[tokio::test]
