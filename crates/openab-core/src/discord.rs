@@ -1295,12 +1295,10 @@ impl EventHandler for Handler {
             return;
         }
 
-        // A home channel or thread is never ambient, even under an ambient
-        // channel. Only guild messages can be in one (DMs already skip the
-        // mention gate, and can't have threads). This checks the gateway's
-        // `guild_id`, set on guild messages only, not the channel lookup
-        // above, so a failed lookup can't turn a listed DM channel into a
-        // home channel that bypasses `allow_dm`.
+        // An edit may omit the guild. Only a verified guild channel can supply it,
+        // so a DM or a failed lookup without a guild cannot become a home channel.
+        let mut msg = msg;
+        msg.guild_id = guild;
         let in_home = msg.guild_id.is_some()
             && in_home_channel(channel_id, structural_parent_id, &self.home_channels);
 
@@ -1490,7 +1488,7 @@ impl EventHandler for Handler {
         // fork: one the owner's other bot said to this one is answered as one that mentions it.
         let mut asked_by = (!msg.author.bot).then(|| vec![msg.author.id.to_string()]);
         let channel = structural_parent_id.map_or(msg.channel_id, ChannelId::new);
-        let (mut msg, is_mentioned) = match &self.owner_bots {
+        let (msg, is_mentioned) = match &self.owner_bots {
             Some(owner_bots) if from_bot => {
                 // Not in a direct message, nor where the channel couldn't be read.
                 if kind.is_none() {
@@ -1511,8 +1509,7 @@ impl EventHandler for Handler {
             _ => (msg, is_mentioned),
         };
 
-        // An edit can omit the guild. Use the same resolved guild as the channel check.
-        msg.guild_id = guild;
+        // Check the final text after the owner bot has finished editing.
         let Ok((prompt, task_options)) = inspect(&msg) else {
             return;
         };
