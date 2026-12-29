@@ -367,7 +367,7 @@ When enabled:
 By default, OpenAB converts Discord file attachments into content blocks for the agent.
 To skip incoming messages that contain files, run `openab --text-only run -c config.toml`.
 OpenAB skips the whole message, including any caption, before downloading files.
-This also disables the built-in link reader for the process. Reply context, thread
+This also disables conversation tools for the process. Reply context, thread
 history, and outgoing files keep their existing settings.
 
 Supported types (checked in order):
