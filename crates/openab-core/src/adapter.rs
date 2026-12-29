@@ -45,7 +45,7 @@ fn reply_message_limit(platform: &str, adapter_limit: usize) -> usize {
 /// `platform`, given the adapter's own preference. Forces send-once for:
 ///   - `acp`: streams append-only `agent_message_chunk` deltas, not edits.
 ///   - platforms in `NON_STREAMING_PLATFORMS` — no message-edit API, or an edit
-///     API that cannot be driven per-token (e.g. `googlechat`) — see
+///     API that cannot be driven per-token (e.g. `line`) — see
 ///     `NON_STREAMING_PLATFORMS` for the per-platform rationale and
 ///     `platform_supports_streaming`.
 ///
@@ -285,6 +285,48 @@ impl std::hash::Hash for ChannelRef {
         self.channel_id.hash(state);
         self.thread_id.hash(state);
         self.parent_id.hash(state);
+    }
+}
+
+/// Return the platform-local conversation identifier (the suffix after `<platform>:`)
+/// used for session pool keys and dispatcher routing keys.
+///
+/// For Telegram (`message_thread_id`) and Slack (`thread_ts`), thread IDs are
+/// only unique within a single chat/channel, so `channel_id` is included as
+/// `<channel_id>:<thread_id>`. Non-thread messages and all other platforms keep
+/// `<thread_id>` when present, otherwise `<channel_id>`.
+pub fn conversation_id<'a>(
+    platform: &str,
+    channel_id: &'a str,
+    thread_id: Option<&'a str>,
+) -> std::borrow::Cow<'a, str> {
+    match (platform, thread_id) {
+        ("telegram" | "slack", Some(tid)) => std::borrow::Cow::Owned(format!("{channel_id}:{tid}")),
+        (_, Some(tid)) => std::borrow::Cow::Borrowed(tid),
+        (_, None) => std::borrow::Cow::Borrowed(channel_id),
+    }
+}
+
+/// Build the canonical session pool key (`<platform>:<conversation_id>`) for a
+/// channel or thread.
+///
+/// Every pool-key construction site (`AdapterRouter::handle_message`,
+/// `Dispatcher::session_key`, and gateway slash-command handlers) uses this helper
+/// so key formats stay consistent across paths.
+pub fn session_pool_key(platform: &str, channel_id: &str, thread_id: Option<&str>) -> String {
+    let conv = conversation_id(platform, channel_id, thread_id);
+    format!("{platform}:{conv}")
+}
+
+impl ChannelRef {
+    /// Return the platform-local conversation identifier for this channel or thread.
+    pub fn conversation_id(&self) -> std::borrow::Cow<'_, str> {
+        conversation_id(&self.platform, &self.channel_id, self.thread_id.as_deref())
+    }
+
+    /// Return the canonical session pool key (`<platform>:<conversation_id>`).
+    pub fn pool_key(&self) -> String {
+        session_pool_key(&self.platform, &self.channel_id, self.thread_id.as_deref())
     }
 }
 
@@ -753,14 +795,7 @@ impl AdapterRouter {
         let content_blocks =
             Self::pack_arrival_event(&ctx.sender_json, &ctx.prompt, ctx.extra_blocks);
 
-        let thread_key = format!(
-            "{}:{}",
-            adapter.platform(),
-            ctx.thread_channel
-                .thread_id
-                .as_deref()
-                .unwrap_or(&ctx.thread_channel.channel_id)
-        );
+        let thread_key = ctx.thread_channel.pool_key();
 
         if let Err(e) = self.pool.get_or_create(&thread_key, None).await {
             let msg = format_user_error(&e.to_string());
@@ -866,12 +901,39 @@ impl AdapterRouter {
         recipient: Option<(String, String)>,
         may_go_unanswered: bool,
     ) -> Result<()> {
+        self.stream_turn(
+            adapter,
+            thread_key,
+            content_blocks,
+            thread_channel,
+            reactions,
+            other_bot_present,
+            recipient,
+            may_go_unanswered,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn stream_turn(
+        &self,
+        adapter: &Arc<dyn ChatAdapter>,
+        thread_key: &str,
+        content_blocks: Vec<ContentBlock>,
+        thread_channel: &ChannelRef,
+        reactions: Arc<StatusReactionController>,
+        other_bot_present: bool,
+        recipient: Option<(String, String)>,
+        may_go_unanswered: bool,
+        task: Option<crate::acp::task::Task>,
+    ) -> Result<()> {
         let adapter = adapter.clone();
         let thread_channel = thread_channel.clone();
         let message_limit = reply_message_limit(&thread_channel.platform, adapter.message_limit());
         // Decide streaming explicitly by platform, not by whatever the unified
         // adapter's Telegram flag happens to be. ACP streams append-only deltas
-        // (not cosmetic edits); Google Chat / LINE can't sustain in-place edits.
+        // (not cosmetic edits); LINE can't sustain in-place edits.
         // See `resolve_streaming`.
         // fork: not what may go unanswered: a post that is taken back has been seen, and has notified people.
         let streaming = !may_go_unanswered && resolve_streaming(
@@ -905,9 +967,9 @@ impl AdapterRouter {
         let liveness_check_interval = self.liveness_check_interval;
         let relay = self.workflow_relay;
 
+        let scoped = task.is_some();
         self.pool
-            .with_connection(thread_key, |conn| {
-                let content_blocks = content_blocks.clone();
+            .with_turn(thread_key, task, move |conn, terminal| {
                 Box::pin(async move {
                     let reset = conn.session_reset;
                     conn.session_reset = false;
@@ -1019,6 +1081,12 @@ impl AdapterRouter {
                     let mut has_failed = false; // fork
                     let prompt_start = tokio::time::Instant::now();
                     loop {
+                        // A stream of notifications must not restart the task deadline.
+                        if scoped && prompt_start.elapsed() >= prompt_hard_timeout {
+                            conn.abandon_request(request_id).await;
+                            response_error = Some("Task exceeded hard timeout".into());
+                            break;
+                        }
                         let notification = tokio::select! {
                             msg = rx.recv() => match msg {
                                 Some(n) => n,
@@ -1080,6 +1148,10 @@ impl AdapterRouter {
                             if let Some(ref result) = notification.result {
                                 turn_result = parse_turn_result(result);
                             }
+                            *terminal = crate::acp::task::Completion::response(
+                                notification.error.is_some(),
+                                turn_result.stop_reason.as_deref(),
+                            );
                             break;
                         }
                         has_failed = crate::acp::protocol::has_failed(&notification).unwrap_or(has_failed); // fork
@@ -1263,6 +1335,7 @@ impl AdapterRouter {
                                 }
                                 AcpEvent::ConfigUpdate { options } => {
                                     conn.config_options = options;
+                                    conn.reported_config = true;
                                 }
                                 _ => {}
                             }
@@ -1272,7 +1345,7 @@ impl AdapterRouter {
                     // Late workflow output: keep the subscriber and hand the
                     // receiver to a detached tail after the reply is delivered.
                     let tail_cfg = relay.filter(|c| {
-                        !c.tail_max.is_zero()
+                        !scoped && !c.tail_max.is_zero()
                             && response_error.is_none()
                             && !platform_is_acp
                             && wf_state.armed()
@@ -2607,15 +2680,13 @@ mod tests {
     }
 
     #[test]
-    fn resolve_streaming_forces_send_once_for_acp_and_googlechat() {
+    fn resolve_streaming_forces_send_once_for_acp_and_line() {
         // Editable platforms honor the adapter's own streaming preference.
         assert!(resolve_streaming("discord", true));
         assert!(!resolve_streaming("discord", false));
         assert!(resolve_streaming("telegram", true));
         // ACP streams append-only deltas, not cosmetic edits → always send-once.
         assert!(!resolve_streaming("acp", true));
-        // Google Chat: synthetic id can't be patched (400 INVALID_ARGUMENT) → send-once regardless of pref.
-        assert!(!resolve_streaming("googlechat", true));
         // LINE: no edit API → send-once.
         assert!(!resolve_streaming("line", true));
     }
@@ -3599,5 +3670,62 @@ mod cosmetic_edit_tests {
         adapter.release.notify_one();
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert!(adapter.edits().is_empty());
+    }
+
+    #[test]
+    fn telegram_thread_pool_keys_include_chat_id_and_stay_distinct_across_groups() {
+        let group_a = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1001111111111".into(),
+            thread_id: Some("42".into()),
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let group_b = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1002222222222".into(),
+            thread_id: Some("42".into()),
+            parent_id: None,
+            origin_event_id: None,
+        };
+        assert_eq!(group_a.pool_key(), "telegram:-1001111111111:42");
+        assert_eq!(group_b.pool_key(), "telegram:-1002222222222:42");
+        assert_ne!(group_a.pool_key(), group_b.pool_key());
+
+        // Non-thread Telegram group and DM keep telegram:<chat_id>.
+        let non_thread_group = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1001111111111".into(),
+            thread_id: None,
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let dm = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "5123456789".into(),
+            thread_id: None,
+            parent_id: None,
+            origin_event_id: None,
+        };
+        assert_eq!(non_thread_group.pool_key(), "telegram:-1001111111111");
+        assert_eq!(dm.pool_key(), "telegram:5123456789");
+
+        // Slack threads include channel_id because thread_ts is channel-scoped.
+        assert_eq!(
+            session_pool_key("slack", "C123", Some("1700000000.123456")),
+            "slack:C123:1700000000.123456"
+        );
+        assert_ne!(
+            session_pool_key("slack", "C123", Some("1700000000.123456")),
+            session_pool_key("slack", "C456", Some("1700000000.123456")),
+        );
+        assert_eq!(session_pool_key("slack", "C123", None), "slack:C123");
+
+        // Other platforms keep <platform>:<thread_id> or <platform>:<channel_id>.
+        assert_eq!(
+            session_pool_key("feishu", "oc_1", Some("om_root")),
+            "feishu:om_root"
+        );
+        assert_eq!(session_pool_key("discord", "999", None), "discord:999");
     }
 }

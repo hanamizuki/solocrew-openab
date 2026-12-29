@@ -2,10 +2,6 @@ mod ctl;
 #[cfg(any(
     feature = "telegram",
     feature = "line",
-    feature = "feishu",
-    feature = "googlechat",
-    feature = "wecom",
-    feature = "teams",
     feature = "acp",
     feature = "lineworks",
 ))]
@@ -43,9 +39,6 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tracing::{error, info, warn};
-
-#[cfg(feature = "feishu")]
-const FEISHU_IDENTITY_RESOLUTION_TIMEOUT_SECS: u64 = 15;
 
 /// Wait for SIGINT (ctrl_c) or, on unix, SIGTERM.
 async fn shutdown_signal() {
@@ -171,26 +164,12 @@ enum GmailNativeAction {
 }
 
 /// Returns true if any unified platform is enabled and its corresponding
-/// feature is compiled in. Google Chat uses its config-first resolver so
-/// `[googlechat].enabled` can activate the adapter without a duplicate env var,
-/// and WeCom activates on either `WECOM_CORP_ID` or a credential-complete
-/// `[wecom]` section (#1389). Remaining platforms are still env-signaled —
+/// feature is compiled in. Remaining platforms are still env-signaled —
 /// config-only activation parity is tracked on #1356.
 /// Single source of truth — used by both startup validation and adapter init.
 fn has_unified_platform(cfg: &config::Config) -> bool {
     (cfg!(feature = "telegram") && std::env::var("TELEGRAM_BOT_TOKEN").is_ok())
         || (cfg!(feature = "line") && std::env::var("LINE_CHANNEL_SECRET").is_ok())
-        || (cfg!(feature = "feishu") && std::env::var("FEISHU_APP_ID").is_ok())
-        || (cfg!(feature = "wecom")
-            && (std::env::var("WECOM_CORP_ID").is_ok() || has_unified_wecom_config(cfg)))
-        || (cfg!(feature = "teams") && std::env::var("TEAMS_APP_ID").is_ok())
-        || (cfg!(feature = "googlechat")
-            && cfg
-                .googlechat
-                .clone()
-                .unwrap_or_default()
-                .resolve()
-                .enabled)
         // ACP is a first-class embedded endpoint: an ACP-only deploy (no discord/slack/
         // gateway/telegram) must not trip the "no adapter configured" preflight bail and
         // must start the embedded HTTP server that hosts /acp.
@@ -231,24 +210,6 @@ fn lineworks_activated(lineworks: Option<&config::LineWorksConfig>) -> bool {
         .is_some_and(openab_gateway::adapters::lineworks::valid_private_key)
 }
 
-/// Returns true when the first-class `[wecom]` section resolves all credentials
-/// required to construct the embedded WeCom adapter. This must remain separate
-/// from the env arms of [`has_unified_platform`]: config-first deployments may intentionally
-/// provide literal or secret-substituted values without exporting `WECOM_*`.
-fn has_unified_wecom_config(cfg: &config::Config) -> bool {
-    if !cfg!(feature = "wecom") {
-        return false;
-    }
-    cfg.wecom.as_ref().is_some_and(|wecom| {
-        let resolved = wecom.resolve();
-        resolved.corp_id.is_some()
-            && resolved.secret.is_some()
-            && resolved.token.is_some()
-            && resolved.encoding_aes_key.is_some()
-            && resolved.agent_id.is_some()
-    })
-}
-
 /// Trust view of the `[gateway]` section for the standalone WebSocket platform.
 /// Same `resolve_allow_all` semantics the WS path's inline allowlist filter used
 /// before L2/L3 moved to the shared registry (#1356 Phase 1c prerequisite):
@@ -272,8 +233,8 @@ fn gateway_section_trust(gw: &config::GatewayConfig) -> openab_core::trust::Trus
 /// Apply a platform's first-class trust section to the registry, or — when the
 /// platform is active but still trust-driven by the deprecated uniform
 /// `GATEWAY_ALLOW_ALL_USERS`/`GATEWAY_ALLOWED_USERS` env — log the Phase 1
-/// deprecation warning (#1356). Shared by the `[wecom]`/`[googlechat]`/`[teams]`/
-/// `[feishu]`/`[lineworks]` overrides; same override shape as the bespoke
+/// deprecation warning (#1356). Shared by the
+/// `[lineworks]` overrides; same override shape as the bespoke
 /// `[telegram]`/`[line]` blocks.
 ///
 /// L2 (channels) stays on the shared gateway values passed in; L3 mirrors the
@@ -460,7 +421,7 @@ async fn main() -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!("OAB MCP facade exited: {e:#}"));
         }
         anyhow::bail!(
-            "no adapter configured — add [discord], [slack], [telegram], [wecom], [googlechat], or [gateway] to config (or [mcp] for facade-only mode), or set platform env vars (TELEGRAM_BOT_TOKEN, etc.)"
+            "no adapter configured — add [discord], [slack], [telegram], or [gateway] to config (or [mcp] for facade-only mode), or set platform env vars (TELEGRAM_BOT_TOKEN, etc.)"
         );
     }
 
@@ -501,11 +462,7 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(any(
         feature = "telegram",
         feature = "line",
-        feature = "feishu",
-        feature = "googlechat",
-        feature = "wecom",
-        feature = "teams",
-        feature = "acp",
+                feature = "acp",
         feature = "lineworks",
     ))]
     let unified_platform_enabled = has_unified_platform(&cfg);
@@ -663,10 +620,6 @@ async fn main() -> anyhow::Result<()> {
         for platform in [
             "telegram",
             "line",
-            "feishu",
-            "wecom",
-            "googlechat",
-            "teams",
             "acp",
             "lineworks",
         ] {
@@ -784,7 +737,6 @@ async fn main() -> anyhow::Result<()> {
         // NOTE: deliberately NOT routed through platform_trust_override —
         // LineConfig is a bespoke type that grows group-policy fields next
         // (#1355 follow-up), unlike the shared PlatformTrustConfig used by
-        // wecom/googlechat/teams below.
         //
         // Also resolves when running env-only (no [line] section but
         // LINE_ALLOW_ALL_USERS / LINE_ALLOWED_USERS set), matching the
@@ -830,49 +782,6 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
-        // WeCom / Google Chat / MS Teams: same first-class override shape as
-        // LINE above, via the shared [wecom]/[googlechat]/[teams] trust
-        // sections (#1358, #1359, #1360). L2 stays on the shared GATEWAY_*
-        // channel values; L3 mirrors the resolved per-platform section.
-        platform_trust_override(
-            &mut reg,
-            "wecom",
-            &cfg.wecom.as_ref().map(|w| w.trust_config()),
-            "WECOM",
-            cfg!(feature = "wecom") && std::env::var("WECOM_CORP_ID").is_ok(),
-            allow_all_channels,
-            &allowed_channels,
-        );
-        platform_trust_override(
-            &mut reg,
-            "googlechat",
-            &cfg.googlechat.as_ref().map(|g| g.trust_config()),
-            "GOOGLE_CHAT",
-            cfg!(feature = "googlechat")
-                && std::env::var("GOOGLE_CHAT_ENABLED")
-                    .map(|v| v == "true" || v == "1")
-                    .unwrap_or(false),
-            allow_all_channels,
-            &allowed_channels,
-        );
-        platform_trust_override(
-            &mut reg,
-            "teams",
-            &cfg.teams.as_ref().map(|t| t.trust_config()),
-            "TEAMS",
-            cfg!(feature = "teams") && std::env::var("TEAMS_APP_ID").is_ok(),
-            allow_all_channels,
-            &allowed_channels,
-        );
-        platform_trust_override(
-            &mut reg,
-            "feishu",
-            &cfg.feishu.as_ref().map(|f| f.trust_config()),
-            "FEISHU",
-            cfg!(feature = "feishu") && std::env::var("FEISHU_APP_ID").is_ok(),
-            allow_all_channels,
-            &allowed_channels,
-        );
         platform_trust_override(
             &mut reg,
             "lineworks",
@@ -1027,16 +936,6 @@ async fn main() -> anyhow::Result<()> {
     if cfg.telegram.is_some() || std::env::var("TELEGRAM_BOT_TOKEN").is_ok() {
         configured_platforms.push("telegram");
     }
-    #[cfg(feature = "googlechat")]
-    if cfg
-        .googlechat
-        .clone()
-        .unwrap_or_default()
-        .resolve()
-        .enabled
-    {
-        configured_platforms.push("googlechat");
-    }
     #[cfg(feature = "lineworks")]
     if lineworks_activated(cfg.lineworks.as_ref()) {
         configured_platforms.push("lineworks");
@@ -1170,19 +1069,10 @@ async fn main() -> anyhow::Result<()> {
     // Spawn embedded webhook server when gateway adapters are compiled in (unified mode).
     // In unified mode, platform webhooks hit this axum server directly → Dispatcher.submit(),
     // bypassing the WebSocket hop of the two-process model.
-    #[cfg(feature = "feishu")]
-    let mut unified_feishu_shutdown: Option<tokio::sync::watch::Sender<bool>> = None;
-    #[cfg(feature = "feishu")]
-    let mut unified_feishu_handle: Option<tokio::task::JoinHandle<()>> = None;
-
     #[cfg(any(
         feature = "telegram",
         feature = "line",
-        feature = "feishu",
-        feature = "googlechat",
-        feature = "wecom",
-        feature = "teams",
-        feature = "acp",
+                feature = "acp",
         feature = "lineworks",
     ))]
     let (_unified_handle, shared_unified_adapter) = {
@@ -1292,76 +1182,16 @@ async fn main() -> anyhow::Result<()> {
                 });
             }
 
-            // First-class `[wecom]` config overrides env-derived values
-            // (config-authoritative + ${} expansion + WECOM_* env fallback,
-            // #1378). The apply rebuilds the adapter through the same
-            // validation as env-only construction.
-            #[cfg(feature = "wecom")]
-            if let Some(ref w) = cfg.wecom {
-                let r = w.resolve();
-                gw_state_inner.apply_wecom_config(openab_gateway::GatewayWecomConfig {
-                    corp_id: r.corp_id,
-                    secret: r.secret,
-                    token: r.token,
-                    encoding_aes_key: r.encoding_aes_key,
-                    agent_id: r.agent_id,
-                    webhook_path: r.webhook_path,
-                    streaming_enabled: r.streaming_enabled,
-                    debounce_secs: r.debounce_secs,
-                });
-            }
-            // First-class `[googlechat]` config overrides env-derived values
-            // (config-authoritative + ${} expansion + GOOGLE_CHAT_* env
-            // fallback, #1379). Applied before warn_unenforceable_l1 so a
-            // config-supplied audience (JWT verifier) is not falsely flagged.
-            #[cfg(feature = "googlechat")]
-            if let Some(ref g) = cfg.googlechat {
-                let r = g.resolve();
-                gw_state_inner.apply_googlechat_config(openab_gateway::GatewayGoogleChatConfig {
-                    enabled: r.enabled,
-                    sa_key_json: r.sa_key_json,
-                    sa_key_file: r.sa_key_file,
-                    access_token: r.access_token,
-                    use_adc: r.use_adc,
-                    adc_target_service_account: r.adc_target_service_account,
-                    audience: r.audience,
-                    webhook_path: r.webhook_path,
-                });
-            }
-            // First-class `[teams]` config overrides env-derived values
-            // (config-authoritative + ${} expansion + TEAMS_* env fallback,
-            // #1380).
-            #[cfg(feature = "teams")]
-            if let Some(ref t) = cfg.teams {
-                let r = t.resolve();
-                gw_state_inner.apply_teams_config(openab_gateway::GatewayTeamsConfig {
-                    app_id: r.app_id,
-                    app_secret: r.app_secret,
-                    allowed_tenants: r.allowed_tenants,
-                    oauth_endpoint: r.oauth_endpoint,
-                    openid_metadata: r.openid_metadata,
-                    webhook_path: r.webhook_path,
-                });
-            }
-            // First-class `[feishu]` config overrides env-derived values
-            // (config-authoritative + ${} expansion + FEISHU_* env fallback,
-            // #1377). Applied before warn_unenforceable_l1 so a
-            // config-supplied encrypt_key is not falsely flagged.
-            #[cfg(feature = "feishu")]
-            if let Some(ref fe) = cfg.feishu {
-                gw_state_inner.apply_feishu_config(openab_gateway::GatewayFeishuConfig {
-                    pairs: fe.resolve_pairs(),
-                });
-            }
             let gw_state = Arc::new(gw_state_inner);
 
             // Phase 1 L1 audit (#1356): warn if any active webhook platform has
             // no transport authentication configured. Called after
             // apply_telegram_config so a config-supplied secret is not falsely
-            // flagged as missing. The unified binary mounts the feishu webhook
-            // route unconditionally (see NOTE at the mount below), so feishu
-            // exposure is `true` whenever the adapter is configured.
-            gw_state.warn_unenforceable_l1(true);
+            // flagged as missing.
+            gw_state.warn_unenforceable_l1();
+            // Required by #1797 (sunset notice for 0.10.x): do not remove while
+            // deprecated adapters remain in the build (tracked in #1790).
+            gw_state.warn_deprecated_adapters();
 
             // Build axum router with platform webhook routes
             let mut app =
@@ -1386,101 +1216,6 @@ async fn main() -> anyhow::Result<()> {
                 app = app.route(
                     &gw_state.line_webhook_path,
                     axum::routing::post(openab_gateway::adapters::line::webhook),
-                );
-            }
-
-            #[cfg(feature = "feishu")]
-            if gw_state.feishu.is_some() {
-                // NOTE (#1356 L1 audit): unlike the standalone gateway (which
-                // mounts this route only in Webhook connection mode), the
-                // unified binary mounts it unconditionally. In WebSocket mode,
-                // the client is also started below. Deployments relying on
-                // Feishu-side webhook delivery while FEISHU_CONNECTION_MODE is
-                // unset (default: websocket) work because this route remains
-                // mounted, so gating it is a behavior change that needs its
-                // own deprecation path — tracked on #1356, not changed here.
-                let path = gw_state
-                    .feishu
-                    .as_ref()
-                    .map(|f| f.config.webhook_path.clone())
-                    .unwrap_or_else(|| "/webhook/feishu".into());
-                info!(path = %path, "unified: feishu adapter enabled");
-                app = app.route(
-                    &path,
-                    axum::routing::post(openab_gateway::adapters::feishu::webhook),
-                );
-            }
-
-            // Feishu bot identity + WebSocket long-connection (unified mode).
-            // This mirrors the standalone gateway: the default websocket mode
-            // otherwise mounts only the webhook route and receives no events.
-            #[cfg(feature = "feishu")]
-            if let Some(ref f) = gw_state.feishu {
-                use openab_gateway::adapters::feishu;
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(FEISHU_IDENTITY_RESOLUTION_TIMEOUT_SECS),
-                    f.resolve_bot_identity(),
-                )
-                .await
-                {
-                    Ok(()) => {}
-                    Err(_) => warn!(
-                        "unified: feishu bot identity resolution timed out; continuing without bot identity"
-                    ),
-                }
-                if f.config.streaming_mode != feishu::StreamingMode::Post {
-                    let idle_ms = f.config.card_idle_finalize_ms;
-                    tokio::spawn(feishu::run_idle_reaper(
-                        f.stream_sessions.clone(),
-                        f.token_cache.clone(),
-                        f.client.clone(),
-                        f.config.api_base(),
-                        idle_ms,
-                    ));
-                    info!(idle_ms, "unified: feishu card-streaming idle reaper started");
-                }
-                if f.config.connection_mode == feishu::ConnectionMode::Websocket {
-                    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-                    match feishu::start_websocket(f, event_tx.clone(), shutdown_rx).await {
-                        Ok(handle) => {
-                            info!("unified: feishu websocket task spawned");
-                            unified_feishu_shutdown = Some(shutdown_tx);
-                            unified_feishu_handle = Some(handle);
-                        }
-                        Err(e) => error!(err = %e, "unified: feishu websocket startup failed"),
-                    }
-                }
-            }
-
-            #[cfg(feature = "wecom")]
-            if let Some(ref w) = gw_state.wecom {
-                info!(path = %w.config.webhook_path, "unified: wecom adapter enabled");
-                app = app
-                    .route(
-                        &w.config.webhook_path,
-                        axum::routing::get(openab_gateway::adapters::wecom::verify),
-                    )
-                    .route(
-                        &w.config.webhook_path,
-                        axum::routing::post(openab_gateway::adapters::wecom::webhook),
-                    );
-            }
-
-            #[cfg(feature = "teams")]
-            if gw_state.teams.is_some() {
-                info!(path = %gw_state.teams_webhook_path, "unified: teams adapter enabled");
-                app = app.route(
-                    &gw_state.teams_webhook_path,
-                    axum::routing::post(openab_gateway::adapters::teams::webhook),
-                );
-            }
-
-            #[cfg(feature = "googlechat")]
-            if gw_state.google_chat.is_some() {
-                info!(path = %gw_state.googlechat_webhook_path, "unified: googlechat adapter enabled");
-                app = app.route(
-                    &gw_state.googlechat_webhook_path,
-                    axum::routing::post(openab_gateway::adapters::googlechat::webhook),
                 );
             }
 
@@ -1631,10 +1366,6 @@ async fn main() -> anyhow::Result<()> {
         if let Some(ref a) = shared_unified_adapter {
             cron_adapters.insert("telegram".into(), a.clone());
         }
-        #[cfg(feature = "googlechat")]
-        if let Some(ref a) = shared_unified_adapter {
-            cron_adapters.insert("googlechat".into(), a.clone());
-        }
         #[cfg(feature = "lineworks")]
         if let Some(ref a) = shared_unified_adapter {
             cron_adapters.insert("lineworks".into(), a.clone());
@@ -1777,6 +1508,7 @@ async fn main() -> anyhow::Result<()> {
             filestore: filestore.clone(),
             allow_bot_messages: discord_cfg.allow_bot_messages,
             trusted_bot_ids,
+            task_policy: discord::TaskPolicy::new(discord_cfg.task_grants)?,
             allow_user_messages: discord_cfg.allow_user_messages,
             allowed_role_ids,
             participated_threads: tokio::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1869,15 +1601,6 @@ async fn main() -> anyhow::Result<()> {
         let _ = std::fs::remove_file(ctl::socket_path());
     }
     let _ = shutdown_tx.send(true);
-    #[cfg(feature = "feishu")]
-    {
-        if let Some(feishu_shutdown_tx) = unified_feishu_shutdown.take() {
-            let _ = feishu_shutdown_tx.send(true);
-        }
-        if let Some(feishu_handle) = unified_feishu_handle.take() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), feishu_handle).await;
-        }
-    }
     if let Some(handle) = slack_handle {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
     }
@@ -2032,10 +1755,6 @@ mod tests {
         fn clear_all() {
             std::env::remove_var("TELEGRAM_BOT_TOKEN");
             std::env::remove_var("LINE_CHANNEL_SECRET");
-            std::env::remove_var("FEISHU_APP_ID");
-            std::env::remove_var("WECOM_CORP_ID");
-            std::env::remove_var("TEAMS_APP_ID");
-            std::env::remove_var("GOOGLE_CHAT_ENABLED");
         }
 
         let no_platform_cfg = config::parse_config_str("", "test").unwrap();
@@ -2044,45 +1763,13 @@ mod tests {
         clear_all();
         assert!(!has_unified_platform(&no_platform_cfg));
 
-        // Case 2: GOOGLE_CHAT_ENABLED=true → true only if feature compiled
-        clear_all();
-        std::env::set_var("GOOGLE_CHAT_ENABLED", "true");
-        assert_eq!(
-            has_unified_platform(&no_platform_cfg),
-            cfg!(feature = "googlechat")
-        );
-
-        // Case 3: GOOGLE_CHAT_ENABLED=yes (invalid) → false
-        clear_all();
-        std::env::set_var("GOOGLE_CHAT_ENABLED", "yes");
-        assert!(!has_unified_platform(&no_platform_cfg));
-
-        // Case 4: TELEGRAM_BOT_TOKEN → true only if feature compiled
+        // Case 2: TELEGRAM_BOT_TOKEN → true only if feature compiled
         clear_all();
         std::env::set_var("TELEGRAM_BOT_TOKEN", "test-token");
         assert_eq!(
             has_unified_platform(&no_platform_cfg),
             cfg!(feature = "telegram")
         );
-
-        // Case 5: config-only Google Chat activation → true without env
-        clear_all();
-        let googlechat_enabled = config::parse_config_str(
-            "[googlechat]\nenabled = true\naccess_token = \"test-token\"\n",
-            "test",
-        )
-        .unwrap();
-        assert_eq!(
-            has_unified_platform(&googlechat_enabled),
-            cfg!(feature = "googlechat")
-        );
-
-        // Case 6: config-authoritative false beats GOOGLE_CHAT_ENABLED=true
-        clear_all();
-        std::env::set_var("GOOGLE_CHAT_ENABLED", "true");
-        let googlechat_disabled =
-            config::parse_config_str("[googlechat]\nenabled = false\n", "test").unwrap();
-        assert!(!has_unified_platform(&googlechat_disabled));
 
         // Cleanup
         clear_all();
@@ -2175,23 +1862,5 @@ allowed_users = ["alice"]
             reg.get("telegram").decide("c", false, "alice"),
             Decision::Allow
         );
-    }
-
-    #[test]
-    fn complete_wecom_section_enables_unified_startup_without_env() {
-        let cfg = config::parse_config_str(
-            r#"
-[wecom]
-corp_id = "ww1234567890abcdef"
-secret = "test-secret"
-token = "test-token"
-encoding_aes_key = "abcdefghijklmnopqrstuvwxyzABCDEFGH123456789"
-agent_id = "1000002"
-"#,
-            "test",
-        )
-        .unwrap();
-
-        assert_eq!(has_unified_wecom_config(&cfg), cfg!(feature = "wecom"));
     }
 }

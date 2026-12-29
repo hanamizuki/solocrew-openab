@@ -2,6 +2,7 @@ use crate::acp::ContentBlock;
 use crate::adapter::{
     AdapterRouter, ChannelRef, ChatAdapter, MessageRef, SenderContext, TypingGuard,
 };
+use crate::dispatch::Dispatcher;
 use anyhow::Result;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
@@ -23,9 +24,7 @@ const ACKED_GATEWAY_REPLY_TIMEOUT_SECS: u64 = 35;
 /// so core can observe edit success or failure (used to gate the per-edit
 /// response-wait below).
 ///
-/// Today only Feishu does, because it is the only adapter with a known
-/// per-message edit cap (errcode 230072) that requires core-side recovery, and
-/// the only one wired to ack edits.
+/// No current adapter requires this (Feishu was removed in 0.11.0, #1796).
 ///
 /// NOTE: this gates the `edit_message` response-wait only. `delete_message` is
 /// unconditionally fire-and-forget (the recovery path sends fresh content
@@ -38,7 +37,7 @@ const ACKED_GATEWAY_REPLY_TIMEOUT_SECS: u64 = 35;
 /// lands, replace this allowlist with a negotiated capability flag. Any new
 /// adapter that wires request/response for edits MUST be added here, or its
 /// edit failures stay invisible to core (silent failure mode).
-const EDIT_RESPONSE_PLATFORMS: &[&str] = &["feishu"];
+const EDIT_RESPONSE_PLATFORMS: &[&str] = &[];
 
 /// Whether `platform` acknowledges `edit_message` with a `GatewayResponse`.
 /// See `EDIT_RESPONSE_PLATFORMS`.
@@ -48,9 +47,9 @@ fn platform_acks_writes(platform: &str) -> bool {
 
 /// Platforms whose gateway adapters acknowledge normal send replies with a
 /// `GatewayResponse`. This capability is independent of cosmetic streaming:
-/// Google Chat is send-once, but its adapter reports API/auth failures and core
-/// must retain the request id to observe them.
-const REPLY_RESPONSE_PLATFORMS: &[&str] = &["googlechat"];
+/// a send-once adapter that reports API/auth failures needs core to retain the
+/// request id to observe them.
+const REPLY_RESPONSE_PLATFORMS: &[&str] = &[];
 
 fn platform_acks_replies(platform: &str) -> bool {
     REPLY_RESPONSE_PLATFORMS.contains(&platform)
@@ -69,14 +68,11 @@ fn reply_requires_ack(platform: &str, streaming: bool) -> bool {
 /// text. Without a usable edit path, those updates become duplicate messages:
 ///
 /// - `line` / `lineworks`: no message-edit API.
-/// - `googlechat`: editing requires a real message resource name, but unified
-///   fallback IDs are synthetic; its per-space quota also makes rapid edits
-///   unsuitable. See <https://developers.google.com/workspace/chat/limits>.
 ///
 /// NOTE: like `EDIT_RESPONSE_PLATFORMS`, this is platform identity standing in
 /// for a capability. Replace it with a negotiated capability when available;
 /// until then, add every platform that cannot support cosmetic edits here.
-const NON_STREAMING_PLATFORMS: &[&str] = &["line", "lineworks", "googlechat"];
+const NON_STREAMING_PLATFORMS: &[&str] = &["line", "lineworks"];
 
 /// Whether cosmetic streaming (placeholder + in-place edits) is possible on
 /// `platform`. See `NON_STREAMING_PLATFORMS`. `pub(crate)` so the shared
@@ -604,6 +600,46 @@ pub(crate) async fn answer_config_command(
     }
 }
 
+/// Intercept gateway slash commands (`/reset`, `/cancel`, `/model`, `/mode`, etc.)
+/// using the canonical conversation/pool key so WS and unified paths behave identically.
+async fn try_handle_slash_command(
+    trimmed: &str,
+    event: &GatewayEvent,
+    router: &AdapterRouter,
+    dispatcher: &Dispatcher,
+) -> Option<String> {
+    let conv_id = crate::adapter::conversation_id(
+        &event.platform,
+        &event.channel.id,
+        event.channel.thread_id.as_deref(),
+    );
+    let thread_key = crate::adapter::session_pool_key(
+        &event.platform,
+        &event.channel.id,
+        event.channel.thread_id.as_deref(),
+    );
+    if trimmed == "/reset" {
+        let dropped = dispatcher.cancel_buffered_thread(event.platform.as_str(), conv_id.as_ref());
+        let msg = match (router.pool().reset_session(&thread_key).await, dropped) {
+            (Ok(()), 0) => "🔄 Session reset. Start a new conversation!".to_string(),
+            (Ok(()), n) => format!(
+                "🔄 Session reset. Dropped {n} buffered message(s). Start a new conversation!"
+            ),
+            (Err(_), 0) => "⚠️ No active session to reset.".to_string(),
+            (Err(_), n) => format!("🔄 Dropped {n} buffered message(s). No active session to reset."),
+        };
+        return Some(msg);
+    }
+    if trimmed == "/cancel" {
+        let msg = match router.pool().cancel_session(&thread_key).await {
+            Ok(()) => "🛑 Cancel signal sent.".to_string(),
+            Err(e) => format!("⚠️ {e}"),
+        };
+        return Some(msg);
+    }
+    handle_config_command(trimmed, router, &thread_key).await
+}
+
 #[async_trait]
 impl ChatAdapter for GatewayAdapter {
     fn platform(&self) -> &'static str {
@@ -724,13 +760,13 @@ impl ChatAdapter for GatewayAdapter {
 
     async fn edit_message(&self, msg: &MessageRef, content: &str) -> Result<()> {
         // Use a short request/response cycle so we can react to platform-level
-        // edit failures (e.g. Feishu's 20-edits-per-message cap, errcode 230072).
+        // edit failures (e.g. platform per-message edit caps).
         // Without this, edit_message was fire-and-forget and core never saw cap
         // signals — cosmetic streaming would keep flushing forever and the final
         // edit fallback to send_message could not trigger.
         //
         // Scope intentionally limited to platforms that ack writes (see
-        // EDIT_RESPONSE_PLATFORMS). Other adapters (LINE, Teams, Slack, Discord,
+        // EDIT_RESPONSE_PLATFORMS). Other adapters (LINE, Slack, Discord,
         // …) keep the original fire-and-forget path so cosmetic streaming on
         // those platforms does not pay a response-wait penalty per flush.
         const EDIT_RESPONSE_TIMEOUT_MS: u64 = 800;
@@ -788,7 +824,7 @@ impl ChatAdapter for GatewayAdapter {
                     Ok(())
                 }
                 Err(_) => {
-                    // Timeout — feishu didn't respond within the window
+                    // Timeout — adapter didn't respond within the window
                     // (probably a slow API). Treat as success to avoid
                     // false-positive ❌; the cap-reached path already short-
                     // circuits much faster (gateway returns immediately).
@@ -797,15 +833,15 @@ impl ChatAdapter for GatewayAdapter {
                 }
             }
         } else {
-            // Non-feishu (or non-streaming): fire-and-forget, no added latency.
+            // Non-acking (or non-streaming): fire-and-forget, no added latency.
             Ok(())
         }
     }
 
     /// Override default delete_message (which falls back to edit-to-zero-width)
-    /// so platforms with native delete APIs (e.g. Feishu DELETE /im/v1/messages/{id})
-    /// can perform real deletions. Critical for the streaming-edit-cap recovery
-    /// path: when Feishu's 20-edits-per-message cap is hit and we send full
+    /// so platforms with native delete APIs can perform real deletions.
+    /// Critical for the streaming-edit-cap recovery path: when a platform's
+    /// edit cap is hit and we send full
     /// content as a fresh message, we need to remove the half-edited placeholder
     /// to avoid duplicated content. The default zero-width-edit fallback would
     /// itself fail on a cap-reached message, leaving the placeholder visible.
@@ -1260,38 +1296,20 @@ pub async fn run_gateway_adapter(
                                     }
 
                                     // Slash command interception for gateway platforms
-                                    // (Feishu/LINE/Telegram don't have native slash commands)
+                                    // (LINE/Telegram don't have native slash commands)
                                     // Use fire-and-forget send — slash command responses don't
                                     // need message_id for streaming edits.
                                     let trimmed = prompt.trim();
-                                    if trimmed == "/reset" {
-                                        let thread_id_str = event.channel.thread_id.as_deref().unwrap_or(&event.channel.id);
-                                        let thread_key = format!("{}:{}", event.platform, thread_id_str);
-                                        let dropped = dispatcher.cancel_buffered_thread(event.platform.as_str(), thread_id_str);
-                                        let msg = match (router.pool().reset_session(&thread_key).await, dropped) {
-                                            (Ok(()), 0) => "🔄 Session reset. Start a new conversation!".to_string(),
-                                            (Ok(()), n) => format!("🔄 Session reset. Dropped {n} buffered message(s). Start a new conversation!"),
-                                            (Err(_), 0) => "⚠️ No active session to reset.".to_string(),
-                                            (Err(_), n) => format!("🔄 Dropped {n} buffered message(s). No active session to reset."),
-                                        };
-                                        let _ = send_fire_and_forget(&slash_ws_tx, &channel, &msg).await;
-                                        continue;
-                                    }
-                                    if trimmed == "/cancel" {
-                                        let thread_key = format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id));
-                                        let msg = match router.pool().cancel_session(&thread_key).await {
-                                            Ok(()) => "🛑 Cancel signal sent.".to_string(),
-                                            Err(e) => format!("⚠️ {e}"),
-                                        };
-                                        let _ = send_fire_and_forget(&slash_ws_tx, &channel, &msg).await;
-                                        continue;
-                                    }
+                                    if let Some(msg) = try_handle_slash_command(
+                                        trimmed,
+                                        &event,
+                                        &router,
+                                        &dispatcher,
+                                    )
+                                    .await
                                     {
-                                        let thread_key = format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id));
-                                        if let Some(msg) = handle_config_command(trimmed, &router, &thread_key).await {
-                                            let _ = send_fire_and_forget(&slash_ws_tx, &channel, &msg).await;
-                                            continue;
-                                        }
+                                        let _ = send_fire_and_forget(&slash_ws_tx, &channel, &msg).await;
+                                        continue;
                                     }
 
                                     tasks.spawn(async move {
@@ -1311,35 +1329,19 @@ pub async fn run_gateway_adapter(
                                             channel.clone()
                                         };
 
-                                        let thread_id = thread_channel
-                                            .thread_id
-                                            .as_deref()
-                                            .unwrap_or(&thread_channel.channel_id);
+                                        let conv_id = thread_channel.conversation_id();
                                         let thread_key = dispatcher.key(
                                             &thread_channel.platform,
-                                            thread_id,
+                                            conv_id.as_ref(),
                                             &sender_id,
                                         );
-                                        let estimated_tokens =
-                                            crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
-                                        let buf_msg = crate::dispatch::BufferedMessage {
+                                        let buf_msg = crate::dispatch::BufferedMessage::new(
                                             sender_json,
                                             sender_name,
                                             prompt,
                                             extra_blocks,
                                             trigger_msg,
-                                            arrived_at: std::time::Instant::now(),
-                                            estimated_tokens,
-                                            // TODO: implement gateway multibot detection
-                                            other_bot_present: false,
-                                            recipient: None, // Slack-only (assistant mode); N/A for gateway
-                                            is_request: false,
-                                            may_go_unanswered: false,
-                                            asked_by: None,
-                                            opened_as: None,
-                                            work: None,
-                                            stopped: None,
-                                        };
+                                        );
                                         if let Err(e) = dispatcher
                                             .submit(thread_key, thread_channel, adapter, buf_msg)
                                             .await
@@ -1716,34 +1718,16 @@ pub async fn process_gateway_event(
     // Slash command interception
     let prompt = event.content.text.clone();
     let trimmed = prompt.trim();
-    if trimmed == "/reset" {
-        let thread_id_str = event.channel.thread_id.as_deref().unwrap_or(&event.channel.id);
-        let thread_key = format!("{}:{}", event.platform, thread_id_str);
-        let dropped = ctx.dispatcher.cancel_buffered_thread(event.platform.as_str(), thread_id_str);
-        let msg = match (ctx.router.pool().reset_session(&thread_key).await, dropped) {
-            (Ok(()), 0) => "🔄 Session reset. Start a new conversation!".to_string(),
-            (Ok(()), n) => format!("🔄 Session reset. Dropped {n} buffered message(s). Start a new conversation!"),
-            (Err(_), 0) => "⚠️ No active session to reset.".to_string(),
-            (Err(_), n) => format!("🔄 Dropped {n} buffered message(s). No active session to reset."),
-        };
-        let _ = ctx.adapter.send_message(&channel, &msg).await;
-        return Ok(false);
-    }
-    if trimmed == "/cancel" {
-        let thread_key = format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id));
-        let msg = match ctx.router.pool().cancel_session(&thread_key).await {
-            Ok(()) => "🛑 Cancel signal sent.".to_string(),
-            Err(e) => format!("⚠️ {e}"),
-        };
-        let _ = ctx.adapter.send_message(&channel, &msg).await;
-        return Ok(false);
-    }
+    if let Some(msg) = try_handle_slash_command(
+        trimmed,
+        &event,
+        &ctx.router,
+        &ctx.dispatcher,
+    )
+    .await
     {
-        let thread_key = format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id));
-        if let Some(msg) = handle_config_command(trimmed, &ctx.router, &thread_key).await {
-            let _ = ctx.adapter.send_message(&channel, &msg).await;
-            return Ok(false);
-        }
+        let _ = ctx.adapter.send_message(&channel, &msg).await;
+        return Ok(false);
     }
 
     // Submit to dispatcher
@@ -1768,34 +1752,19 @@ pub async fn process_gateway_event(
             channel.clone()
         };
 
-        let thread_id = thread_channel
-            .thread_id
-            .as_deref()
-            .unwrap_or(&thread_channel.channel_id);
+        let conv_id = thread_channel.conversation_id();
         let thread_key = dispatcher.key(
             &thread_channel.platform,
-            thread_id,
+            conv_id.as_ref(),
             &sender_id,
         );
-        let estimated_tokens =
-            crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
-        let buf_msg = crate::dispatch::BufferedMessage {
+        let buf_msg = crate::dispatch::BufferedMessage::new(
             sender_json,
             sender_name,
             prompt,
             extra_blocks,
             trigger_msg,
-            arrived_at: std::time::Instant::now(),
-            estimated_tokens,
-            other_bot_present: false,
-            recipient: None,
-            is_request: false,
-            may_go_unanswered: false,
-            asked_by: None,
-            opened_as: None,
-            work: None,
-            stopped: None,
-        };
+        );
         if let Err(e) = dispatcher
             .submit(thread_key, thread_channel, adapter, buf_msg)
             .await
@@ -1829,18 +1798,7 @@ mod tests {
     }
 
     #[test]
-    fn googlechat_rate_limit_forces_send_once() {
-        // Google Chat has an edit API, but the unified adapter's synthetic
-        // message id is not a valid resource name, so patch returns 400
-        // INVALID_ARGUMENT; the documented 1 write/sec-per-space quota further
-        // constrains high-frequency editing. Force send-once.
-        assert!(!platform_supports_streaming("googlechat"));
-    }
-
-    #[test]
-    fn googlechat_send_once_still_requires_delivery_ack() {
-        assert!(platform_acks_replies("googlechat"));
-        assert!(reply_requires_ack("googlechat", false));
+    fn send_once_non_ack_platform_and_streaming_ack_behavior() {
         assert!(!reply_requires_ack("line", false));
         // Preserve legacy behavior: streaming adapters still carry request IDs.
         assert!(reply_requires_ack("discord", true));
@@ -1854,10 +1812,10 @@ mod tests {
             success: false,
             thread_id: None,
             message_id: None,
-            error: Some("googlechat API returned 403".into()),
+            error: Some("gateway API returned 403".into()),
         })
         .expect_err("success=false must reach core as Err");
-        assert!(err.to_string().contains("googlechat API returned 403"));
+        assert!(err.to_string().contains("gateway API returned 403"));
     }
 
     #[test]
@@ -1872,7 +1830,7 @@ mod tests {
 
     #[test]
     fn editable_platforms_still_allow_streaming() {
-        for platform in ["telegram", "slack", "discord", "feishu", "teams", "wecom"] {
+        for platform in ["telegram", "slack", "discord"] {
             assert!(
                 platform_supports_streaming(platform),
                 "{platform} should still support streaming",
@@ -2067,6 +2025,145 @@ mod tests {
         filter.bot_username = Some("mybot");
         let event = make_event(false, "u1", "ch1", "group", Some("thread1"), vec![]);
         assert!(!should_skip_event(&event, &filter));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn telegram_same_thread_id_across_groups_creates_distinct_sessions_and_isolates_cancel() {
+        use crate::acp::connection::mock_agent;
+        use crate::acp::SessionPool;
+        use crate::config::{AgentConfig, ReactionsConfig};
+        use crate::dispatch::{BatchGrouping, Dispatcher, DEFAULT_CONSUMER_IDLE_TIMEOUT};
+        use crate::markdown::TableMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel_log = dir.path().join("cancels.log");
+        let spawn_log = dir.path().join("spawns.log");
+        let script = format!(
+            "printf '%s\\n' \"$OPENAB_THREAD_KEY\" >> '{}'\n\
+             while IFS= read -r l; do\n\
+             case \"$l\" in\n\
+             *'\"method\":\"initialize\"'*) echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"agentInfo\":{{\"name\":\"mock\"}}}}}}';;\n\
+             *'\"method\":\"session/new\"'*) echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"s-mock\"}}}}';;\n\
+             *'\"method\":\"session/cancel\"'*) printf '%s\\n' \"$OPENAB_THREAD_KEY\" >> '{}';;\n\
+             esac\n\
+             done",
+            spawn_log.display(),
+            cancel_log.display(),
+        );
+        let agent = AgentConfig {
+            command: "sh".into(),
+            args: mock_agent::args(script),
+            working_dir: "/tmp".into(),
+            env: HashMap::new(),
+            inherit_env: vec![],
+            command_explicit: true,
+            ..Default::default()
+        };
+        let pool = Arc::new(SessionPool::new_in(
+            agent,
+            4,
+            60,
+            HashMap::new(),
+            dir.path().join("state"),
+        ));
+        let router = Arc::new(AdapterRouter::new(
+            pool.clone(),
+            ReactionsConfig::default(),
+            TableMode::Off,
+            60,
+            10,
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        ));
+        let dispatcher = Arc::new(Dispatcher::with_idle_timeout(
+            router.clone(),
+            10,
+            24_000,
+            BatchGrouping::Thread,
+            DEFAULT_CONSUMER_IDLE_TIMEOUT,
+        ));
+
+        let ch_a = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1001111111111".into(),
+            thread_id: Some("42".into()),
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let ch_b = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1002222222222".into(),
+            thread_id: Some("42".into()),
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let key_a = ch_a.pool_key();
+        let key_b = ch_b.pool_key();
+        assert_eq!(key_a, "telegram:-1001111111111:42");
+        assert_eq!(key_b, "telegram:-1002222222222:42");
+        assert_ne!(key_a, key_b);
+
+        // Two distinct sessions are created for the same message_thread_id in two groups.
+        assert!(pool.get_or_create(&key_a, None).await.unwrap());
+        assert!(pool.get_or_create(&key_b, None).await.unwrap());
+        assert!(pool.has_active_session(&key_a).await);
+        assert!(pool.has_active_session(&key_b).await);
+
+        let spawned = std::fs::read_to_string(&spawn_log).unwrap();
+        let spawned_lines: Vec<&str> = spawned.lines().collect();
+        assert_eq!(
+            spawned_lines,
+            vec![
+                "telegram:-1001111111111:42",
+                "telegram:-1002222222222:42",
+            ]
+        );
+
+        // /cancel in group A cancels ONLY group A's session, leaving group B untouched.
+        let mut cancel_a: GatewayEvent = serde_json::from_value(serde_json::json!({
+            "schema": "openab.gateway.event.v1",
+            "event_id": "evt_cancel_a",
+            "timestamp": "",
+            "platform": "telegram",
+            "channel": { "id": "-1001111111111", "type": "supergroup", "thread_id": "42" },
+            "sender": { "id": "u1", "name": "user1", "display_name": "User 1", "is_bot": false },
+            "content": { "type": "text", "text": "/cancel" },
+            "mentions": [],
+            "message_id": "msg_cancel_a"
+        }))
+        .unwrap();
+        let reply = try_handle_slash_command("/cancel", &cancel_a, &router, &dispatcher)
+            .await
+            .expect("/cancel must be intercepted");
+        assert_eq!(reply, "🛑 Cancel signal sent.");
+
+        // Poll briefly for the mock shell process to flush its cancel log line.
+        for _ in 0..40 {
+            if std::fs::read_to_string(&cancel_log)
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let cancelled = std::fs::read_to_string(&cancel_log).unwrap_or_default();
+        assert_eq!(
+            cancelled.lines().collect::<Vec<_>>(),
+            vec!["telegram:-1001111111111:42"]
+        );
+
+        // /reset in group A drops only group A's session; group B remains active.
+        cancel_a.content.text = "/reset".into();
+        let reset_reply = try_handle_slash_command("/reset", &cancel_a, &router, &dispatcher)
+            .await
+            .expect("/reset must be intercepted");
+        assert!(reset_reply.contains("Session reset"), "{reset_reply}");
+        assert!(!pool.has_active_session(&key_a).await);
+        assert!(pool.has_active_session(&key_b).await);
+
+        pool.shutdown().await;
     }
 }
 

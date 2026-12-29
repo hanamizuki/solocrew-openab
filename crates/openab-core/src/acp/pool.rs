@@ -191,6 +191,30 @@ fn warn_force_evicting_hung(key: &str, session_id: Option<&str>, age_secs: u64, 
     );
 }
 
+/// Name of the env var that tells an agent process which thread (pool key) it serves.
+const THREAD_KEY_ENV: &str = "OPENAB_THREAD_KEY";
+
+/// openab's own variables for a newly spawned agent process: [`THREAD_KEY_ENV`] set to the pool
+/// key the process serves. `AcpConnection::spawn` applies them after `[agent].env` and
+/// `inherit_env`, so a configured value cannot override them, and leaves them out of its
+/// operator-env warning.
+///
+/// Invariant: a process is inserted into `active` only under the key it was spawned for and is
+/// never re-keyed, so one process serves exactly one conversation and a value fixed at spawn
+/// time stays correct. If the pool ever multiplexes conversations onto one process, this must
+/// move to a per-prompt mechanism.
+///
+/// Tools the agent launches (for example a per-chat memory MCP server) can scope themselves to
+/// the conversation from it, instead of trusting a thread id supplied by the model.
+///
+/// The value is the raw pool key, and `docs/config-reference.md` commits to that: the value for a
+/// given pool key will not change form. For ACP conversations the key embeds the session's
+/// `acp_<uuid>` channel id, which is enough to resume the session (see [`crate::redact`]), so the
+/// docs tell consumers to store a hash of it rather than the raw value.
+fn agent_runtime_env(thread_id: &str) -> HashMap<String, String> {
+    HashMap::from([(THREAD_KEY_ENV.to_string(), thread_id.to_string())])
+}
+
 /// Returns true when `candidate_last_active` is a better eviction target than `current_oldest`.
 fn better_candidate(current_oldest: Option<Instant>, candidate_last_active: Instant) -> bool {
     match current_oldest {
@@ -399,8 +423,22 @@ impl SessionPool {
         let _ = std::fs::create_dir_all(&openab_dir);
         let mapping_path = openab_dir.join("thread_map.json");
         let meta_path = openab_dir.join("session_meta.json");
-        let suspended = Self::load_mapping(&mapping_path);
-        let session_workdirs = Self::load_mapping(&meta_path);
+        let mut suspended = Self::load_mapping(&mapping_path);
+        let mut session_workdirs = Self::load_mapping(&meta_path);
+        cleanup_legacy_telegram_mappings(
+            &openab_dir,
+            &mapping_path,
+            &meta_path,
+            &mut suspended,
+            &mut session_workdirs,
+        );
+        cleanup_legacy_slack_mappings(
+            &openab_dir,
+            &mapping_path,
+            &meta_path,
+            &mut suspended,
+            &mut session_workdirs,
+        );
         Self {
             state: RwLock::new(PoolState {
                 active: HashMap::new(),
@@ -493,35 +531,11 @@ impl SessionPool {
     }
 
     fn save_mapping(&self, persisted: &HashMap<String, String>) {
-        let data = match serde_json::to_string_pretty(persisted) {
-            Ok(d) => d,
-            Err(e) => {
-                warn!(error = %e, "failed to serialize thread mapping");
-                return;
-            }
-        };
-        let tmp = self.mapping_path.with_extension("json.tmp");
-        if let Err(e) =
-            std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, &self.mapping_path))
-        {
-            warn!(path = %self.mapping_path.display(), error = %e, "failed to persist thread mapping");
-        }
+        write_json_map(&self.mapping_path, persisted, "thread mapping");
     }
 
     fn save_meta(&self, workdirs: &HashMap<String, String>) {
-        let data = match serde_json::to_string_pretty(workdirs) {
-            Ok(d) => d,
-            Err(e) => {
-                warn!(error = %e, "failed to serialize session metadata");
-                return;
-            }
-        };
-        let tmp = self.meta_path.with_extension("json.tmp");
-        if let Err(e) =
-            std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, &self.meta_path))
-        {
-            warn!(path = %self.meta_path.display(), error = %e, "failed to persist session metadata");
-        }
+        write_json_map(&self.meta_path, workdirs, "session metadata");
     }
 
     /// Check if session state exists for this thread (active, suspended, or persisted).
@@ -547,6 +561,22 @@ impl SessionPool {
         let state = self.state.read().await;
         let saved = state.persisted.get(thread_id);
         saved.or_else(|| state.suspended.get(thread_id)).cloned()
+    }
+
+    fn task_marker(&self, key: &str) -> PathBuf {
+        self.mapping_path
+            .with_file_name(format!("task-{}.pending", super::task::tag(key)))
+    }
+
+    fn check_task_fence(&self, key: &str) -> Result<()> {
+        let marker = self.task_marker(key);
+        if marker
+            .try_exists()
+            .map_err(|_| super::task::FenceError::new(&marker, "marker_check_failed"))?
+        {
+            return Err(super::task::FenceError::new(&marker, "pending_recovery").into());
+        }
+        Ok(())
     }
 
     pub async fn get_or_create(
@@ -589,6 +619,7 @@ impl SessionPool {
             let Ok(conn) = conn.try_lock() else {
                 return Ok(false);
             };
+            self.check_task_fence(thread_id)?;
             if conn.alive() {
                 return Ok(false);
             }
@@ -596,6 +627,8 @@ impl SessionPool {
                 saved_session_id = conn.acp_session_id.clone();
             }
         }
+
+        self.check_task_fence(thread_id)?;
 
         // Resolve effective working directory: stored per-session > explicit override > global config.
         // Stored value has highest priority to enforce immutability (ADR §4.5).
@@ -666,24 +699,21 @@ impl SessionPool {
 
         // Build the replacement connection outside the state lock so one stuck
         // initialization does not block all unrelated sessions.
+        #[cfg_attr(not(feature = "acp-mcp"), allow(unused_mut))]
+        let mut runtime_env = agent_runtime_env(thread_id);
         #[cfg(feature = "acp-mcp")]
-        let spawn_env: std::collections::HashMap<String, String> = {
-            let mut env = self.config.env.clone();
-            if let Some(tok) = &session_token {
-                // The static facade MCP entry references ${OPENAB_SESSION_TOKEN};
-                // the value lives only in this agent process's environment.
-                env.insert("OPENAB_SESSION_TOKEN".to_string(), tok.clone());
-            }
-            env
-        };
-        #[cfg(not(feature = "acp-mcp"))]
-        let spawn_env = self.config.env.clone();
+        if let Some(tok) = &session_token {
+            // The static facade MCP entry references ${OPENAB_SESSION_TOKEN};
+            // the value lives only in this agent process's environment.
+            runtime_env.insert("OPENAB_SESSION_TOKEN".to_string(), tok.clone());
+        }
         let mut new_conn = AcpConnection::spawn(
             &self.config.command,
             &self.config.args,
             &effective_workdir,
-            &spawn_env,
+            &self.config.env,
             &self.config.inherit_env,
+            &runtime_env,
         )
         .await?;
 
@@ -924,8 +954,98 @@ impl SessionPool {
                 .ok_or_else(|| anyhow!("no connection for thread {}", crate::redact::redact_session_ids(thread_id)))?
         };
 
-        let mut conn = conn.lock().await;
-        f(&mut conn).await
+        let mut guard = conn.lock().await;
+        // A waiter may outlive reset or eviction. Never use a detached handle.
+        if !self
+            .state
+            .read()
+            .await
+            .active
+            .get(thread_id)
+            .is_some_and(|c| Arc::ptr_eq(c, &conn))
+        {
+            return Err(anyhow!("session replaced while waiting"));
+        }
+        self.check_task_fence(thread_id)?;
+        f(&mut guard).await
+    }
+
+    pub(crate) async fn with_turn<F>(
+        &self,
+        key: &str,
+        task: Option<super::task::Task>,
+        execute: F,
+    ) -> Result<()>
+    where
+        F: for<'a> FnOnce(
+                &'a mut AcpConnection,
+                &'a mut super::task::Completion,
+            ) -> futures_util::future::BoxFuture<'a, Result<()>>
+            + Send
+            + 'static,
+    {
+        // Kiro can send end_turn before its workflow finishes (see workflow_tail).
+        // Refuse the override before fencing or mutating this session.
+        if let Some(task) = task.as_ref().filter(|_| self.workflows_enabled()) {
+            warn!(correlation=%task.correlation, reason="workflows_enabled", "scoped task rejected");
+            return Err(anyhow!(
+                "scoped tasks are unavailable with Kiro workflows enabled"
+            ));
+        }
+        let marker = self.task_marker(key);
+        self.with_connection(key, move |conn| {
+            Box::pin(super::task::run(conn, task, marker, execute))
+        })
+        .await
+    }
+
+    /// Discord interactions have a short acknowledgement deadline. Never
+    /// queue a menu behind a turn or expose its temporary configuration.
+    #[cfg(feature = "discord")]
+    async fn try_menu_connection(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<AcpConnection>>> {
+        let state = self.state.read().await;
+        let Some(conn) = state.active.get(thread_id) else {
+            return Ok(None);
+        };
+        let guard = conn
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| anyhow!("Session busy. Reopen the menu after this turn."))?;
+        self.check_task_fence(thread_id)?;
+        Ok(Some(guard))
+    }
+
+    #[cfg(feature = "discord")]
+    pub(crate) async fn try_menu_options(&self, thread_id: &str) -> Result<Vec<ConfigOption>> {
+        Ok(self
+            .try_menu_connection(thread_id)
+            .await?
+            .map(|conn| conn.config_options.clone())
+            .unwrap_or_default())
+    }
+
+    #[cfg(feature = "discord")]
+    pub(crate) async fn select_menu_option(
+        &self,
+        thread_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<Vec<ConfigOption>> {
+        let mut conn = self
+            .try_menu_connection(thread_id)
+            .await?
+            .ok_or_else(|| anyhow!("Session unavailable. Reopen the menu."))?;
+        // A previously rendered menu may refer to another model. Revalidate
+        // and write under the same lock, without re-entering the pool.
+        if !conn.config_options.iter().any(|option| {
+            option.id == config_id && option.options.iter().any(|item| item.value == value)
+        }) {
+            return Err(anyhow!("Selection no longer available. Reopen the menu."));
+        }
+        conn.set_config_option(config_id, value).await
     }
 
     /// fork: whether a turn of the thread's session is under way.
@@ -976,6 +1096,11 @@ impl SessionPool {
         };
         drop(state);
         let conn = conn.lock().await;
+        // Hide temporary choices from menus while making the block visible to operators.
+        if let Err(error) = self.check_task_fence(thread_id) {
+            warn!(%error, "session options withheld");
+            return Vec::new();
+        }
         conn.config_options.clone()
     }
 
@@ -995,6 +1120,7 @@ impl SessionPool {
                 .ok_or_else(|| anyhow!("no connection for thread {}", crate::redact::redact_session_ids(thread_id)))?
         };
         let mut conn = conn.lock().await;
+        self.check_task_fence(thread_id)?;
         conn.set_config_option(config_id, value).await
     }
 
@@ -1011,10 +1137,12 @@ impl SessionPool {
                 .ok_or_else(|| anyhow!("no connection for thread {}", crate::redact::redact_session_ids(thread_id)))?
         };
         let mut conn = conn.lock().await;
+        self.check_task_fence(thread_id)?;
         conn.get_usage().await
     }
 
     /// Cancel the current in-flight operation for a session.
+    /// Recovery exception: cancellation stays available even while fenced.
     /// Uses pre-stored cancel handles to avoid locking the connection (which is held during streaming).
     pub async fn cancel_session(&self, thread_id: &str) -> Result<()> {
         let (stdin, session_id) = {
@@ -1276,17 +1404,213 @@ impl SessionPool {
     }
 }
 
+/// Marker file written after the one-time cleanup of legacy `telegram:<thread_id>`
+/// entries so post-upgrade Telegram DM keys (`telegram:<user_id>`) are never dropped
+/// on subsequent restarts.
+const TELEGRAM_THREAD_CLEANUP_MARKER: &str = ".telegram_thread_key_v2_cleaned";
+const SLACK_THREAD_CLEANUP_MARKER: &str = ".slack_thread_key_v2_cleaned";
+
+/// Returns true when `key` is a legacy single-segment positive Telegram id
+/// (`telegram:<positive_integer>`), which matches pre-fix Telegram thread keys
+/// (`telegram:<message_thread_id>`) that omitted `chat_id`.
+///
+/// Negative Telegram chat IDs (`telegram:-100...` — groups/supergroups/channels
+/// without threads), new two-part thread keys (`telegram:<chat_id>:<thread_id>`),
+/// and all non-Telegram keys return false and are preserved.
+fn is_legacy_telegram_thread_candidate(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("telegram:") else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains(':') || rest.starts_with('-') {
+        return false;
+    }
+    rest.bytes().all(|b| b.is_ascii_digit()) && rest.parse::<u64>().is_ok_and(|n| n > 0)
+}
+
+/// Returns true when `key` is a legacy single-segment Slack thread timestamp
+/// (`slack:<digits>.<digits>`), which matches pre-fix Slack thread keys
+/// (`slack:<thread_ts>`) that omitted `channel_id`.
+///
+/// Non-thread Slack channels (`slack:C...` / `slack:G...` / `slack:D...`),
+/// new two-part thread keys (`slack:<channel_id>:<thread_ts>`), and all
+/// non-Slack keys return false and are preserved.
+fn is_legacy_slack_thread_candidate(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("slack:") else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains(':') {
+        return false;
+    }
+    let Some((secs, micros)) = rest.split_once('.') else {
+        return false;
+    };
+    !secs.is_empty()
+        && !micros.is_empty()
+        && secs.bytes().all(|b| b.is_ascii_digit())
+        && micros.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn write_json_map(path: &Path, map: &HashMap<String, String>, label: &str) -> bool {
+    let data = match serde_json::to_string_pretty(map) {
+        Ok(d) => d,
+        Err(e) => {
+            warn!(error = %e, "failed to serialize {label}");
+            return false;
+        }
+    };
+    let tmp = path.with_extension("json.tmp");
+    if let Err(e) = std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, path)) {
+        warn!(path = %path.display(), error = %e, "failed to persist {label}");
+        return false;
+    }
+    true
+}
+
+/// Shared one-time upgrade cleanup helper for legacy unscoped thread mappings.
+#[allow(clippy::too_many_arguments)]
+fn cleanup_legacy_mappings(
+    openab_dir: &Path,
+    mapping_path: &Path,
+    meta_path: &Path,
+    suspended: &mut HashMap<String, String>,
+    session_workdirs: &mut HashMap<String, String>,
+    marker_name: &str,
+    platform_label: &str,
+    predicate: fn(&str) -> bool,
+) {
+    let marker_path = openab_dir.join(marker_name);
+    if marker_path.is_file() {
+        return;
+    }
+
+    let mut dropped_mapping: Vec<String> = suspended
+        .keys()
+        .filter(|k| predicate(k))
+        .cloned()
+        .collect();
+    for key in &dropped_mapping {
+        suspended.remove(key);
+    }
+
+    let mut dropped_meta: Vec<String> = session_workdirs
+        .keys()
+        .filter(|k| predicate(k))
+        .cloned()
+        .collect();
+    for key in &dropped_meta {
+        session_workdirs.remove(key);
+    }
+
+    let map_ok = if !dropped_mapping.is_empty() {
+        write_json_map(mapping_path, suspended, "thread mapping")
+    } else {
+        true
+    };
+    let meta_ok = if !dropped_meta.is_empty() {
+        write_json_map(meta_path, session_workdirs, "session metadata")
+    } else {
+        true
+    };
+
+    if !(map_ok && meta_ok) {
+        tracing::error!(
+            mapping_ok = map_ok,
+            meta_ok = meta_ok,
+            platform = platform_label,
+            "failed to persist cleaned mappings during legacy upgrade cleanup; skipping marker so cleanup retries on next startup"
+        );
+        return;
+    }
+
+    if !dropped_mapping.is_empty() || !dropped_meta.is_empty() {
+        dropped_mapping.append(&mut dropped_meta);
+        dropped_mapping.sort();
+        dropped_mapping.dedup();
+        let redacted: Vec<String> = dropped_mapping
+            .iter()
+            .map(|k| crate::redact::redact_session_ids(k))
+            .collect();
+        info!(
+            count = redacted.len(),
+            platform = platform_label,
+            dropped_keys = ?redacted,
+            "dropped legacy {platform_label} thread mappings during one-time upgrade cleanup"
+        );
+    }
+
+    let marker_tmp = openab_dir.join(format!("{marker_name}.tmp"));
+    if let Err(e) = std::fs::write(&marker_tmp, b"1\n").and_then(|_| std::fs::rename(&marker_tmp, &marker_path)) {
+        tracing::error!(
+            path = %marker_path.display(),
+            error = %e,
+            platform = platform_label,
+            "legacy cleanup marker write failed — cleanup is not durable and will retry on next startup"
+        );
+    }
+}
+
+/// One-time upgrade cleanup of legacy `telegram:<message_thread_id>` mappings.
+fn cleanup_legacy_telegram_mappings(
+    openab_dir: &Path,
+    mapping_path: &Path,
+    meta_path: &Path,
+    suspended: &mut HashMap<String, String>,
+    session_workdirs: &mut HashMap<String, String>,
+) {
+    cleanup_legacy_mappings(
+        openab_dir,
+        mapping_path,
+        meta_path,
+        suspended,
+        session_workdirs,
+        TELEGRAM_THREAD_CLEANUP_MARKER,
+        "telegram",
+        is_legacy_telegram_thread_candidate,
+    );
+}
+
+/// One-time, one-way upgrade cleanup of legacy `slack:<thread_ts>` mappings.
+/// Note: if a host downgrades to an older binary that writes `slack:<thread_ts>`
+/// keys and later re-upgrades, remove `.slack_thread_key_v2_cleaned` so cleanup re-runs.
+fn cleanup_legacy_slack_mappings(
+    openab_dir: &Path,
+    mapping_path: &Path,
+    meta_path: &Path,
+    suspended: &mut HashMap<String, String>,
+    session_workdirs: &mut HashMap<String, String>,
+) {
+    cleanup_legacy_mappings(
+        openab_dir,
+        mapping_path,
+        meta_path,
+        suspended,
+        session_workdirs,
+        SLACK_THREAD_CLEANUP_MARKER,
+        "slack",
+        is_legacy_slack_thread_candidate,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        better_candidate, classify_hung, classify_idle, get_or_insert_gate, purge_session_entries,
-        remove_if_same_handle, PoolState,
+        agent_runtime_env, better_candidate, classify_hung, classify_idle, get_or_insert_gate,
+        purge_session_entries, remove_if_same_handle, PoolState, THREAD_KEY_ENV,
     };
     use crate::acp::connection::SessionActivity;
     use std::collections::HashMap;
     use std::sync::Arc;
     use tokio::sync::Mutex;
     use tokio::time::Instant;
+
+    #[test]
+    fn agent_runtime_env_is_only_the_thread_key() {
+        let env = agent_runtime_env("discord:42");
+        assert_eq!(
+            env,
+            HashMap::from([(THREAD_KEY_ENV.to_string(), "discord:42".to_string())])
+        );
+    }
 
     /// Registrar double that records every mint, so a test can assert one never happened.
     #[cfg(feature = "acp-mcp")]
@@ -1837,6 +2161,72 @@ mod config_option_tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "discord")]
+    async fn session_lock_isolates_turns_menus_and_cancellation() {
+        use futures_util::poll;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = pool(
+            dir.path(),
+            &mock_agent::mode_reply("e2e"),
+            false,
+            None,
+            true,
+        );
+        p.max_sessions = 2;
+        let key = "discord:shared";
+        p.get_or_create(key, None).await.unwrap();
+        p.get_or_create("discord:other", None).await.unwrap();
+
+        // Simulate the PR4 transaction using the same exclusive borrow as streaming.
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut active = Box::pin(p.with_connection(key, |conn| {
+            Box::pin(async move {
+                let baseline = conn.config_options.clone();
+                conn.config_options[0].current_value = "temporary".into();
+                wait.await.unwrap();
+                conn.config_options = baseline;
+                Ok(())
+            })
+        }));
+        assert!(poll!(&mut active).is_pending());
+        let next = || {
+            p.with_connection(key, |conn| {
+                Box::pin(async move { Ok(conn.config_options[0].current_value.clone()) })
+            })
+        };
+        let mut ordinary = Box::pin(next());
+        let mut task = Box::pin(next());
+        assert!(poll!(&mut ordinary).is_pending());
+        assert!(poll!(&mut task).is_pending());
+        assert!(p.try_menu_options(key).await.is_err());
+        let err = p.select_menu_option(key, "mode", "vibe").await.unwrap_err();
+        assert!(err.to_string().contains("busy"));
+        timeout(Duration::from_secs(2), async {
+            p.with_connection("discord:other", |_| Box::pin(async { Ok(()) }))
+                .await
+                .unwrap();
+            p.cancel_session(key).await.unwrap();
+        })
+        .await
+        .unwrap();
+
+        release.send(()).unwrap();
+        active.await.unwrap();
+        assert_eq!(ordinary.await.unwrap(), "e2e");
+        assert_eq!(task.await.unwrap(), "e2e");
+        let menu = p.try_menu_options(key).await.unwrap();
+        assert_eq!(menu[0].current_value, "e2e");
+        let err = p
+            .select_menu_option(key, "mode", "temporary")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no longer available"));
+    }
+
+    #[tokio::test]
     async fn mismatch_is_ignored_by_default() {
         let dir = tempfile::tempdir().unwrap();
         let p = pool(
@@ -2308,5 +2698,413 @@ done"#;
         let dir2 = tempfile::tempdir().unwrap();
         let lenient = pool_with_prompt(dir2.path(), reply, false, None, false, true);
         assert!(lenient.get_or_create("t", None).await.is_ok());
+    }
+
+    /// The spawned agent process itself sees `OPENAB_THREAD_KEY`, set to its pool key, even when
+    /// `[agent].env` tries to set it. This goes through `get_or_create`, so it covers the real
+    /// spawn path under whichever features the build has: CI runs `acp::pool::` both with default
+    /// features and with `acp-mcp`.
+    #[tokio::test]
+    async fn spawned_agent_sees_its_thread_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("thread_key");
+        // Record the variable before the mock agent starts answering ACP.
+        let script = format!(
+            "printf '%s' \"$OPENAB_THREAD_KEY\" > '{}'\n{}",
+            seen.display(),
+            mock_agent::script("", false)
+        );
+        let agent = AgentConfig {
+            command: "sh".into(),
+            args: mock_agent::args(script),
+            working_dir: "/tmp".into(),
+            env: HashMap::from([(super::THREAD_KEY_ENV.to_string(), "spoofed".to_string())]),
+            inherit_env: vec![],
+            command_explicit: true,
+            ..Default::default()
+        };
+        let p = SessionPool::new_in(agent, 1, 60, HashMap::new(), dir.path().join("state"));
+        p.get_or_create("discord:42", None).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "discord:42");
+    }
+}
+
+#[cfg(test)]
+mod telegram_upgrade_cleanup_tests {
+    use super::{is_legacy_telegram_thread_candidate, SessionPool, TELEGRAM_THREAD_CLEANUP_MARKER};
+    use crate::config::AgentConfig;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    struct VecMakeWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for VecMakeWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Serialize tests that hit `cleanup_legacy_mappings`'s tracing callsites.
+    ///
+    /// In `tracing-core` 0.1.36 (`src/callsite.rs`), `Dispatchers::rebuilder`
+    /// uses an unlocked `Rebuilder::JustOne` fast path when at most one scoped
+    /// dispatcher is registered. If another test thread with no subscriber (e.g.
+    /// `cleanup_legacy_slack_mappings_drops_bare_ts_and_preserves_scoped_keys`
+    /// or the retry `SessionPool::new_in` in
+    /// `upgrade_skips_marker_and_logs_error_when_map_persist_fails`) registers
+    /// the shared `info!` callsite while a sibling test has installed a
+    /// thread-local subscriber via `set_default`, the callsite's interest is
+    /// cached as `Interest::never()` and the log event is silently dropped.
+    static CLEANUP_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_cleanup_logs() -> std::sync::MutexGuard<'static, ()> {
+        CLEANUP_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn with_captured_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
+        let _lock = lock_cleanup_logs();
+        let log_buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer({
+                    let log_buf = log_buf.clone();
+                    move || VecMakeWriter(log_buf.clone())
+                }),
+        );
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let res = f();
+        let logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
+        (res, logs)
+    }
+
+    #[test]
+    fn candidate_classifier_distinguishes_legacy_thread_from_group_new_thread_and_other_platforms() {
+        // Legacy Telegram thread keys (single positive int) match.
+        assert!(is_legacy_telegram_thread_candidate("telegram:2"));
+        assert!(is_legacy_telegram_thread_candidate("telegram:42"));
+        assert!(is_legacy_telegram_thread_candidate("telegram:123456"));
+
+        // Non-thread Telegram groups/supergroups/channels (negative chat_id) do NOT match.
+        assert!(!is_legacy_telegram_thread_candidate("telegram:-1001234567890"));
+        assert!(!is_legacy_telegram_thread_candidate("telegram:-412345678"));
+
+        // New-format Telegram thread keys (<chat_id>:<thread_id>) do NOT match.
+        assert!(!is_legacy_telegram_thread_candidate("telegram:-1001234567890:42"));
+        assert!(!is_legacy_telegram_thread_candidate("telegram:5123456789:42"));
+
+        // Other platforms and malformed keys do NOT match.
+        assert!(!is_legacy_telegram_thread_candidate("discord:42"));
+        assert!(!is_legacy_telegram_thread_candidate("slack:1700000000.123456"));
+        assert!(!is_legacy_telegram_thread_candidate("feishu:om_root"));
+        assert!(!is_legacy_telegram_thread_candidate("telegram:"));
+        assert!(!is_legacy_telegram_thread_candidate("telegram:0"));
+        assert!(!is_legacy_telegram_thread_candidate("telegram:+42"));
+        assert!(!is_legacy_telegram_thread_candidate("telegram:abc"));
+    }
+
+    #[tokio::test]
+    async fn upgrade_drops_only_legacy_telegram_thread_entries_logs_drop_and_runs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("openab");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let seeded_mappings = HashMap::from([
+            // Old-format Telegram thread entries -> MUST be dropped
+            ("telegram:2".to_string(), "sess_old_topic_2".to_string()),
+            ("telegram:42".to_string(), "sess_old_topic_42".to_string()),
+            // Non-thread Telegram group/supergroup -> MUST be preserved
+            (
+                "telegram:-1001234567890".to_string(),
+                "sess_tg_supergroup".to_string(),
+            ),
+            (
+                "telegram:-412345678".to_string(),
+                "sess_tg_group".to_string(),
+            ),
+            // New-format Telegram thread -> MUST be preserved
+            (
+                "telegram:-1001234567890:42".to_string(),
+                "sess_tg_new_topic".to_string(),
+            ),
+            // Other platforms -> MUST be preserved
+            ("discord:999888777".to_string(), "sess_discord".to_string()),
+            (
+                "slack:C123:1700000000.123456".to_string(),
+                "sess_slack".to_string(),
+            ),
+            ("feishu:om_root123".to_string(), "sess_feishu".to_string()),
+            (
+                "acp:acp_00000000-0000-0000-0000-000000000000".to_string(),
+                "sess_00000000-0000-0000-0000-000000000000".to_string(),
+            ),
+        ]);
+        let seeded_meta = HashMap::from([
+            ("telegram:42".to_string(), "/ws/old-topic".to_string()),
+            (
+                "telegram:-1001234567890".to_string(),
+                "/ws/tg-group".to_string(),
+            ),
+            ("discord:999888777".to_string(), "/ws/discord".to_string()),
+        ]);
+
+        std::fs::write(
+            state_dir.join("thread_map.json"),
+            serde_json::to_string_pretty(&seeded_mappings).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            state_dir.join("session_meta.json"),
+            serde_json::to_string_pretty(&seeded_meta).unwrap(),
+        )
+        .unwrap();
+
+        let (pool, logs) = with_captured_logs(|| {
+            SessionPool::new_in(
+                AgentConfig::default(),
+                4,
+                60,
+                HashMap::new(),
+                state_dir.clone(),
+            )
+        });
+        assert!(
+            logs.contains("dropped legacy telegram thread mappings during one-time upgrade cleanup"),
+            "expected drop log, got: {logs}"
+        );
+        assert!(logs.contains("telegram:2"), "expected dropped key in log: {logs}");
+        assert!(logs.contains("telegram:42"), "expected dropped key in log: {logs}");
+
+        {
+            let state = pool.state.read().await;
+            assert!(!state.persisted.contains_key("telegram:2"));
+            assert!(!state.persisted.contains_key("telegram:42"));
+            assert!(!state.suspended.contains_key("telegram:2"));
+            assert!(!state.suspended.contains_key("telegram:42"));
+            assert!(!state.session_workdirs.contains_key("telegram:42"));
+
+            assert_eq!(
+                state.persisted.get("telegram:-1001234567890").map(String::as_str),
+                Some("sess_tg_supergroup")
+            );
+            assert_eq!(
+                state.persisted.get("telegram:-412345678").map(String::as_str),
+                Some("sess_tg_group")
+            );
+            assert_eq!(
+                state.persisted.get("telegram:-1001234567890:42").map(String::as_str),
+                Some("sess_tg_new_topic")
+            );
+            assert_eq!(
+                state.persisted.get("discord:999888777").map(String::as_str),
+                Some("sess_discord")
+            );
+            assert_eq!(
+                state.persisted.get("slack:C123:1700000000.123456").map(String::as_str),
+                Some("sess_slack")
+            );
+            assert_eq!(
+                state.persisted.get("feishu:om_root123").map(String::as_str),
+                Some("sess_feishu")
+            );
+            assert_eq!(
+                state
+                    .persisted
+                    .get("acp:acp_00000000-0000-0000-0000-000000000000")
+                    .map(String::as_str),
+                Some("sess_00000000-0000-0000-0000-000000000000")
+            );
+            assert_eq!(
+                state.session_workdirs.get("telegram:-1001234567890").map(String::as_str),
+                Some("/ws/tg-group")
+            );
+            assert_eq!(
+                state.session_workdirs.get("discord:999888777").map(String::as_str),
+                Some("/ws/discord")
+            );
+        }
+
+        // Verify disk files were updated and marker was created.
+        assert!(state_dir.join(TELEGRAM_THREAD_CLEANUP_MARKER).exists());
+        let on_disk_map: HashMap<String, String> = serde_json::from_str(
+            &std::fs::read_to_string(state_dir.join("thread_map.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(!on_disk_map.contains_key("telegram:2"));
+        assert!(!on_disk_map.contains_key("telegram:42"));
+        assert!(on_disk_map.contains_key("telegram:-1001234567890"));
+        assert!(on_disk_map.contains_key("telegram:-1001234567890:42"));
+
+        // Simulate post-upgrade Telegram DM saved on disk and restarted: marker prevents re-drop.
+        let mut post_upgrade_map = on_disk_map;
+        post_upgrade_map.insert("telegram:5123456789".to_string(), "sess_tg_dm".to_string());
+        std::fs::write(
+            state_dir.join("thread_map.json"),
+            serde_json::to_string_pretty(&post_upgrade_map).unwrap(),
+        )
+        .unwrap();
+
+        let pool_after_restart = {
+            let _lock = lock_cleanup_logs();
+            SessionPool::new_in(
+                AgentConfig::default(),
+                4,
+                60,
+                HashMap::new(),
+                state_dir.clone(),
+            )
+        };
+        let state2 = pool_after_restart.state.read().await;
+        assert_eq!(
+            state2.persisted.get("telegram:5123456789").map(String::as_str),
+            Some("sess_tg_dm"),
+            "post-upgrade Telegram DM sessions must survive subsequent restarts"
+        );
+    }
+
+    #[tokio::test]
+    async fn upgrade_skips_marker_and_logs_error_when_map_persist_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("openab");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let seeded = HashMap::from([
+            ("telegram:42".to_string(), "sess_old_topic_42".to_string()),
+            (
+                "telegram:-1001234567890".to_string(),
+                "sess_tg_supergroup".to_string(),
+            ),
+        ]);
+        std::fs::write(
+            state_dir.join("thread_map.json"),
+            serde_json::to_string_pretty(&seeded).unwrap(),
+        )
+        .unwrap();
+
+        // Pre-create thread_map.json.tmp as a directory so write_json_map fails with EISDIR.
+        std::fs::create_dir_all(state_dir.join("thread_map.json.tmp")).unwrap();
+
+        let (pool, logs) = with_captured_logs(|| {
+            SessionPool::new_in(
+                AgentConfig::default(),
+                4,
+                60,
+                HashMap::new(),
+                state_dir.clone(),
+            )
+        });
+        assert!(
+            logs.contains("skipping marker so cleanup retries on next startup"),
+            "expected error log when map persist fails, got: {logs}"
+        );
+        assert!(
+            !state_dir.join(TELEGRAM_THREAD_CLEANUP_MARKER).exists(),
+            "marker must NOT be written when persisting cleaned map failed"
+        );
+        // In-memory state for this run still dropped the legacy key.
+        assert!(!pool.state.read().await.persisted.contains_key("telegram:42"));
+
+        // Once the transient write obstruction is removed, the next startup retries and succeeds.
+        std::fs::remove_dir(state_dir.join("thread_map.json.tmp")).unwrap();
+        let _pool_retry = {
+            let _lock = lock_cleanup_logs();
+            SessionPool::new_in(
+                AgentConfig::default(),
+                4,
+                60,
+                HashMap::new(),
+                state_dir.clone(),
+            )
+        };
+        assert!(state_dir.join(TELEGRAM_THREAD_CLEANUP_MARKER).is_file());
+        let on_disk_map: HashMap<String, String> = serde_json::from_str(
+            &std::fs::read_to_string(state_dir.join("thread_map.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(!on_disk_map.contains_key("telegram:42"));
+        assert!(on_disk_map.contains_key("telegram:-1001234567890"));
+    }
+
+    #[tokio::test]
+    async fn upgrade_logs_error_when_marker_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("openab");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // Pre-create marker temp path as a directory so atomic marker write fails.
+        std::fs::create_dir_all(state_dir.join(format!("{TELEGRAM_THREAD_CLEANUP_MARKER}.tmp")))
+            .unwrap();
+
+        let (_pool, logs) = with_captured_logs(|| {
+            SessionPool::new_in(
+                AgentConfig::default(),
+                4,
+                60,
+                HashMap::new(),
+                state_dir.clone(),
+            )
+        });
+        assert!(
+            logs.contains("legacy cleanup marker write failed")
+                && logs.contains("platform=\"telegram\""),
+            "expected error log when marker write fails, got: {logs}"
+        );
+        assert!(!state_dir.join(TELEGRAM_THREAD_CLEANUP_MARKER).is_file());
+    }
+
+    #[test]
+    fn legacy_slack_candidate_matches_only_bare_ts_keys() {
+        use super::is_legacy_slack_thread_candidate;
+        assert!(is_legacy_slack_thread_candidate("slack:1700000000.123456"));
+        assert!(!is_legacy_slack_thread_candidate("slack:C123:1700000000.123456"));
+        assert!(!is_legacy_slack_thread_candidate("slack:C123"));
+        assert!(!is_legacy_slack_thread_candidate("slack:"));
+        assert!(!is_legacy_slack_thread_candidate("slack:1700000000"));
+        assert!(!is_legacy_slack_thread_candidate("telegram:42"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_legacy_slack_mappings_drops_bare_ts_and_preserves_scoped_keys() {
+        use super::SLACK_THREAD_CLEANUP_MARKER;
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_path_buf();
+        let seeded_mappings = HashMap::from([
+            ("slack:1700000000.123456".to_string(), "sess_old_slack".to_string()),
+            ("slack:C123:1700000000.123456".to_string(), "sess_new_slack".to_string()),
+            ("slack:C999".to_string(), "sess_slack_channel".to_string()),
+        ]);
+        std::fs::write(
+            state_dir.join("thread_map.json"),
+            serde_json::to_string_pretty(&seeded_mappings).unwrap(),
+        )
+        .unwrap();
+
+        let pool = {
+            let _lock = lock_cleanup_logs();
+            SessionPool::new_in(
+                AgentConfig::default(),
+                4,
+                60,
+                HashMap::new(),
+                state_dir.clone(),
+            )
+        };
+        let state = pool.state.read().await;
+        assert!(!state.persisted.contains_key("slack:1700000000.123456"));
+        assert_eq!(
+            state.persisted.get("slack:C123:1700000000.123456").map(String::as_str),
+            Some("sess_new_slack")
+        );
+        assert_eq!(
+            state.persisted.get("slack:C999").map(String::as_str),
+            Some("sess_slack_channel")
+        );
+        assert!(state_dir.join(SLACK_THREAD_CLEANUP_MARKER).is_file());
     }
 }

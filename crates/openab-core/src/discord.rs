@@ -1,3 +1,6 @@
+mod task_policy;
+pub use task_policy::TaskPolicy;
+
 use crate::acp::protocol::{ConfigOption, UsageReport};
 use crate::acp::ContentBlock;
 use crate::adapter::{
@@ -920,6 +923,7 @@ pub struct Handler {
     pub filestore: Option<Arc<crate::filestore::Filestore>>,
     pub allow_bot_messages: AllowBots,
     pub trusted_bot_ids: HashSet<u64>,
+    pub task_policy: TaskPolicy,
     pub allow_user_messages: AllowUsers,
     /// Role IDs that trigger the bot (same as direct @mention).
     pub allowed_role_ids: HashSet<u64>,
@@ -1308,6 +1312,13 @@ impl EventHandler for Handler {
             return;
         }
 
+        let inspect = |msg: &Message| {
+            let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
+            self.task_policy.inspect(msg, bot_id, prompt).map_err(|reason| {
+                task_policy::audit(msg, bot_id, None, None, reason);
+            })
+        };
+
         // Check if message is in an ambient context (resolved early so bot
         // messages destined for ambient can bypass discord-level bot gating).
         let in_ambient_context = !in_home
@@ -1334,7 +1345,7 @@ impl EventHandler for Handler {
                 if !ambient.allow_bot_messages() {
                     debug!(channel_id = %msg.channel_id, bot_id = %msg.author.id, "ambient early-route: bot msg rejected (allow_bot_messages=false)");
                 } else {
-                    let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
+                    let Ok((prompt, _)) = inspect(&msg) else { return };
                     if prompt.is_empty() && msg.attachments.is_empty() {
                         return;
                     }
@@ -1496,6 +1507,21 @@ impl EventHandler for Handler {
             _ => (msg, is_mentioned),
         };
 
+        // An owner bot can finish editing its message while we wait for it.
+        let Ok((prompt, task_options)) = inspect(&msg) else { return };
+
+        // Another bot was @mentioned in this message (#1653). Used to stay
+        // silent on the transition turn that first pulls a second bot into a
+        // 1:1 thread, and to disable streaming when both bots are mentioned
+        // in multibot-mentions mode. Deliberately not persisted: the thread
+        // flips to multibot via the early author check when the other bot
+        // actually posts, so mentioning a non-responding bot does not
+        // permanently change gating or persistence behaviour.
+        let other_bot_mentioned = mentions_other_bot(
+            msg.mentions.iter().map(|u| (u.bot, u.id.get())),
+            bot_id.get(),
+        );
+
         // --- Ambient Mode routing ---
         // Route to ambient when the message belongs to an ambient context:
         //  - a top-level message directly in an ambient channel, or
@@ -1517,8 +1543,6 @@ impl EventHandler for Handler {
                     if msg.author.bot && !ambient.allow_bot_messages() {
                         return;
                     }
-
-                    let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
                     if prompt.is_empty() && msg.attachments.is_empty() {
                         return;
                     }
@@ -1639,6 +1663,10 @@ impl EventHandler for Handler {
                     if !in_thread {
                         return;
                     }
+                    if other_bot_mentioned {
+                        tracing::debug!(channel_id = %msg.channel_id, "another bot @mentioned, requiring @mention");
+                        return;
+                    }
                     let (involved, other_bot) = if bot_owns_thread {
                         // Still need to check for other bots
                         let (_, other) = self
@@ -1679,14 +1707,24 @@ impl EventHandler for Handler {
             Route::InPlace | Route::NewThread => {}
         }
 
+        if let Some(options) = &task_options {
+            if is_dm
+                || is_structural_thread != structural_parent_id.is_some()
+                || !self
+                    .task_policy
+                    .authorize(&msg, bot_id, structural_parent_id, options)
+            {
+                task_policy::audit(&msg, bot_id, None, Some(options), "denied_or_replayed");
+                return;
+            }
+        }
+
         // fork: from here on it is answered, which may take a while to begin: a command waits for the turn that goes on, what
         // came before is read, a thread is opened, files come. One from another bot was waited for as well.
         let since_it_came = on_its_way.as_ref().and_then(|its| its.work.lock().unwrap().take());
         let work = since_it_came.or_else(|| crate::busy::begin(Some((&msg.channel_id.to_string(), &msg.id.to_string()))));
         let was = work.as_ref().and_then(|work| work.was().cloned()); // fork: as it was cut off, when it is gone on with
         let stopped = was.as_ref().filter(|was| was.is_given).map(|_| if self.chinese { STOPPED_ZH } else { STOPPED });
-
-        let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
 
         // fork: a command typed to the bot is answered where it was sent.
         let typed = |msg: &Message| {
@@ -2003,6 +2041,20 @@ impl EventHandler for Handler {
             }
         };
 
+        if let Some(options) = &task_options {
+            let allowed = task_policy::route_matches(&msg, structural_parent_id, &thread_channel);
+            task_policy::audit(
+                &msg,
+                bot_id,
+                Some(&thread_channel),
+                Some(options),
+                if allowed { "allowed" } else { "route_denied" },
+            );
+            if !allowed {
+                return;
+            }
+        }
+
         // Notify user if any images couldn't be processed.
         if !failed_image_files.is_empty() {
             let file_list = failed_image_files
@@ -2022,11 +2074,19 @@ impl EventHandler for Handler {
 
         let trigger_msg = discord_msg_ref(&msg);
 
-        // Per-thread streaming: check if another bot is present in this thread
-        let other_bot_present_flag = {
-            let cache = self.multibot_threads.lock().await;
-            cache.contains_key(&msg.channel_id.to_string())
-        } || self.multibot_cache.is_multibot(&msg.channel_id.to_string());
+        // Per-thread streaming: check if another bot is present in this
+        // thread, or co-mentioned on this turn in multibot-mentions mode
+        // (non-DM). Scoped to that mode so Involved/Mentions turns and DMs
+        // keep pre-#1653 streaming and narration behaviour.
+        let mention_suppress = !is_dm
+            && other_bot_mentioned
+            && self.allow_user_messages == AllowUsers::MultibotMentions;
+        let other_bot_present_flag = mention_suppress
+            || {
+                let cache = self.multibot_threads.lock().await;
+                cache.contains_key(&msg.channel_id.to_string())
+            }
+            || self.multibot_cache.is_multibot(&msg.channel_id.to_string());
 
         // Backfill thread_id: when OAB just created a new thread, the sender
         // was built before the thread existed. Patch it so the agent sees
@@ -2085,27 +2145,25 @@ impl EventHandler for Handler {
             }
             let sender_json = sender_json(&sender, replied, solocrew_link);
             let thread_key = dispatcher.key("discord", &thread_channel.channel_id, &sender_id);
-            let estimated_tokens = crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
-            let buf_msg = crate::dispatch::BufferedMessage {
+            let mut buf_msg = crate::dispatch::BufferedMessage::new(
                 sender_json,
                 sender_name,
                 prompt,
                 extra_blocks,
                 trigger_msg,
-                arrived_at: std::time::Instant::now(),
-                estimated_tokens,
-                other_bot_present: other_bot_present_flag,
-                // fork: a bot hears only what names it, so what goes wrong has to as well.
-                recipient: from_bot.then(|| (sender_id, String::new())),
-                is_request: from_bot || by_list,
-                may_go_unanswered,
-                asked_by,
-                opened_as,
-                work,
-                stopped,
-            };
+            );
+            buf_msg.task_options = task_options;
+            buf_msg.other_bot_present = other_bot_present_flag;
+            // A bot hears only messages that name it, including errors.
+            buf_msg.recipient = from_bot.then(|| (sender_id, String::new()));
+            buf_msg.is_request = from_bot || by_list;
+            buf_msg.may_go_unanswered = may_go_unanswered;
+            buf_msg.asked_by = asked_by;
+            buf_msg.opened_as = opened_as;
+            buf_msg.work = work;
+            buf_msg.stopped = stopped;
             if let Err(e) = dispatcher
-                .submit(thread_key, thread_channel, adapter, buf_msg)
+                .enqueue(thread_key, thread_channel, adapter, buf_msg)
                 .await
             {
                 error!("dispatcher submit error: {e}");
@@ -2153,6 +2211,12 @@ impl EventHandler for Handler {
         let prompt = match mapping.get(&emoji_str) {
             Some(text) => text.clone(),
             None => return, // emoji not mapped
+        };
+
+        // Reaction mappings have no direct, authenticated task header.
+        let prompt = match crate::directives::task_ingress(prompt, self.task_policy.enabled()) {
+            Ok((body, None)) => body,
+            _ => return,
         };
 
         let user_id = match reaction.user_id {
@@ -2357,24 +2421,16 @@ impl EventHandler for Handler {
             let sender_name_clone = sender.sender_name.clone();
             let sender_json = serde_json::to_string(&sender).unwrap();
             let thread_key = dispatcher.key("discord", &thread_channel.channel_id, &sender_id);
-            let estimated_tokens = crate::dispatch::estimate_tokens(&prompt, &[]);
-            let buf_msg = crate::dispatch::BufferedMessage {
+            let mut buf_msg = crate::dispatch::BufferedMessage::new(
                 sender_json,
-                sender_name: sender_name_clone,
+                sender_name_clone,
                 prompt,
-                extra_blocks: Vec::new(),
+                Vec::new(),
                 trigger_msg,
-                arrived_at: std::time::Instant::now(),
-                estimated_tokens,
-                other_bot_present,
-                recipient: None,
-                is_request: false,
-                may_go_unanswered: false,
-                asked_by: (!is_bot_confirmed).then(|| vec![user_id.to_string()]),
-                opened_as: None,
-                work: crate::busy::begin(None), // fork: that message isn't what it is asked
-                stopped: None,
-            };
+            );
+            buf_msg.other_bot_present = other_bot_present;
+            buf_msg.asked_by = (!is_bot_confirmed).then(|| vec![user_id.to_string()]);
+            buf_msg.work = crate::busy::begin(None); // The reaction targets someone else's message.
 
             if let Err(e) = dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -2827,6 +2883,17 @@ impl Handler {
         Some(rows)
     }
 
+    async fn menu_options(
+        &self,
+        key: &str,
+    ) -> anyhow::Result<Vec<crate::acp::protocol::ConfigOption>> {
+        let pool = self.router.pool();
+        if !self.task_policy.enabled() {
+            return Ok(pool.get_config_options(key).await);
+        }
+        pool.try_menu_options(key).await
+    }
+
     async fn handle_config_command(
         &self,
         ctx: &Context,
@@ -2838,7 +2905,18 @@ impl Handler {
             return;
         };
         let thread_key = format!("discord:{}", cmd.channel_id.get());
-        let config_options = self.router.pool().get_config_options(&thread_key).await;
+        let config_options = match self.menu_options(&thread_key).await {
+            Ok(options) => options,
+            Err(e) => {
+                let response = CreateInteractionResponse::Message(
+                    CreateInteractionResponseMessage::new()
+                        .content(e.to_string())
+                        .ephemeral(true),
+                );
+                let _ = cmd.create_response(&ctx.http, response).await;
+                return;
+            }
+        };
 
         let response = match Self::build_config_components(&config_options, category, None) {
             Some(rows) => CreateInteractionResponse::Message(
@@ -3849,11 +3927,14 @@ impl Handler {
 
         let thread_key = format!("discord:{}", comp.channel_id.get());
 
-        let result = self
-            .router
-            .pool()
-            .set_config_option(&thread_key, &config_id, &selected_value)
-            .await;
+        let pool = self.router.pool();
+        let result = if self.task_policy.enabled() {
+            pool.select_menu_option(&thread_key, &config_id, &selected_value)
+                .await
+        } else {
+            pool.set_config_option(&thread_key, &config_id, &selected_value)
+                .await
+        };
 
         let response_msg = match result {
             Ok(updated_options) => {
@@ -3903,7 +3984,18 @@ impl Handler {
         };
 
         let thread_key = format!("discord:{}", comp.channel_id.get());
-        let config_options = self.router.pool().get_config_options(&thread_key).await;
+        let config_options = match self.menu_options(&thread_key).await {
+            Ok(options) => options,
+            Err(e) => {
+                let response = CreateInteractionResponse::Message(
+                    CreateInteractionResponseMessage::new()
+                        .content(e.to_string())
+                        .ephemeral(true),
+                );
+                let _ = comp.create_response(&ctx.http, response).await;
+                return;
+            }
+        };
 
         let response = match Self::build_config_components(&config_options, category, Some(page)) {
             Some(rows) => CreateInteractionResponse::UpdateMessage(
@@ -5048,6 +5140,21 @@ fn should_skip_thread_creation(in_thread: bool, is_dm: bool) -> bool {
     in_thread || is_dm
 }
 
+/// Returns `true` if the message @mentions any bot other than this one.
+///
+/// Note: with Discord reply-ping enabled, the replied-to bot appears in
+/// `msg.mentions`, so replying to another bot counts as mentioning it —
+/// consistent with explicit routing to that bot.
+///
+/// Accepts `(is_bot, user_id)` pairs so the logic can be unit-tested without
+/// constructing `serenity::model::user::User` values (same test boundary as
+/// `turn_limit_warning_present`).
+fn mentions_other_bot(mentions: impl IntoIterator<Item = (bool, u64)>, bot_id: u64) -> bool {
+    mentions
+        .into_iter()
+        .any(|(is_bot, id)| is_bot && id != bot_id)
+}
+
 /// Pure decision function: should this message be processed or ignored?
 /// Returns `true` if the message should be processed (bot responds).
 /// Extracted from the EventHandler::message gating logic for testability.
@@ -5058,6 +5165,7 @@ fn should_process_user_message(
     in_thread: bool,
     involved: bool,
     other_bot_present: bool,
+    mentions_other_bot: bool,
 ) -> bool {
     if is_mentioned {
         return true;
@@ -5069,7 +5177,7 @@ fn should_process_user_message(
             if !in_thread || !involved {
                 return false;
             }
-            !other_bot_present
+            !other_bot_present && !mentions_other_bot
         }
     }
 }
@@ -5326,6 +5434,7 @@ done"#;
             ));
             Handler {
                 text_only: false,
+                task_policy: TaskPolicy::new(vec![]).unwrap(),
                 dispatcher: Arc::new(crate::dispatch::Dispatcher::with_idle_timeout(
                     router.clone(),
                     10,
@@ -7510,6 +7619,7 @@ done"#;
             true,  // in_thread
             true,  // involved
             false, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
@@ -7525,6 +7635,7 @@ done"#;
             true,  // in_thread
             true,  // involved
             true,  // other_bot_present ← another bot posted
+            false, // mentions_other_bot
         ));
     }
 
@@ -7539,6 +7650,7 @@ done"#;
             true, // in_thread
             true, // involved
             true, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
@@ -7553,6 +7665,7 @@ done"#;
             false, // in_thread (main channel)
             false, // involved
             false, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
@@ -7567,6 +7680,7 @@ done"#;
             true,  // in_thread
             false, // involved ← bot hasn't posted here
             false, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
@@ -7581,6 +7695,7 @@ done"#;
             true,  // in_thread
             true,  // involved
             true,  // other_bot_present ← ignored in involved mode
+            false, // mentions_other_bot
         ));
     }
 
@@ -7595,6 +7710,82 @@ done"#;
             true,  // in_thread
             true,  // involved
             false, // other_bot_present
+            false, // mentions_other_bot
+        ));
+    }
+
+    // --- mentions_other_bot / transition-turn tests (#1653) ---
+    // The bug: in multibot-mentions mode, the first @mention of a second bot
+    // into a 1:1 thread woke both bots, because the thread only flips to
+    // multibot after the second bot posts.
+
+    #[test]
+    fn mentions_other_bot_detects_other_bot() {
+        assert!(mentions_other_bot([(true, 222)], 111));
+    }
+
+    #[test]
+    fn mentions_other_bot_ignores_self_mention() {
+        assert!(!mentions_other_bot([(true, 111)], 111));
+    }
+
+    #[test]
+    fn mentions_other_bot_ignores_human_mention() {
+        assert!(!mentions_other_bot([(false, 222)], 111));
+    }
+
+    #[test]
+    fn mentions_other_bot_detects_other_bot_alongside_self() {
+        assert!(mentions_other_bot([(true, 111), (true, 222)], 111));
+    }
+
+    #[test]
+    fn mentions_other_bot_empty_mentions() {
+        assert!(!mentions_other_bot([], 111));
+    }
+
+    /// GIVEN: multibot-mentions mode, single-bot thread, bot is involved,
+    ///        human @mentions another bot (transition turn, #1653)
+    /// WHEN:  this bot is not @mentioned
+    /// THEN:  bot does NOT respond (explicit routing to the other bot)
+    #[test]
+    fn multibot_mentions_transition_turn_other_bot_mentioned() {
+        assert!(!should_process_user_message(
+            AllowUsers::MultibotMentions,
+            false, // is_mentioned
+            true,  // in_thread
+            true,  // involved
+            false, // other_bot_present (other bot has not posted yet)
+            true,  // mentions_other_bot
+        ));
+    }
+
+    /// GIVEN: multibot-mentions mode, human @mentions both bots
+    /// THEN:  bot responds (explicit @mention always works)
+    #[test]
+    fn multibot_mentions_both_bots_mentioned() {
+        assert!(should_process_user_message(
+            AllowUsers::MultibotMentions,
+            true,  // is_mentioned
+            true,  // in_thread
+            true,  // involved
+            false, // other_bot_present
+            true,  // mentions_other_bot
+        ));
+    }
+
+    /// GIVEN: Involved mode, bot involved in thread, another bot @mentioned
+    /// THEN:  bot still responds — transition suppression must not leak
+    ///        into Involved gating (#1653)
+    #[test]
+    fn involved_mode_ignores_other_bot_mention() {
+        assert!(should_process_user_message(
+            AllowUsers::Involved,
+            false, // is_mentioned
+            true,  // in_thread
+            true,  // involved
+            false, // other_bot_present
+            true,  // mentions_other_bot
         ));
     }
 
@@ -8344,6 +8535,7 @@ done"#;
             false, // in_thread (DMs are not threads)
             false, // involved
             false, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
