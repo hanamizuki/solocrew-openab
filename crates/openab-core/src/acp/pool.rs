@@ -2569,7 +2569,11 @@ done"#;
             ..Default::default()
         };
         let keys = Arc::new(Keys::default());
-        let tools = super::Tools { name: "example".into(), url: "http://127.0.0.1:9/mcp".into(), keys: keys.clone() };
+        let tools = super::Tools {
+            name: "example".into(),
+            url: "http://127.0.0.1:9/mcp".into(),
+            keys: keys.clone(),
+        };
         let pool = SessionPool::new_in(agent, max, hung_secs, HashMap::new(), dir.to_path_buf());
         (pool.with_tools(Some(tools)), keys)
     }
@@ -2581,16 +2585,22 @@ done"#;
         told.filter_map(|asked| asked["params"].get("mcpServers").cloned())
             .map(|servers| {
                 let servers = servers.as_array().unwrap().clone();
-                servers.into_iter().map(|mut server| {
-                    let key = server["headers"][0]["value"].take();
-                    let rest = serde_json::json!({
-                        "type": "http", "name": "example", "url": "http://127.0.0.1:9/mcp",
-                        "headers": [{"name": "Authorization", "value": null}],
-                    });
-                    assert_eq!(server, rest);
-                    key.as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string()
-                })
-                .collect()
+                servers
+                    .into_iter()
+                    .map(|mut server| {
+                        let key = server["headers"][0]["value"].take();
+                        let rest = serde_json::json!({
+                            "type": "http", "name": "example", "url": "http://127.0.0.1:9/mcp",
+                            "headers": [{"name": "Authorization", "value": null}],
+                        });
+                        assert_eq!(server, rest);
+                        key.as_str()
+                            .unwrap()
+                            .strip_prefix("Bearer ")
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect()
             })
             .collect()
     }

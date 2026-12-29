@@ -2,7 +2,7 @@
 //! reaches it through the same local HTTP endpoint, with context supplied solely by the broker.
 
 use rmcp::model::{ClientRequest, ListToolsRequest, RequestMetaObject, ServerResult};
-use rmcp::service::{RoleClient, RunningService};
+use rmcp::service::{RoleClient, RunningService, ServiceError};
 use rmcp::{transport::TokioChildProcess, ServiceExt};
 use std::net::Ipv4Addr;
 use std::process::Stdio;
@@ -73,6 +73,7 @@ impl ServerHandler for ToolsServer {
         let list = ClientRequest::ListToolsRequest(ListToolsRequest::with_param(params));
         match timeout(LIMIT, self.child.send_request(list)).await {
             Ok(Ok(ServerResult::ListToolsResult(tools))) => Ok(tools),
+            Ok(Err(ServiceError::McpError(error))) => Err(error),
             _ => Ok(ListToolsResult::default()),
         }
     }
@@ -95,6 +96,7 @@ impl ServerHandler for ToolsServer {
         }
         match timeout(LIMIT, self.child.call_tool_once(request)).await {
             Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(ServiceError::McpError(error))) => Err(error),
             // Never relay a transport error, which can contain private request data, or retry a write.
             _ => Ok(CallToolResult::error(vec![ContentBlock::text(
                 "Tool unavailable. Check the result before trying again.",
@@ -164,6 +166,10 @@ for line in sys.stdin:
     req = json.loads(line)
     if 'id' not in req: continue
     p = req.get('params', {})
+    if p.get('name') == 'bad' or p.get('cursor') == 'bad':
+        error = dict(code=-32602, message='Invalid params')
+        print(json.dumps(dict(jsonrpc='2.0', id=req['id'], error=error)), flush=True)
+        continue
     if req['method'] == 'initialize':
         result = dict(protocolVersion=p['protocolVersion'], capabilities={'tools': {}}, serverInfo=dict(name='echo',version='1'))
     elif req['method'] == 'tools/list':
@@ -259,6 +265,13 @@ for line in sys.stdin:
         }
         let (_, err) = ask(&url, Some(&eight), "tools/call", json!({"name":"error"})).await;
         assert_eq!(err["result"]["isError"], true);
+        for (method, params) in [
+            ("tools/call", json!({"name":"bad"})),
+            ("tools/list", json!({"cursor":"bad"})),
+        ] {
+            let (_, err) = ask(&url, Some(&eight), method, params).await;
+            assert_eq!(err["error"]["code"], -32602);
+        }
         tokens.revoke_token(&seven);
         for key in [None, Some("wrong"), Some(seven.as_str())] {
             let (status, list) = ask(&url, key, "tools/list", json!({})).await;

@@ -1257,10 +1257,23 @@ mod tests {
 
     #[test]
     fn the_note_precedes_the_wake_text() {
-        let place = Place { id: ChannelId::new(201), is_board: false, guidelines: None, tags: None };
-        let (wake, now) = (wake(json!({"text": "Look at it"})), local(at(25, 9, 0)).unwrap());
-        let given: Vec<_> = blocks(&wake, &place, now).into_iter()
-            .map(|block| match block { ContentBlock::Text { text } => text, _ => panic!("no text") }).collect();
+        let place = Place {
+            id: ChannelId::new(201),
+            is_board: false,
+            guidelines: None,
+            tags: None,
+        };
+        let (wake, now) = (
+            wake(json!({"text": "Look at it"})),
+            local(at(25, 9, 0)).unwrap(),
+        );
+        let given: Vec<_> = blocks(&wake, &place, now)
+            .into_iter()
+            .map(|block| match block {
+                ContentBlock::Text { text } => text,
+                _ => panic!("no text"),
+            })
+            .collect();
         assert_eq!(given, [note_of(&wake, &place, now), "Look at it".into()]);
     }
 
