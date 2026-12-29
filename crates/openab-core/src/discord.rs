@@ -887,6 +887,8 @@ async fn fetch_thread_membership(http: &Http, thread: ChannelId, bot_id: UserId)
 // --- Handler: serenity EventHandler that delegates to AdapterRouter ---
 
 pub struct Handler {
+    /// Skip the whole incoming message when it carries a file, including any caption.
+    pub text_only: bool,
     pub router: Arc<AdapterRouter>,
     pub allow_all_channels: bool,
     pub allow_all_users: bool,
@@ -985,6 +987,10 @@ impl Handler {
     /// fork: whether something says it comes from a server the bot doesn't work in (`allowed_guilds`).
     fn is_elsewhere(&self, guild: Option<GuildId>) -> bool {
         guild.is_some() && !works_in(&self.allowed_guilds, guild)
+    }
+
+    fn skips_file_message(&self, msg: &Message) -> bool {
+        self.text_only && !msg.attachments.is_empty()
     }
 
     /// Check if the bot has participated in a Discord thread, and whether
@@ -1193,8 +1199,8 @@ impl EventHandler for Handler {
             }
         }
 
-        // Ignore own messages (after counting toward bot turns above)
-        if msg.author.id == bot_id {
+        // Even skipped messages count toward bot presence and turn limits.
+        if msg.author.id == bot_id || self.skips_file_message(&msg) {
             return;
         }
 
@@ -1478,6 +1484,8 @@ impl EventHandler for Handler {
                 let place = crate::owner_bots::Place { channel, in_home };
                 let Some(on_its_way) = &on_its_way else { return };
                 match owner_bots.take(&ctx.http, msg, on_its_way, bot_id, place).await {
+                    // The author may have added a file while finishing the message.
+                    Some((msg, _)) if self.skips_file_message(&msg) => return,
                     Some((msg, users)) => {
                         asked_by = users;
                         (msg, true)
@@ -5317,6 +5325,7 @@ done"#;
                 dir.to_path_buf(),
             ));
             Handler {
+                text_only: false,
                 dispatcher: Arc::new(crate::dispatch::Dispatcher::with_idle_timeout(
                     router.clone(),
                     10,
@@ -5364,6 +5373,32 @@ done"#;
             }
         }
 
+        fn message_with_file(caption: &str) -> Message {
+            let mut file = history_message(3, "Cleo", false, caption);
+            file.attachments = serde_json::from_value(serde_json::json!([{
+                "id": "9", "filename": "notes.txt", "size": 12, "url": "https://cdn.example.com/notes.txt",
+                "proxy_url": "https://media.example.com/notes.txt"
+            }])).unwrap();
+            file
+        }
+
+        #[tokio::test]
+        async fn text_only_skips_files_with_or_without_a_caption() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut bot = handler(dir.path());
+            let text = history_message(1, "Amy", false, "hello");
+            let file = message_with_file("");
+            let captioned = message_with_file("hello");
+            assert!(!bot.skips_file_message(&text));
+            assert!(!bot.skips_file_message(&file));
+            assert!(!bot.skips_file_message(&captioned));
+
+            bot.text_only = true;
+            assert!(!bot.skips_file_message(&text));
+            assert!(bot.skips_file_message(&file));
+            assert!(bot.skips_file_message(&captioned));
+        }
+
         #[tokio::test]
         async fn thread_history_carries_what_the_bot_listens_to() {
             use serde_json::json;
@@ -5397,11 +5432,7 @@ done"#;
             starter.kind = MessageType::ThreadStarterMessage;
             starter.referenced_message =
                 Some(Box::new(history_message(3, "Cleo", false, "earlier")));
-            let mut file = history_message(3, "Cleo", false, "other");
-            file.attachments = serde_json::from_value(json!([{
-                "id": "9", "filename": "notes.txt", "size": 12, "url": "https://cdn.example.com/notes.txt",
-                "proxy_url": "https://media.example.com/notes.txt"
-            }])).unwrap();
+            let file = message_with_file("other");
             trigger.kind = MessageType::InlineReply;
             trigger.message_reference = Some(
                 serde_json::from_value(json!({

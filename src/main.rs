@@ -75,6 +75,10 @@ async fn shutdown_signal() {
 #[command(name = "openab", version)]
 #[command(about = "Multi-platform ACP agent broker (Discord, Slack)", long_about = None)]
 struct Cli {
+    /// Skip incoming Discord messages with attachments and disable the built-in link reader.
+    #[cfg(feature = "discord")]
+    #[arg(long)]
+    text_only: bool,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -347,9 +351,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let cmd = Cli::parse()
-        .command
-        .unwrap_or(Commands::Run { config: None });
+    let cli = Cli::parse();
+    let cmd = cli.command.unwrap_or(Commands::Run { config: None });
 
     let config_arg = match cmd {
         Commands::Setup { output } => {
@@ -607,7 +610,7 @@ async fn main() -> anyhow::Result<()> {
     // fork
     #[cfg(feature = "discord")]
     let pool_inner = match &cfg.discord {
-        Some(discord) => pool_inner.with_tools(solocrew_tools::start(discord).await),
+        Some(discord) => pool_inner.with_tools(solocrew_tools::start(discord, cli.text_only).await),
         None => pool_inner,
     };
     let pool = Arc::new(pool_inner);
@@ -1756,6 +1759,7 @@ async fn main() -> anyhow::Result<()> {
             tables: cfg.markdown.tables,
         });
         let handler = discord::Handler {
+            text_only: cli.text_only,
             router,
             allow_all_channels,
             allow_all_users,
@@ -1961,6 +1965,19 @@ mod tests {
     fn cli_no_args_defaults_to_run() {
         let cli = Cli::try_parse_from(["openab"]).unwrap();
         assert!(cli.command.is_none());
+    }
+
+    #[cfg(feature = "discord")]
+    #[test]
+    fn cli_text_only_requires_an_explicit_opt_in() {
+        assert!(!Cli::try_parse_from(["openab"]).unwrap().text_only);
+        assert!(!Cli::try_parse_from(["openab", "run"]).unwrap().text_only);
+        let cli = Cli::try_parse_from(["openab", "--text-only", "run", "-c", "bot.toml"]).unwrap();
+        assert!(cli.text_only);
+        let probe = Cli::try_parse_from(["openab", "--text-only", "--version"])
+            .err()
+            .unwrap();
+        assert_eq!(probe.kind(), clap::error::ErrorKind::DisplayVersion);
     }
 
     #[test]

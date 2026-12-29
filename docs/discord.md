@@ -364,8 +364,13 @@ When enabled:
 
 ## Attachment Handling
 
-OpenAB processes Discord file attachments and converts them into content blocks
-for the agent. Supported types (checked in order):
+By default, OpenAB converts Discord file attachments into content blocks for the agent.
+To skip incoming messages that contain files, run `openab --text-only run -c config.toml`.
+OpenAB skips the whole message, including any caption, before downloading files.
+This also disables the built-in link reader for the process. Reply context, thread
+history, and outgoing files keep their existing settings.
+
+Supported types (checked in order):
 
 | Type | Detection | Agent receives |
 |------|-----------|----------------|

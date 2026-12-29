@@ -71,7 +71,10 @@ impl CapabilitySource for SoloCrewTools {
 }
 
 /// Their server, where the bot is on one. Without it the bot answers all the same.
-pub async fn start(cfg: &openab_core::config::DiscordConfig) -> Option<Tools> {
+pub async fn start(cfg: &openab_core::config::DiscordConfig, text_only: bool) -> Option<Tools> {
+    if text_only {
+        return None;
+    }
     let tools = SoloCrewTools::new(discord::build_http(cfg), cfg.base_url.as_deref()?);
     let tokens = SessionTokens::new();
     match openab_mcp::mcp::tools::serve(Arc::new(tools), tokens.clone()).await {
@@ -112,9 +115,11 @@ mod tests {
     #[tokio::test]
     async fn each_conversation_reads_for_the_channel_its_key_is_for_whatever_it_says() {
         let on = |site: Option<&str>| serde_json::from_value(json!({"bot_token": "fake-test-token", "base_url": site})).unwrap();
-        assert!(start(&on(None)).await.is_none(), "not on Discord");
+        assert!(start(&on(None), false).await.is_none(), "not on Discord");
         let site = site().await;
-        let tools = start(&on(Some(&site))).await.unwrap();
+        let cfg = on(Some(&site));
+        assert!(start(&cfg, true).await.is_none());
+        let tools = start(&cfg, false).await.unwrap();
         let (here, there) = (tools.keys.mint("7"), tools.keys.mint("8"));
         let seen = Mutex::new(Vec::new());
         let ask = async |key: &str, method: &str, params: Value| {
