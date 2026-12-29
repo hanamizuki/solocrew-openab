@@ -377,7 +377,14 @@ pub fn detect_churn_with_window(
 }
 
 struct TickLockGuard {
-    _file: File,
+    file: File,
+}
+
+impl Drop for TickLockGuard {
+    fn drop(&mut self) {
+        // A concurrent spawn can keep a duplicate open until exec, delaying unlock on close.
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 impl TickLockGuard {
@@ -395,7 +402,7 @@ impl TickLockGuard {
         loop {
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc == 0 {
-                return Ok(Some(Self { _file: file }));
+                return Ok(Some(Self { file }));
             }
             let err = std::io::Error::last_os_error();
             match err.kind() {
@@ -416,7 +423,7 @@ fn is_tick_lock_held_readonly(state_dir: &Path) -> bool {
     };
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
-        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        drop(TickLockGuard { file });
         false
     } else {
         std::io::Error::last_os_error().kind() == ErrorKind::WouldBlock
@@ -1539,6 +1546,15 @@ mod tests {
         assert!(!dir.path().join(HOOK_CHECK_LOCK_FILE).exists());
         let after = std::fs::read(breaker_state_path(dir.path())).unwrap();
         assert_eq!(before, after, "dry-run must leave state byte-identical");
+    }
+
+    #[test]
+    fn tick_releases_its_lock_while_a_duplicate_file_is_open() {
+        let dir = TempDir::new().unwrap();
+        let guard = TickLockGuard::try_acquire(dir.path()).unwrap().unwrap();
+        let _duplicate = guard.file.try_clone().unwrap();
+        drop(guard);
+        assert!(TickLockGuard::try_acquire(dir.path()).unwrap().is_some());
     }
 
     #[test]
