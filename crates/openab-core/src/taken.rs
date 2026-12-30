@@ -38,6 +38,8 @@ struct State {
 enum How {
     At,
     Done,
+    /// Called off, or OpenAB is ending: what goes on with it as it starts again may take it.
+    Dropped,
     /// The bot couldn't answer it, or was ended as it was at it.
     Not,
 }
@@ -49,11 +51,12 @@ struct Entry {
     how: How,
 }
 
-/// A message the bot took on. Dropped before it is `done`, the message may be taken on again.
+/// A message the bot took on. Dropped before it is on its way to the agent, the message may be taken on again.
 pub struct Once {
     taken: Arc<Taken>,
     message: u64,
-    is_done: bool,
+    /// What becomes of it when this is dropped.
+    leaves: How,
 }
 
 impl Taken {
@@ -85,7 +88,7 @@ impl Taken {
             state.all.pop_front();
         }
         self.keep(&state);
-        Some(Once { taken: self.clone(), message, is_done: false })
+        Some(Once { taken: self.clone(), message, leaves: How::Not })
     }
 
     pub fn has(&self, message: u64) -> bool {
@@ -167,7 +170,17 @@ impl State {
 impl Once {
     /// It was seen to: it stays taken.
     pub fn done(mut self) {
-        self.is_done = true;
+        self.leaves = How::Done;
+    }
+
+    /// From here on it stays taken, also where it is dropped, as by `/reset`: the agent may have done some of it.
+    pub fn is_on_its_way(&mut self) {
+        self.leaves = How::Dropped;
+    }
+
+    /// The bot couldn't answer it: it may be taken on again.
+    pub fn free(mut self) {
+        self.leaves = How::Not;
     }
 }
 
@@ -175,7 +188,7 @@ impl Drop for Once {
     fn drop(&mut self) {
         let mut state = self.taken.state();
         if let Some(its) = state.all.iter_mut().find(|its| its.message == self.message) {
-            its.how = if self.is_done { How::Done } else { How::Not };
+            its.how = self.leaves;
         }
         self.taken.keep(&state);
     }
@@ -215,12 +228,17 @@ mod tests {
         assert_eq!(first.lost(), None, "nothing is looked for the first time");
         first.found(100);
         first.take(101).unwrap().done();
+        let mut cut = first.take(150).unwrap();
+        cut.is_on_its_way();
+        drop(cut);
+        assert!(first.has(150), "a server sending it again doesn't bring it back");
         // Killed as it was at these, which it had as one.
         std::mem::forget([first.take_with(102, 103).unwrap(), first.take(103).unwrap()]);
 
         let again = start();
         assert_eq!(again.lost(), Some(100));
         assert!(again.take(101).is_none(), "it was done");
+        assert!(again.had(150) && again.take(150).is_some(), "it is gone on with");
         assert!(again.had(102) && again.had(103), "it isn't looked for: what was cut off is gone on with");
         assert!(!again.never_went(101) && again.had(101), "one alone is found by what was cut off");
         again.found(200);
