@@ -615,6 +615,10 @@ pub struct DiscordConfig {
     /// (`wakes`). `allowed_users` names the owner. Default: none.
     #[serde(default)]
     pub wakes: Option<std::path::PathBuf>,
+    /// fork: on a SoloCrew server, the file where the bot keeps up to where it heard all there was, to look for what was said
+    /// while it had no connection (`missed`). `allowed_users` names the owner. Default: none, and it doesn't look.
+    #[serde(default)]
+    pub missed: Option<std::path::PathBuf>,
     /// fork: the language of what the bot says by itself, such as `zh-TW`; English for any but Chinese.
     #[serde(default)]
     pub locale: String,
@@ -2110,7 +2114,7 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
         );
         // With everyone allowed, each of them would be taken for the owner.
         let has_owner = !d.allowed_users.is_empty() && d.allow_all_users != Some(true);
-        for (name, is_on) in [("talkers", d.talkers), ("wakes", d.wakes.is_some())] {
+        for (name, is_on) in [("talkers", d.talkers), ("wakes", d.wakes.is_some()), ("missed", d.missed.is_some())] {
             anyhow::ensure!(
                 !is_on || has_owner,
                 "discord.{name} requires the bot's owner in allowed_users, without allow_all_users"

@@ -946,6 +946,8 @@ pub struct Handler {
     pub owner_bots: Option<crate::owner_bots::OwnerBots>,
     /// fork: the messages it took on, which `owner_bots` goes by too.
     pub taken: Arc<crate::taken::Taken>,
+    /// fork: what was said while it had no connection, when it looks for that (`[discord] missed`).
+    pub missed: Option<crate::missed::Missed>,
     /// fork: whom the bot's owner lets talk to it, when it goes by the server's list (`[discord] talkers`).
     pub talkers: Option<crate::talkers::Talkers>,
     /// fork: whether it answers commands in Chinese (`[discord] locale`).
@@ -974,7 +976,7 @@ impl Handler {
     }
 
     /// Whether a message @mentions the bot, itself or by one of its roles.
-    fn is_mentioned(&self, msg: &Message, bot_id: UserId) -> bool {
+    pub(crate) fn is_mentioned(&self, msg: &Message, bot_id: UserId) -> bool {
         // fork: with `owner_bots` a reply to the bot's own message is one with its ping turned off too, as for a Claude Code bot.
         let answers_it = || {
             msg.kind == MessageType::InlineReply
@@ -1090,6 +1092,11 @@ impl EventHandler for Handler {
             Some(owner_bots) if msg.author.bot && msg.author.id != bot_id => Some(owner_bots.arrives(&msg)),
             _ => None,
         };
+        // fork: `None` for one that comes by the connection, before which goes what was missed in its chat.
+        let late = crate::missed::late();
+        if late.is_none() {
+            self.after_what_it_missed(&ctx, &msg).await;
+        }
 
         // Early multibot detection: cache that another bot is present.
         // Runs before self-check and bot gating so we always detect other bots. (#481)
@@ -1734,6 +1741,8 @@ impl EventHandler for Handler {
             tracing::debug!(message_id = %msg.id, "a message it took on before, ignoring");
             return;
         };
+        let late = late.unwrap_or_default();
+        let once: Vec<_> = late.once.into_iter().chain([once]).collect();
 
         // fork: from here on it is answered, which may take a while to begin: a command waits for the turn that goes on, what
         // came before is read, a thread is opened, files come. One from another bot was waited for as well.
@@ -1760,7 +1769,7 @@ impl EventHandler for Handler {
                 .answers_command(&adapter, &here, &text, starts_thread, &bot)
                 .await
             {
-                once.done();
+                once.into_iter().for_each(crate::taken::Once::done);
                 return;
             }
         }
@@ -1983,6 +1992,11 @@ impl EventHandler for Handler {
             extra_blocks.insert(0, ContentBlock::Text { text: crate::busy::GOES_ON.into() });
         }
 
+        // fork: right before its words and what is attached: that it was sent a while ago.
+        if let Some(text) = late.note {
+            extra_blocks.insert(0, ContentBlock::Text { text });
+        }
+
         // fork: right before its words and what is attached: that it may be for another bot. Not where it starts a thread,
         // which would be left empty when the agent then doesn't answer: there it is answered as any other.
         let aside = (unmentioned && route == Route::InPlace).then(|| crate::owner_bots::also_mentions(&msg, bot_id)).flatten();
@@ -2172,7 +2186,7 @@ impl EventHandler for Handler {
             buf_msg.asked_by = asked_by;
             buf_msg.opened_as = opened_as;
             buf_msg.work = work;
-            buf_msg.once = Some(once);
+            buf_msg.once = once;
             buf_msg.stopped = stopped;
             if let Err(e) = dispatcher
                 .enqueue(thread_key, thread_channel, adapter, buf_msg)
@@ -2469,6 +2483,11 @@ impl EventHandler for Handler {
 
     async fn ready(&self, ctx: Context, ready: Ready) {
         let connected = serenity::model::Timestamp::now(); // fork: what is said from now on comes by itself
+        // fork
+        let (missed_since, looking) = match &self.missed {
+            Some(missed) => (self.taken.lost(), Some(missed.connects().await)),
+            None => (None, None),
+        };
         info!(user = %ready.user.name, "discord bot connected");
         self.thread_membership.new_session().await;
 
@@ -2572,7 +2591,11 @@ impl EventHandler for Handler {
             }
         }
 
-        self.goes_on(&ctx, connected).await; // fork
+        // fork
+        crate::missed::afterwards(Default::default(), self.goes_on(&ctx, connected)).await;
+        if let Some(looking) = looking {
+            self.catches_up(&ctx, &ready.guilds, missed_since, connected.timestamp_millis().max(0) as u64, looking).await;
+        }
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
@@ -2641,7 +2664,7 @@ fn may_come(e: &serenity::Error) -> bool {
 }
 
 /// fork: what the server says, asked a few times while it can't.
-async fn asked<T, F>(ask: impl Fn() -> F) -> Result<T, Box<SerenityError>>
+pub(crate) async fn asked<T, F>(ask: impl Fn() -> F) -> Result<T, Box<SerenityError>>
 where
     F: std::future::Future<Output = serenity::Result<T>>,
 {
@@ -2684,7 +2707,7 @@ async fn find(http: &Http, place: ChannelId, id: &str) -> Result<Option<Message>
 }
 
 /// fork: with what only the gateway says of a message, which the checks of who may talk to the bot, and where, go by.
-async fn as_it_comes(http: &Http, mut msg: Message) -> Message {
+pub(crate) async fn as_it_comes(http: &Http, mut msg: Message) -> Message {
     let channel = msg.channel_id.to_channel(http).await.ok().and_then(|channel| channel.guild());
     msg.guild_id = channel.map(|its| its.guild_id);
     if let (Some(guild), false) = (msg.guild_id, msg.author.bot) {
@@ -2721,7 +2744,7 @@ fn is_reset_answer(msg: &Message, bot_id: UserId) -> bool {
 /// fork: whether the commands are typed, as a message to the bot: on a
 /// Discord-compatible server (`[discord] base_url`), which has no menus to run
 /// them from.
-fn takes_typed_commands(http: &Http) -> bool {
+pub(crate) fn takes_typed_commands(http: &Http) -> bool {
     http.proxy.is_some()
 }
 
@@ -3000,7 +3023,7 @@ impl Handler {
     /// channel (`its_own`). There a reply to someone else is for them. `by_list`: its
     /// owner lets them talk to it, but not choose its mode (`/agent`), which is what it
     /// may do without asking.
-    fn typed_text(&self, msg: &Message, bot_id: UserId, its_own: bool, by_list: bool) -> Option<String> {
+    pub(crate) fn typed_text(&self, msg: &Message, bot_id: UserId, its_own: bool, by_list: bool) -> Option<String> {
         let replied_to = msg.referenced_message.as_ref().map(|m| m.author.id);
         let for_another = msg.message_reference.is_some() && replied_to != Some(bot_id);
         let user = msg.author.id.get();
@@ -3031,6 +3054,11 @@ impl Handler {
         let _one = ONE.lock().await;
         let mut places: Vec<Vec<On>> = Vec::new();
         for on in crate::busy::left() {
+            // It stands for others the agent never got either: all of them are among what was missed.
+            if !on.is_given && self.missed.is_some() && on.message.parse().is_ok_and(|id| self.taken.never_went(id)) {
+                crate::busy::leave(&on.message);
+                continue;
+            }
             match places.iter_mut().find(|all| all[0].conversation == on.conversation) {
                 Some(all) => all.push(on),
                 None => places.push(vec![on]),
@@ -4919,7 +4947,7 @@ fn detect_thread(
 
 /// Returns `true` if the author should be denied by the user allowlist.
 /// Bot authors skip this check — they are gated by `allow_bot_messages` + `trusted_bot_ids`.
-fn is_denied_user(
+pub(crate) fn is_denied_user(
     is_bot: bool,
     allow_all_users: bool,
     allowed_users: &HashSet<u64>,
@@ -4932,7 +4960,7 @@ fn is_denied_user(
 /// itself, a thread under one, or a post in a home forum. `thread_parent_id` is
 /// set only for threads, so a channel inside a listed category doesn't count
 /// (the same rule as `detect_thread`). A thread or post can be listed itself.
-fn in_home_channel(
+pub(crate) fn in_home_channel(
     channel_id: u64,
     thread_parent_id: Option<u64>,
     home_channels: &HashSet<u64>,
@@ -5470,6 +5498,7 @@ done"#;
                 forum_guidelines: None,
                 owner_bots: None,
                 taken: Default::default(),
+                missed: None,
                 talkers: None,
                 chinese: false,
                 max_bot_turns: 1,

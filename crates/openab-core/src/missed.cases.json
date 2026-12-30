@@ -1,0 +1,79 @@
+[
+	{
+		"name": "what one person says in a row goes as one, in its order, and the chat last written in goes first",
+		"chats": [
+			{"said": [{"id": "a1", "by": "amy", "ago": 50}, {"id": "a2", "by": "amy", "ago": 40}, {"id": "b1", "by": "ben", "ago": 30}, {"id": "a3", "by": "amy", "ago": 20}]},
+			{"said": [{"id": "c1", "by": "amy", "ago": 10}]}
+		],
+		"gives": [
+			{"chat": 1, "turns": [["c1"]]},
+			{"chat": 0, "turns": [["a1", "a2"], ["b1"], ["a3"]]}
+		]
+	},
+	{
+		"name": "only what was said in the last day",
+		"chats": [
+			{"said": [{"id": "old", "by": "amy", "ago": 1441}, {"id": "new", "by": "amy", "ago": 1439}]},
+			{"said": [{"id": "gone", "by": "amy", "ago": 3000}]}
+		],
+		"gives": [{"chat": 0, "turns": [["new"]]}]
+	},
+	{
+		"name": "a bot that doesn't name this one only in the last hour, and never as one with another",
+		"chats": [
+			{"said": [
+				{"id": "old", "by": "juno", "ago": 61, "bot": true},
+				{"id": "named", "by": "juno", "ago": 61, "bot": true, "named": true},
+				{"id": "new", "by": "juno", "ago": 59, "bot": true}
+			]}
+		],
+		"gives": [{"chat": 0, "turns": [["named"], ["new"]]}]
+	},
+	{
+		"name": "a word to stop calls off what was before it",
+		"chats": [
+			{"said": [{"id": "a1", "by": "amy", "ago": 9}, {"id": "stop", "by": "amy", "ago": 8, "is": "stop"}, {"id": "a2", "by": "amy", "ago": 7}]}
+		],
+		"gives": [{"chat": 0, "turns": [["a2"]]}]
+	},
+	{
+		"name": "a command isn't run late, and parts nothing",
+		"chats": [
+			{"said": [{"id": "a1", "by": "amy", "ago": 9}, {"id": "model", "by": "amy", "ago": 8, "is": "command"}, {"id": "a2", "by": "amy", "ago": 7}]}
+		],
+		"gives": [{"chat": 0, "turns": [["a1", "a2"]], "late": ["model"]}]
+	},
+	{
+		"name": "the last 20 of a chat",
+		"chats": [{"said": [{"id": "old", "by": "ben", "ago": 90}, {"id": "a", "by": "amy", "ago": 60, "times": 20}]}],
+		"gives": [{
+			"chat": 0,
+			"turns": [["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12", "a13", "a14", "a15", "a16", "a17", "a18", "a19", "a20"]],
+			"cut": true
+		}]
+	},
+	{
+		"name": "what people said before what bots did",
+		"chats": [{"said": [{"id": "first", "by": "amy", "ago": 50}, {"id": "j", "by": "juno", "ago": 40, "bot": true, "times": 20}]}],
+		"gives": [{
+			"chat": 0,
+			"turns": [["first"], ["j2"], ["j3"], ["j4"], ["j5"], ["j6"], ["j7"], ["j8"], ["j9"], ["j10"], ["j11"], ["j12"], ["j13"], ["j14"], ["j15"], ["j16"], ["j17"], ["j18"], ["j19"], ["j20"]],
+			"cut": true
+		}]
+	},
+	{
+		"name": "50 in all, the last ones",
+		"chats": [
+			{"said": [{"id": "a", "by": "amy", "ago": 40, "times": 20}]},
+			{"said": [{"id": "b", "by": "amy", "ago": 30, "times": 20}]},
+			{"said": [{"id": "c", "by": "amy", "ago": 50, "times": 12}]},
+			{"said": [{"id": "d", "by": "amy", "ago": 60}]}
+		],
+		"gives": [
+			{"chat": 1, "turns": [["b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11", "b12", "b13", "b14", "b15", "b16", "b17", "b18", "b19", "b20"]]},
+			{"chat": 0, "turns": [["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12", "a13", "a14", "a15", "a16", "a17", "a18", "a19", "a20"]]},
+			{"chat": 2, "turns": [["c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12"]], "cut": true},
+			{"chat": 3, "turns": [], "cut": true}
+		]
+	}
+]

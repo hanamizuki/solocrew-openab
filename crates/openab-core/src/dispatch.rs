@@ -70,8 +70,9 @@ pub struct BufferedMessage {
     pub opened_as: Option<String>,
     /// fork: says that the bot is at work on it until this is dropped. `submit` puts one here where there is none.
     pub work: Option<crate::busy::Work>,
-    /// fork: keeps it from being taken on again, which it may be where this is dropped with it: it couldn't be answered.
-    pub once: Option<crate::taken::Once>,
+    /// fork: keeps it, and those it stands for, from being taken on again, which they may be where this is dropped with it:
+    /// it couldn't be answered.
+    pub once: Vec<crate::taken::Once>,
     /// fork: the agent was cut off in the middle of this. It goes on in the same conversation, and where that is gone this
     /// is said instead.
     pub stopped: Option<&'static str>,
@@ -104,7 +105,7 @@ impl BufferedMessage {
             asked_by: None,
             opened_as: None,
             work: None,
-            once: None,
+            once: Vec::new(),
             stopped: None,
         }
     }
@@ -872,9 +873,7 @@ async fn finish_turn(
         // On failure the caller still has a notice to send before it is idle.
         for msg in batch {
             msg.work = None;
-            if let Some(once) = msg.once.take() {
-                once.done();
-            }
+            msg.once.drain(..).for_each(crate::taken::Once::done);
         }
         if let Some(message_id) = crate::busy::told(&channel.channel_id) {
             let _ = adapter
@@ -2038,8 +2037,7 @@ mod tests {
             let mock = Arc::new(MockDispatchTarget::new());
             *mock.stream_err.lock().unwrap() = fails.map(String::from);
             let (tx, rx) = tokio::sync::mpsc::channel(1);
-            let msg = BufferedMessage { once: taken.take(message), ..make_msg("hi", 1) };
-            assert!(msg.once.is_some() && taken.has(message));
+            let msg = BufferedMessage { once: vec![taken.take(message).unwrap()], ..make_msg("hi", 1) };
             tx.send(msg).await.unwrap();
             drop(tx);
             let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("mock"));

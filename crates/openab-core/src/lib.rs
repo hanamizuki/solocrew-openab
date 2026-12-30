@@ -39,6 +39,8 @@ pub mod discord;
 #[cfg(feature = "discord")]
 pub mod forum_guidelines;
 #[cfg(feature = "discord")]
+pub mod missed;
+#[cfg(feature = "discord")]
 pub mod owner_bots;
 #[cfg(feature = "discord")]
 pub mod talkers;
