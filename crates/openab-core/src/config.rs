@@ -3446,6 +3446,17 @@ command = "echo"
     }
 
     #[test]
+    fn it_looks_for_what_it_missed_only_with_a_file_and_an_owner() {
+        let discord = |more: &str| {
+            let toml = format!("[discord]\nbot_token = \"t\"\n{more}\n[agent]\ncommand = \"echo\"\n");
+            parse_config(&toml, "test").map(|config| config.discord.unwrap().missed)
+        };
+        assert_eq!(discord("allowed_users = [\"7\"]").unwrap(), None);
+        assert_eq!(discord("allowed_users = [\"7\"]\nmissed = \"/state/m.json\"").unwrap(), Some("/state/m.json".into()));
+        assert!(format!("{:#}", discord("missed = \"/state/m.json\"").unwrap_err()).contains("missed requires the bot's owner"));
+    }
+
+    #[test]
     fn thread_history_messages_accepts_100_and_refuses_101() {
         let toml = r#"
 [discord]

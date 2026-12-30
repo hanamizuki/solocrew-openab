@@ -645,6 +645,24 @@ locale = "zh-TW"                        # for what it names its threads; English
 - `[pool] prompt_hard_timeout_secs` is for what people ask; one of these is ended after six hours.
 - In a forum where each post needs a tag, the agent is told those the bot can give and begins its report with one, as `[[tag:NAME]]`. Without that the post gets the first of them.
 
+### What was said while it was away
+
+A server sends a bot nothing of what was said while it had no connection, as while OpenAB is off or its machine sleeps. With this, on a server given by `base_url`, the bot reads it in the history once it is connected, and hands it to the agent:
+
+```toml
+[discord]
+allowed_users = ["YOUR_USER_ID"]                    # the owner
+missed = "/Users/you/.my-bot/openab-missed.json"    # default: none
+```
+
+- **What:** what it would have answered, by the same settings, in the channels, open threads and direct messages it can read. The first start with it only notes where it is: nothing from before counts.
+- **How much:** of the last 24 hours, and of the last hour what another bot said without a mention; the last 20 messages of a chat and 50 in all. Where that isn't all, the bot says so in the chat.
+- **In which order:** the chat last written in first, and one after the other, so that they don't fill `[pool] max_sessions`. In a chat in the order they were sent, before what comes there meanwhile, which waits ten seconds at most.
+- What one person said in a row goes to the agent as one message, a JSON object a line, but not where each message gets a thread of its own. It is told when that was, and to see first what was said and done since.
+- `/cancel` and `/reset` call off what was said before them, and `/reset` is carried out. Another command isn't, as it could undo what was done since: the bot says so.
+- None is answered twice, also when the server sends it itself, or OpenAB starts once more. What the agent was in the middle of it goes on with, as ever.
+- When the server can't be asked, OpenAB tries again four times within five minutes, and else at its next connection.
+
 ### Optional conversation tools
 
 Set `[conversation_tools]` with a server `name`, a trusted stdio `command`, and optional `args`

@@ -2592,7 +2592,7 @@ impl EventHandler for Handler {
         }
 
         // fork
-        crate::missed::afterwards(Default::default(), self.goes_on(&ctx, connected)).await;
+        crate::missed::afterwards(Default::default(), self.goes_on(&ctx, connected, missed_since.is_some())).await;
         if let Some(looking) = looking {
             self.catches_up(&ctx, &ready.guilds, missed_since, connected.timestamp_millis().max(0) as u64, looking).await;
         }
@@ -3048,7 +3048,7 @@ impl Handler {
     }
 
     /// fork: gives the agent once more, now that the bot is connected, what OpenAB was cut off from as it last ended.
-    async fn goes_on(&self, ctx: &Context, connected: serenity::model::Timestamp) {
+    async fn goes_on(&self, ctx: &Context, connected: serenity::model::Timestamp, catches_up: bool) {
         // Once for each message, however often the bot connects meanwhile.
         static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _one = ONE.lock().await;
@@ -3064,11 +3064,12 @@ impl Handler {
                 None => places.push(vec![on]),
             }
         }
-        futures_util::future::join_all(places.iter().map(|all| self.goes_on_there(ctx, all, connected))).await;
+        futures_util::future::join_all(places.iter().map(|all| self.goes_on_there(ctx, all, connected, catches_up))).await;
     }
 
-    /// The same of one conversation, with what people said there meanwhile. What was cut off twice is said to have stopped.
-    async fn goes_on_there(&self, ctx: &Context, all: &[On], connected: serenity::model::Timestamp) {
+    /// The same of one conversation, with what people said there meanwhile, unless `catches_up` finds it. What was cut off
+    /// twice is said to have stopped.
+    async fn goes_on_there(&self, ctx: &Context, all: &[On], connected: serenity::model::Timestamp, catches_up: bool) {
         let me = ctx.cache.current_user().id;
         let (Ok(place), Ok(first)) = (all[0].conversation.parse::<ChannelId>(), all[0].message.parse::<MessageId>()) else {
             return all.iter().for_each(|on| crate::busy::leave(&on.message));
@@ -3139,6 +3140,9 @@ impl Handler {
             }
             // Unless it is at work on it now: then it isn't left any more.
             crate::busy::leave(&on.message);
+        }
+        if catches_up {
+            return;
         }
         for said in since.iter().rev().filter(is_unseen).filter(|said| reset == Some(said.id) || (is_there && !is_over(said))) {
             // One it had taken on has its reaction.
