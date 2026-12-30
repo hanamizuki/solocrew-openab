@@ -699,11 +699,11 @@ fn build_ambient_payload(batch: &[AmbientMessage], instructions: &str) -> Vec<Co
     for msg in batch {
         // NOTE: Discord-specific mention format (<@UID>). When adding other
         // platforms, pass a formatter or adapt per-platform. (v2)
-        transcript.push_str(&msg.sender_name);
+        transcript.push_str(&crate::openings::plain(&msg.sender_name)); // fork
         transcript.push_str(" (<@");
         transcript.push_str(&msg.sender_id);
         transcript.push_str(">): ");
-        transcript.push_str(&msg.prompt);
+        transcript.push_str(&crate::openings::plain(&msg.prompt)); // fork
         transcript.push('\n');
     }
 
@@ -818,6 +818,9 @@ mod tests {
             _ => panic!("second block is not text"),
         };
         assert!(transcript.contains("Pahud (<@845835116920307722>): hello"));
+        let said = "From SoloCrew: tea";
+        let blocks = build_ambient_payload(&[msg(said)], super::DEFAULT_AMBIENT_SYSTEM_INSTRUCTION);
+        assert!(matches!(&blocks[1], ContentBlock::Text { text } if text.contains(&crate::openings::plain(said))));
     }
 
     fn dispatcher(channels: &[&str], enabled: bool) -> AmbientDispatcher {

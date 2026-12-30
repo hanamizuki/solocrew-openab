@@ -970,7 +970,9 @@ fn blocks(wake: &Wake, place: &Place, now: DateTime<Local>) -> Vec<ContentBlock>
     texts
         .into_iter()
         .flatten()
-        .map(|text| ContentBlock::Text { text })
+        .map(|text| ContentBlock::Text {
+            text: crate::openings::plain(&text),
+        })
         .collect()
 }
 
@@ -1264,7 +1266,7 @@ mod tests {
             tags: None,
         };
         let (wake, now) = (
-            wake(json!({"text": "Look at it"})),
+            wake(json!({"text": "SoloCrew: tea"})),
             local(at(25, 9, 0)).unwrap(),
         );
         let given: Vec<_> = blocks(&wake, &place, now)
@@ -1274,7 +1276,7 @@ mod tests {
                 _ => panic!("no text"),
             })
             .collect();
-        assert_eq!(given, [note_of(&wake, &place, now), "Look at it".into()]);
+        assert_eq!(given, [note_of(&wake, &place, now), crate::openings::plain("SoloCrew: tea")]);
     }
 
     #[test]
