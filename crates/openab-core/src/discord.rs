@@ -997,7 +997,7 @@ impl Handler {
         guild.is_some() && !works_in(&self.allowed_guilds, guild)
     }
 
-    fn skips_file_message(&self, msg: &Message) -> bool {
+    pub(crate) fn skips_file_message(&self, msg: &Message) -> bool {
         self.text_only && !msg.attachments.is_empty()
     }
 
@@ -1742,7 +1742,8 @@ impl EventHandler for Handler {
             return;
         };
         let late = late.unwrap_or_default();
-        let once: Vec<_> = late.once.into_iter().chain([once]).collect();
+        let with = late.with.iter().filter_map(|id| self.taken.take_with(*id, msg.id.get()));
+        let once: Vec<_> = with.chain([once]).collect();
 
         // fork: from here on it is answered, which may take a while to begin: a command waits for the turn that goes on, what
         // came before is read, a thread is opened, files come. One from another bot was waited for as well.
@@ -2594,7 +2595,7 @@ impl EventHandler for Handler {
         // fork
         crate::missed::afterwards(Default::default(), self.goes_on(&ctx, connected, missed_since.is_some())).await;
         if let Some(looking) = looking {
-            self.catches_up(&ctx, &ready.guilds, missed_since, connected.unix_timestamp().max(0) as u64 * 1000, looking).await;
+            self.catches_up(&ctx, &ready.guilds, missed_since.and_then(|_| self.taken.lost()), connected.unix_timestamp().max(0) as u64 * 1000, looking).await;
         }
     }
 
@@ -4170,11 +4171,11 @@ enum ExportFilter {
 }
 
 /// Discord epoch: 2015-01-01T00:00:00Z in milliseconds.
-const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+pub(crate) const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 
 /// Convert a UTC timestamp (in milliseconds since Unix epoch) to a synthetic
 /// Discord snowflake suitable for use as an `after` cursor.
-fn timestamp_ms_to_snowflake(timestamp_ms: u64) -> MessageId {
+pub(crate) fn timestamp_ms_to_snowflake(timestamp_ms: u64) -> MessageId {
     let discord_ms = timestamp_ms.saturating_sub(DISCORD_EPOCH_MS);
     // Snowflake IDs use NonZeroU64 in serenity; ensure at least 1.
     MessageId::new((discord_ms << 22).max(1))

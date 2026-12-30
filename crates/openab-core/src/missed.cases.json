@@ -200,5 +200,18 @@
 			{"chat": 2, "turns": [["c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12"]], "cut": true},
 			{"chat": 3, "turns": [], "cut": true}
 		]
+	},
+	{
+		"name": "none as one where each is answered in a thread of its own",
+		"chats": [
+			{
+				"apart": true,
+				"said": [
+					{"id": "a1", "by": "amy", "ago": 9},
+					{"id": "a2", "by": "amy", "ago": 8}
+				]
+			}
+		],
+		"gives": [{"chat": 0, "turns": [["a1"], ["a2"]]}]
 	}
 ]

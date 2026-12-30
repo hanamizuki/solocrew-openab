@@ -8,8 +8,7 @@
 //! whether it is for the bot, one chat after the other. What comes meanwhile waits for what was missed in its chat.
 
 use crate::config::HomeReply;
-use crate::discord::{as_it_comes, asked, in_home_channel, is_denied_user, takes_typed_commands, works_in, Handler};
-use crate::taken::Once;
+use crate::discord::{as_it_comes, asked, in_home_channel, is_denied_user, takes_typed_commands, timestamp_ms_to_snowflake, works_in, Handler, DISCORD_EPOCH_MS};
 use serenity::builder::GetMessages;
 use serenity::model::channel::{ChannelType, GuildChannel, Message, MessageType};
 use serenity::model::guild::UnavailableGuild;
@@ -20,7 +19,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Mutex as Queue, OwnedMutexGuard};
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 use tracing::{info, warn};
 
 const HOUR_MS: u64 = 60 * 60_000;
@@ -45,20 +44,20 @@ const TURN: Duration = Duration::from_secs(10 * 60);
 const HEARD: usize = 500;
 
 /// When a message was sent, by its ID, and the first ID of a time.
-const EPOCH_MS: u64 = 1_420_070_400_000;
 const fn sent_at(id: u64) -> u64 {
-    (id >> 22) + EPOCH_MS
+    (id >> 22) + DISCORD_EPOCH_MS
 }
-const fn id_at(ms: u64) -> u64 {
-    ms.saturating_sub(EPOCH_MS) << 22
+fn id_at(ms: u64) -> u64 {
+    timestamp_ms_to_snowflake(ms).get()
 }
 
 /// What a message is, before the agent has it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Is {
     Words,
-    /// It calls off what was said before it.
-    Stop,
+    /// They call off what was said before, and `/reset` is still to be carried out.
+    Cancel,
+    Reset,
     /// A command, which could undo by now what was done since.
     Command,
 }
@@ -88,8 +87,8 @@ pub struct Chat {
 pub struct Plan {
     /// Which of the chats.
     pub chat: usize,
-    /// The word that called off what was before it.
-    pub stop: Option<u64>,
+    /// The `/reset` that called off what was before it.
+    pub reset: Option<u64>,
     /// What goes to the agent, each as one message.
     pub turns: Vec<Vec<u64>>,
     /// The commands that aren't run.
@@ -108,8 +107,8 @@ pub fn plan(chats: &[Chat], now_ms: u64) -> Vec<Plan> {
             age < if said.is_bot && !said.is_named { NEWS_MS } else { OLDEST_MS }
         };
         let (late, mut said): (Vec<Said>, Vec<Said>) = its.said.iter().filter(is_new).partition(|said| said.is == Is::Command);
-        let at = said.iter().rposition(|said| said.is == Is::Stop);
-        let stop = at.map(|at| said.drain(..=at).next_back().map_or(0, |said| said.id));
+        let at = said.iter().rposition(|said| matches!(said.is, Is::Cancel | Is::Reset));
+        let stop = at.map(|at| said.drain(..=at).next_back()).flatten();
         // Of what bots said it isn't known yet whether any is for this one.
         let mut most: Vec<&Said> = said.iter().rev().collect();
         most.sort_by_key(|said| said.is_bot);
@@ -117,7 +116,8 @@ pub fn plan(chats: &[Chat], now_ms: u64) -> Vec<Plan> {
         let is_cut = most.len() < said.len() || (its.has_earlier && stop.is_none());
         said.retain(|said| most.contains(&said.id));
         let late = late.iter().map(|said| said.id).collect();
-        found.push((chat, said, Plan { chat, stop, late, is_cut, ..Plan::default() }));
+        let reset = stop.filter(|said| said.is == Is::Reset).map(|said| said.id);
+        found.push((chat, said, Plan { chat, reset, late, is_cut, ..Plan::default() }));
     }
     found.sort_by_key(|(_, said, _)| std::cmp::Reverse(said.last().map_or(0, |said| said.id)));
     let mut room = MOST;
@@ -147,7 +147,7 @@ pub struct Late {
     /// What the agent is told of it.
     pub note: Option<String>,
     /// Those it stands for as well.
-    pub once: Vec<Once>,
+    pub with: Vec<u64>,
 }
 
 tokio::task_local! {
@@ -168,6 +168,17 @@ pub(crate) async fn afterwards<T>(late: Late, what: impl std::future::Future<Out
 struct Going {
     turns: Queue<VecDeque<Vec<Message>>>,
     is_apart: bool,
+    /// The bot takes all that is said there.
+    its_own: bool,
+}
+
+/// What was found in a chat.
+struct Found {
+    place: ChannelId,
+    going: Arc<Going>,
+    /// Not all there is goes: these, and maybe more.
+    is_cut: bool,
+    skipped: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -272,21 +283,28 @@ impl Handler {
     /// A message came by the connection. What was missed in its chat goes before it.
     pub(crate) async fn after_what_it_missed(&self, ctx: &Context, msg: &Message) {
         let Some(missed) = &self.missed else { return };
-        missed.hears(msg.id.get());
-        let turn = timeout(HOLD, async {
-            drop(missed.looking.lock().await);
-            let going = missed.going.lock().unwrap().get(&msg.channel_id).cloned()?;
+        let (id, me) = (msg.id.get(), ctx.cache.current_user().id);
+        missed.hears(id);
+        if msg.author.id != me {
+            let until = Instant::now() + HOLD;
+            let going = timeout_at(until, async {
+                drop(missed.looking.lock().await);
+                missed.going.lock().unwrap().get(&msg.channel_id).cloned()
+            });
             // Where each has a thread of its own none waits for another.
-            if going.is_apart {
-                return None;
+            if let Some(going) = going.await.ok().flatten().filter(|going| !going.is_apart) {
+                let typed = takes_typed_commands(&ctx.http).then(|| self.typed_text(msg, me, going.its_own, false)).flatten();
+                if matches!(typed.as_deref(), Some("/cancel" | "/reset")) {
+                    // Which calls it off.
+                    if let Ok(mut turns) = timeout_at(until, going.turns.lock()).await {
+                        turns.drain(..).flatten().for_each(|msg| self.is_seen_to(msg.id.get()));
+                    }
+                } else {
+                    self.hand(ctx, &going, Some(until)).await;
+                }
             }
-            drop(going.turns.lock().await);
-            Some(going)
-        });
-        if let Ok(Some(going)) = turn.await {
-            self.hand(ctx, &going).await;
         }
-        self.taken.hears(msg.id.get());
+        self.taken.hears(id);
     }
 
     /// Looks for what the bot missed until it connected at `connected`, and hands it over. `looking`: see `Missed::connects`.
@@ -302,26 +320,18 @@ impl Handler {
         for tried in 1..=TRIES {
             match self.look(ctx, guilds, from.max(id_at(now_ms().saturating_sub(OLDEST_MS)))).await {
                 Ok(found) => {
-                    let going: Vec<_> = found.iter().map(|(place, going, _)| (*place, going.clone())).collect();
-                    *missed.going.lock().unwrap() = going.into_iter().collect();
-                    drop(looking);
-                    for (place, going, is_cut) in found {
-                        let ids: Vec<u64> = going.turns.lock().await.iter().flatten().map(|msg| msg.id.get()).collect();
-                        self.hand(ctx, &going).await;
-                        self.is_done_with(&ids).await;
-                        // It connected anew, which finds what is left.
-                        if missed.losses() != losses {
-                            return;
-                        }
-                        if is_cut {
-                            let text = if self.chinese { MAY_BE_MORE_ZH } else { MAY_BE_MORE };
-                            if let Err(e) = place.say(&ctx.http, text).await {
-                                warn!(channel_id = %place, error = %e, "couldn't say that there may be more");
-                            }
-                        }
+                    *missed.going.lock().unwrap() = found.iter().map(|its| (its.place, its.going.clone())).collect();
+                    looking.take();
+                    let is_all = self.hands_over(ctx, &found, until, losses).await;
+                    // It connected anew, which finds what is left.
+                    if missed.losses() != losses {
+                        return;
                     }
                     missed.going.lock().unwrap().clear();
-                    return self.taken.found(until);
+                    if is_all {
+                        return self.taken.found(until);
+                    }
+                    warn!(tried, "the server can't be reached to hand over what the bot missed");
                 }
                 Err(e) => warn!(error = %e, tried, "couldn't look for what the bot missed"),
             }
@@ -334,23 +344,65 @@ impl Handler {
         }
     }
 
-    /// Hands over what is still to go in a chat.
-    async fn hand(&self, ctx: &Context, going: &Going) {
-        let mut turns = going.turns.lock().await;
-        while let Some(turn) = turns.pop_front() {
+    /// One chat after the other. Whether all of it went.
+    async fn hands_over(&self, ctx: &Context, found: &[Found], until: u64, losses: u64) -> bool {
+        for its in found {
+            let ids: Vec<u64> = its.going.turns.lock().await.iter().flatten().map(|msg| msg.id.get()).collect();
+            if !self.hand(ctx, &its.going, None).await {
+                return false;
+            }
+            self.is_done_with(&ids).await;
+            if self.missed.as_ref().is_some_and(|missed| missed.losses() != losses) {
+                return false;
+            }
+            if its.is_cut {
+                let text = if self.chinese { MAY_BE_MORE_ZH } else { MAY_BE_MORE };
+                if let Err(e) = its.place.say(&ctx.http, text).await {
+                    warn!(channel_id = %its.place, error = %e, "couldn't say that there may be more");
+                    if crate::wakes::may_pass(&e) {
+                        return false;
+                    }
+                }
+            }
+            // The next look goes back that far.
+            its.skipped.iter().filter(|id| **id > until).for_each(|id| self.is_seen_to(*id));
+        }
+        true
+    }
+
+    /// Hands over what is still to go in a chat, for as long as there is time. `false` where the server is gone.
+    async fn hand(&self, ctx: &Context, going: &Going, until: Option<Instant>) -> bool {
+        let turns = match until {
+            Some(until) => timeout_at(until, going.turns.lock()).await.ok(),
+            None => Some(going.turns.lock().await),
+        };
+        let Some(mut turns) = turns else { return true };
+        while until.is_none_or(|until| Instant::now() < until) {
+            let Some(turn) = turns.pop_front() else { break };
             // The server may have brought one of them itself meanwhile.
             let those: Vec<Message> = turn.into_iter().filter(|msg| !self.taken.has(msg.id.get())).collect();
-            let Some(last) = those.last().map(|msg| msg.id.get()) else { continue };
             let ids: Vec<u64> = those.iter().map(|msg| msg.id.get()).collect();
-            let once = ids.iter().filter(|id| **id != last).filter_map(|id| self.taken.take_with(*id, last)).collect();
+            let Some((last, with)) = ids.split_last() else { continue };
             info!(channel_id = %those[0].channel_id, message_id = last, messages = ids.len(), "handing over what the bot missed");
-            let late = Late { note: Some(note(&ids, now_ms())), once };
-            let msg = as_one(&those);
-            // A message, so that this goes on where it isn't waited for any more.
-            afterwards(late, self.message(ctx.clone(), msg)).await;
-            if going.is_apart {
-                self.is_done_with(&[last]).await;
+            let late = Late { note: Some(note(&ids, now_ms())), with: with.to_vec() };
+            afterwards(late, self.message(ctx.clone(), as_one(&those))).await;
+            // It wasn't for the bot after all, or nobody could be asked whether it is.
+            if !self.taken.has(*last) && matches!(asked(|| those[0].channel_id.to_channel(&ctx.http)).await, Err(e) if crate::wakes::may_pass(&e)) {
+                self.taken.forget(&ids);
+                turns.push_front(those);
+                return false;
             }
+            if going.is_apart {
+                self.is_done_with(&[*last]).await;
+            }
+        }
+        true
+    }
+
+    /// It isn't to be found again.
+    fn is_seen_to(&self, id: u64) {
+        if let Some(once) = self.taken.take(id) {
+            once.done();
         }
     }
 
@@ -388,11 +440,15 @@ impl Handler {
     }
 
     /// What was missed since `from`: the chats in their order, with what goes and whether there is more.
-    async fn look(&self, ctx: &Context, guilds: &[UnavailableGuild], from: u64) -> Result<Vec<(ChannelId, Arc<Going>, bool)>, Box<SerenityError>> {
+    async fn look(&self, ctx: &Context, guilds: &[UnavailableGuild], from: u64) -> Result<Vec<Found>, Box<SerenityError>> {
         let me = ctx.cache.current_user().id;
         let mut places = self.places(ctx, guilds).await?;
-        places.retain(|place| place.last > from);
         let in_home = |place: &Place| place.guild.is_some() && in_home_channel(place.id.get(), place.parent, &self.home_channels);
+        let is_allowed = |place: &Place| {
+            let its = [Some(place.id.get()), place.parent];
+            place.guild.is_none() || self.allow_all_channels || its.iter().flatten().any(|id| self.allowed_channels.contains(id)) || in_home(place)
+        };
+        places.retain(|place| place.last > from && is_allowed(place));
         // First those where the bot takes all that is said.
         places.sort_by_key(|place| (!(place.guild.is_none() || in_home(place)), std::cmp::Reverse(place.last)));
         let (mut chats, mut found, mut pages) = (Vec::new(), Vec::new(), PAGES);
@@ -409,14 +465,14 @@ impl Handler {
                 }
             }
             chats.push(chat);
-            found.push((place.id, its));
+            found.push((place.id, its_own, its));
         }
         let mut order = Vec::new();
-        for Plan { chat, stop, turns, late, is_cut } in plan(&chats, now_ms()) {
-            let (place, its) = &mut found[chat];
+        for Plan { chat, reset, turns, late, is_cut } in plan(&chats, now_ms()) {
+            let (place, its_own, its) = &mut found[chat];
             let mut turns: VecDeque<Vec<Message>> = turns.iter().map(|ids| ids.iter().filter_map(|id| its.remove(id)).collect()).collect();
-            // `/reset` is still to be carried out, before the rest. With `/cancel` nothing is left to do.
-            if let Some(reset) = stop.and_then(|id| its.remove(&id)).filter(|msg| msg.content.contains("/reset")) {
+            // Still to be carried out, before the rest.
+            if let Some(reset) = reset.and_then(|id| its.remove(&id)) {
                 turns.push_front(vec![reset]);
             }
             let late: Vec<Message> = late.iter().filter_map(|id| its.remove(id)).collect();
@@ -427,22 +483,15 @@ impl Handler {
                     if !names.iter().any(|its| its == name) {
                         names.push(name.into());
                     }
-                    if let Some(once) = self.taken.take(msg.id.get()) {
-                        once.done();
-                    }
+                    self.is_seen_to(msg.id.get());
                 }
                 if let Err(e) = last.reply(&ctx.http, not_run(&names, self.chinese)).await {
                     warn!(channel_id = %last.channel_id, error = %e, "couldn't say what wasn't run");
                 }
             }
-            // What doesn't go is not to be found again by the next look, which goes back a little further.
-            for id in its.keys() {
-                if let Some(once) = self.taken.take(*id) {
-                    once.done();
-                }
-            }
             let is_apart = chats[chat].is_apart;
-            order.push((*place, Arc::new(Going { turns: Queue::new(turns), is_apart }), is_cut));
+            let going = Arc::new(Going { turns: Queue::new(turns), is_apart, its_own: *its_own });
+            order.push(Found { place: *place, going, is_cut, skipped: its.keys().copied().collect() });
         }
         Ok(order)
     }
@@ -478,7 +527,7 @@ impl Handler {
         let id = msg.id.get();
         let is_named = self.is_mentioned(&msg, me);
         let is_words = matches!(msg.kind, MessageType::Regular | MessageType::InlineReply) && msg.webhook_id.is_none();
-        if msg.author.id == me || !is_words || !(is_named || its_own) {
+        if msg.author.id == me || !is_words || !(is_named || its_own) || self.skips_file_message(&msg) {
             return None;
         }
         if msg.author.bot && self.owner_bots.is_none() || !is_named && crate::owner_bots::is_for_another(&msg, me) {
@@ -502,13 +551,15 @@ impl Handler {
         let msg = msg_with(msg, place.guild, same);
         let is_owner = !is_denied_user(false, self.allow_all_users, &self.allowed_users, its_author.get());
         let typed = takes_typed_commands(&ctx.http).then(|| self.typed_text(&msg, me, its_own, !is_owner)).flatten();
-        let is = match typed.as_deref().and_then(|text| text.split_whitespace().next()) {
-            Some("/cancel" | "/reset") if !is_apart => Is::Stop,
-            Some("/cancel" | "/reset" | "/model" | "/models" | "/agent" | "/agents") => Is::Command,
+        let is = match typed.as_deref() {
+            Some("/cancel") if !is_apart => Is::Cancel,
+            Some("/reset") if !is_apart => Is::Reset,
+            Some("/cancel" | "/reset") => Is::Command,
+            Some(text) if ["/model", "/models", "/agent", "/agents"].contains(&text.split_whitespace().next().unwrap_or_default()) => Is::Command,
             _ => Is::Words,
         };
         // What it had, or came by the connection, still calls off what was before it.
-        if is != Is::Stop && (self.taken.had(id) || self.missed.as_ref().is_some_and(|missed| missed.heard(id))) {
+        if !matches!(is, Is::Cancel | Is::Reset) && (self.taken.had(id) || self.missed.as_ref().is_some_and(|missed| missed.heard(id))) {
             return None;
         }
         Some((Said { id, by: its_author.get(), is_bot: msg.author.bot, is_named, is }, msg))
@@ -584,7 +635,7 @@ mod tests {
                         by.len() - 1
                     });
                     let is = match its.is.as_str() {
-                        "stop" => Is::Stop,
+                        "stop" => Is::Cancel,
                         "command" => Is::Command,
                         _ => Is::Words,
                     };

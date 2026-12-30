@@ -112,10 +112,17 @@ impl Taken {
         if those.len() < 2 {
             return false;
         }
-        state.all.retain(|its| its.with != with);
         state.up_to = state.up_to.min(those.iter().min().map(|first| first - 1));
-        self.keep(&state);
+        drop(state);
+        self.forget(&those);
         true
+    }
+
+    /// As if they had never been taken on.
+    pub fn forget(&self, those: &[u64]) {
+        let mut state = self.state();
+        state.all.retain(|its| !those.contains(&its.message));
+        self.keep(&state);
     }
 
     /// A message came by the connection, for the bot or not.
