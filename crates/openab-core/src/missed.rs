@@ -109,7 +109,7 @@ pub fn plan(chats: &[Chat], now_ms: u64) -> Vec<Plan> {
         };
         let (late, mut said): (Vec<Said>, Vec<Said>) = its.said.iter().filter(is_new).partition(|said| said.is == Is::Command);
         let at = said.iter().rposition(|said| said.is == Is::Stop);
-        let stop = at.map(|at| said.drain(..=at).last().map_or(0, |said| said.id));
+        let stop = at.map(|at| said.drain(..=at).next_back().map_or(0, |said| said.id));
         // Of what bots said it isn't known yet whether any is for this one.
         let mut most: Vec<&Said> = said.iter().rev().collect();
         most.sort_by_key(|said| said.is_bot);
