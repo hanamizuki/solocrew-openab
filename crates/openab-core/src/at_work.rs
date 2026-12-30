@@ -9,59 +9,130 @@ use tokio::time::Instant;
 /// The most seconds the server takes: a week.
 const MOST_SECONDS: u64 = 604_800;
 
-type RunningTool = (String, Option<&'static str>);
+struct Tool {
+    id: String,
+    doing: Option<&'static str>,
+    began: Option<Instant>,
+    ended: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Activity {
+    action: Option<Instant>,
+    output: Option<Instant>,
+    // In start order. Keep older active tools so they can still become the current one.
+    tools: Vec<Tool>,
+}
 
 /// One turn, from its start on. A clone is of the same turn: the turn loop tells one, the typing loop asks the other.
 #[derive(Clone)]
 pub struct AtWork {
     since: Instant,
-    /// The tools that are running by their IDs, the last started last, each with its `doing` when it has one.
-    running: Arc<Mutex<Vec<RunningTool>>>,
+    activity: Arc<Mutex<Activity>>,
 }
 
 impl AtWork {
     pub fn begin() -> Self {
         Self {
             since: Instant::now(),
-            running: Arc::default(),
+            activity: Arc::default(),
         }
     }
 
-    /// Takes a notification of the agent's, of which only those about a tool matter here.
+    /// Count only actual changes. No text from a chunk or tool goes into the snapshot.
     pub fn observe(&self, notification: &JsonRpcMessage) {
         let Some(update) = notification.params.as_ref().and_then(|p| p.get("update")) else {
             return;
         };
         let word = |key: &str| update.get(key).and_then(Value::as_str);
-        if !matches!(word("sessionUpdate"), Some("tool_call" | "tool_call_update")) {
-            return;
+        let mut state = self.activity.lock().unwrap();
+        let now = Instant::now();
+        let event = word("sessionUpdate");
+        match event {
+            Some("agent_message_chunk" | "agent_thought_chunk") => {
+                if update["content"]["text"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    if event == Some("agent_message_chunk") {
+                        state.output = Some(now);
+                    } else {
+                        state.action = Some(now);
+                    }
+                }
+                return;
+            }
+            Some("tool_call" | "tool_call_update") => {}
+            _ => return,
         }
         let Some(id) = word("toolCallId") else { return };
-        let mut running = self.running.lock().unwrap();
-        // Codex starts one that is done already, as it looks at an image.
-        if matches!(word("status"), Some("completed" | "failed")) {
-            running.retain(|(its, _)| its != id);
-            return;
+        let done = matches!(word("status"), Some("completed" | "failed"));
+        let kind = word("kind").and_then(|k| doing(k, update.get("rawInput")));
+        if let Some(tool) = state.tools.iter_mut().find(|t| t.id == id) {
+            // Grok can name the kind on a later update. An unchanged status is not activity.
+            if tool.ended.is_some() || (!done && (kind.is_none() || kind == tool.doing)) {
+                return;
+            }
+            tool.doing = kind.or(tool.doing);
+            tool.ended = done.then_some(now);
+        } else {
+            // Codex may send a tool that has already finished, without any start time.
+            state.tools.push(Tool {
+                id: id.to_owned(),
+                doing: kind,
+                began: (!done && event == Some("tool_call")).then_some(now),
+                ended: done.then_some(now),
+            });
         }
-        let at = running.iter().position(|(its, _)| its == id).unwrap_or_else(|| {
-            running.push((id.to_string(), None));
-            running.len() - 1
+        state.action = Some(now);
+        let mut old = state.tools.len().saturating_sub(3);
+        state.tools.retain(|tool| {
+            let keep = old == 0 || tool.ended.is_none();
+            old = old.saturating_sub(1);
+            keep
         });
-        // Grok names the kind in the first update, Codex only as the tool starts, so one without it changes nothing.
-        if let Some(kind) = word("kind") {
-            running[at].1 = doing(kind, update.get("rawInput"));
-        }
     }
 
     /// The body of the typing request.
     pub fn body(&self) -> Value {
-        // It thinks where no tool runs; where one does that can't be told, nothing is said of it.
-        let doing = self.running.lock().unwrap().last().map_or(Some("thinking"), |(_, doing)| *doing);
-        let mut at_work = json!({"state": "working", "seconds": whole_seconds(self.since.elapsed())});
+        let state = self.activity.lock().unwrap();
+        let tools = state.tools.iter().rev();
+        let doing = tools
+            .clone()
+            .find(|t| t.ended.is_none())
+            .map_or(Some("thinking"), |t| t.doing);
+        let mut at_work =
+            json!({"state": "working", "seconds": whole_seconds(self.since.elapsed())});
         if let Some(doing) = doing {
             at_work["doing"] = json!(doing);
         }
-        json!({"at_work": at_work})
+        let mut body = json!({"at_work": at_work});
+        if state.action.is_some() || state.output.is_some() {
+            let steps: Vec<_> = tools
+                .filter_map(|tool| {
+                    let mut step = json!({"doing": tool.doing?});
+                    if let Some(start) = tool.began {
+                        step["seconds"] = json!(whole_seconds(
+                            tool.ended.unwrap_or_else(Instant::now) - start
+                        ));
+                    }
+                    if tool.ended.is_none() {
+                        step["active"] = json!(true);
+                    }
+                    Some(step)
+                })
+                .take(3)
+                .collect();
+            let mut activity = json!({"steps":steps});
+            if let Some(at) = state.action {
+                activity["action"] = json!(whole_seconds(at.elapsed()));
+            }
+            if let Some(at) = state.output {
+                activity["output"] = json!(whole_seconds(at.elapsed()));
+            }
+            body["activity"] = activity;
+        }
+        body
     }
 }
 
@@ -88,7 +159,8 @@ mod tests {
     use super::*;
 
     fn tell(turn: &AtWork, update: Value) {
-        let notification = json!({"method": "session/update", "params": {"sessionId": "s", "update": update}});
+        let notification =
+            json!({"method": "session/update", "params": {"sessionId": "s", "update": update}});
         turn.observe(&serde_json::from_value(notification).unwrap());
     }
 
@@ -96,7 +168,9 @@ mod tests {
     fn said(turn: &AtWork) -> Option<String> {
         let body = turn.body();
         assert_eq!(body["at_work"]["state"], "working");
-        body["at_work"].get("doing").map(|doing| doing.as_str().unwrap().to_string())
+        body["at_work"]
+            .get("doing")
+            .map(|doing| doing.as_str().unwrap().to_string())
     }
 
     #[test]
@@ -115,7 +189,10 @@ mod tests {
             ("something new", None),
         ] {
             let turn = AtWork::begin();
-            tell(&turn, json!({"sessionUpdate": "tool_call", "toolCallId": "1", "kind": kind, "status": "in_progress"}));
+            tell(
+                &turn,
+                json!({"sessionUpdate": "tool_call", "toolCallId": "1", "kind": kind, "status": "in_progress"}),
+            );
             assert_eq!(said(&turn).as_deref(), word, "{kind}");
         }
     }
@@ -124,13 +201,25 @@ mod tests {
     #[test]
     fn a_search_of_the_web_is_told_from_one_of_files() {
         for (input, word) in [
-            (json!({"type": "webSearch", "id": "ws_1", "query": "cats", "action": {"type": "search"}}), "searching"),
-            (json!({"variant": "WebSearch", "query": "cats", "allowed_domains": null}), "searching"),
+            (
+                json!({"type": "webSearch", "id": "ws_1", "query": "cats", "action": {"type": "search"}}),
+                "searching",
+            ),
+            (
+                json!({"variant": "WebSearch", "query": "cats", "allowed_domains": null}),
+                "searching",
+            ),
             (json!({"query": "cats"}), "searching"),
-            (json!({"variant": "Grep", "pattern": "cats", "path": "/a", "glob": null}), "reading"),
+            (
+                json!({"variant": "Grep", "pattern": "cats", "path": "/a", "glob": null}),
+                "reading",
+            ),
         ] {
             let turn = AtWork::begin();
-            tell(&turn, json!({"sessionUpdate": "tool_call", "toolCallId": "1", "kind": "search", "rawInput": input}));
+            tell(
+                &turn,
+                json!({"sessionUpdate": "tool_call", "toolCallId": "1", "kind": "search", "rawInput": input}),
+            );
             assert_eq!(said(&turn).as_deref(), Some(word), "{input}");
         }
     }
@@ -140,21 +229,121 @@ mod tests {
         let turn = AtWork::begin();
         assert_eq!(said(&turn).as_deref(), Some("thinking"));
         // As Grok does: the kind comes after the start, and then updates without one.
-        tell(&turn, json!({"sessionUpdate": "tool_call", "toolCallId": "1", "title": "run_terminal_command"}));
+        tell(
+            &turn,
+            json!({"sessionUpdate": "tool_call", "toolCallId": "1", "title": "run_terminal_command"}),
+        );
         assert_eq!(said(&turn), None);
-        tell(&turn, json!({"sessionUpdate": "tool_call_update", "toolCallId": "1", "kind": "execute", "title": "Execute"}));
-        tell(&turn, json!({"sessionUpdate": "tool_call_update", "toolCallId": "1", "status": "in_progress"}));
+        tell(
+            &turn,
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "1", "kind": "execute", "title": "Execute"}),
+        );
+        tell(
+            &turn,
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "1", "status": "in_progress"}),
+        );
         assert_eq!(said(&turn).as_deref(), Some("running"));
-        tell(&turn, json!({"sessionUpdate": "tool_call", "toolCallId": "2", "kind": "read", "status": "in_progress"}));
+        tell(
+            &turn,
+            json!({"sessionUpdate": "tool_call", "toolCallId": "2", "kind": "read", "status": "in_progress"}),
+        );
         assert_eq!(said(&turn).as_deref(), Some("reading"));
-        tell(&turn, json!({"sessionUpdate": "tool_call_update", "toolCallId": "2", "status": "failed"}));
+        tell(
+            &turn,
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "2", "status": "failed"}),
+        );
         assert_eq!(said(&turn).as_deref(), Some("running"));
         // One that is done as it starts, and words, change nothing.
-        tell(&turn, json!({"sessionUpdate": "tool_call", "toolCallId": "3", "kind": "read", "status": "completed"}));
-        tell(&turn, json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}}));
+        tell(
+            &turn,
+            json!({"sessionUpdate": "tool_call", "toolCallId": "3", "kind": "read", "status": "completed"}),
+        );
+        tell(
+            &turn,
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}}),
+        );
         assert_eq!(said(&turn).as_deref(), Some("running"));
-        tell(&turn, json!({"sessionUpdate": "tool_call_update", "toolCallId": "1", "status": "completed"}));
+        tell(
+            &turn,
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "1", "status": "completed"}),
+        );
         assert_eq!(said(&turn).as_deref(), Some("thinking"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activity_tracks_real_changes_without_filling_in_unknown_time() {
+        let turn = AtWork::begin();
+        let wait = |secs| tokio::time::advance(Duration::from_secs(secs));
+        wait(720).await;
+        assert!(turn.body().get("activity").is_none());
+        tell(
+            &turn,
+            json!({"sessionUpdate":"tool_call","toolCallId":"a","title":"menu.txt"}),
+        );
+        wait(5).await;
+        let changed = json!({"sessionUpdate":"tool_call_update","toolCallId":"a","kind":"execute","status":"in_progress"});
+        tell(&turn, changed.clone());
+        wait(6).await;
+        tell(&turn, changed);
+        assert_eq!(
+            turn.body()["activity"],
+            json!({"action":6,"steps":[{"doing":"running","active":true,"seconds":11}]})
+        );
+        tell(
+            &turn,
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed"}),
+        );
+        wait(8).await;
+        tell(
+            &turn,
+            json!({"sessionUpdate":"agent_message_chunk","content":{"text":""}}),
+        );
+        assert_eq!(
+            turn.body()["activity"],
+            json!({"action":8,"steps":[{"doing":"running","seconds":11}]})
+        );
+        tell(
+            &turn,
+            json!({"sessionUpdate":"agent_message_chunk","content":{"text":"menu"}}),
+        );
+        wait(12).await;
+        tell(
+            &turn,
+            json!({"sessionUpdate":"agent_thought_chunk","content":{"text":"menu"}}),
+        );
+        let body = turn.body();
+        assert_eq!(body["activity"]["output"], 12);
+        assert_eq!(body["activity"]["action"], 0);
+        assert!(!body.to_string().contains("menu"));
+        assert!(AtWork::begin().body().get("activity").is_none());
+    }
+
+    #[test]
+    fn bounds_completed_steps_and_does_not_guess_when_a_finished_tool_began() {
+        let turn = AtWork::begin();
+        for (id, kind) in ["execute", "read", "edit", "fetch"].into_iter().enumerate() {
+            tell(
+                &turn,
+                json!({"sessionUpdate":"tool_call","toolCallId":id.to_string(),"kind":kind,"status":"completed"}),
+            );
+        }
+        assert_eq!(
+            turn.body()["activity"]["steps"],
+            json!([{"doing":"searching"},{"doing":"editing"},{"doing":"reading"}])
+        );
+    }
+
+    #[test]
+    fn a_first_update_has_no_known_start() {
+        let turn = AtWork::begin();
+        tell(
+            &turn,
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"late","kind":"read","status":"in_progress"}),
+        );
+        assert_eq!(
+            turn.body()["activity"]["steps"],
+            json!([{"doing":"reading","active":true}])
+        );
     }
 
     #[test]
@@ -167,9 +356,16 @@ mod tests {
     #[test]
     fn nothing_of_what_it_does_is_in_it() {
         let turn = AtWork::begin();
-        tell(&turn, json!({"sessionUpdate": "tool_call", "toolCallId": "secret-id", "kind": "execute", "title": "cat /secret",
-            "rawInput": {"command": "cat /secret"}, "locations": [{"path": "/secret"}]}));
+        tell(
+            &turn,
+            json!({"sessionUpdate": "tool_call", "toolCallId": "secret-id", "kind": "execute", "title": "cat /secret",
+            "rawInput": {"command": "cat /secret"}, "locations": [{"path": "/secret"}]}),
+        );
         let body = turn.body();
-        assert_eq!(body, json!({"at_work": {"state": "working", "doing": "running", "seconds": 0}}));
+        assert_eq!(
+            body,
+            json!({"at_work": {"state": "working", "doing": "running", "seconds": 0},
+            "activity": {"action":0,"steps":[{"doing":"running","seconds":0,"active":true}]}})
+        );
     }
 }
