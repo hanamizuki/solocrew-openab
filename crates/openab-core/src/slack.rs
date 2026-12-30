@@ -1745,6 +1745,8 @@ async fn handle_message(
         timestamp: Some(crate::timestamp::slack_ts_to_iso8601(&ts)),
         message_id: Some(ts.clone()),
         receiver_id: bot_id.map(|id| id.to_string()),
+        from_owner: None,
+        private: None,
     };
 
     let trigger_msg = MessageRef {

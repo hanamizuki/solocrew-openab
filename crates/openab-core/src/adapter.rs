@@ -1,7 +1,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::Serialize;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tracing::{error, warn};
 
 use crate::acp::{
@@ -16,6 +16,10 @@ use crate::format;
 use crate::markdown::{self, TableMode};
 use crate::outbound_images::{self, OutboundImage};
 use crate::reactions::StatusReactionController;
+
+/// fork: the start of a tag like the one a message's header is in, opening or closing.
+static SENDER_TAG: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)<(\s*/?\s*sender_context)").unwrap());
 
 // --- Output directive parsing ---
 
@@ -386,6 +390,12 @@ pub struct SenderContext {
     /// Enables agents to identify themselves when multiple agents share the same backend.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receiver_id: Option<String>,
+    /// fork: whether the bot's owner sent it, where others may talk to the bot too (`[discord] talkers`); left out elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_owner: Option<bool>,
+    /// fork: whether only some of the guild read the chat it is in, there too. True where that can't be told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private: Option<bool>,
 }
 
 /// fork: the mention that what goes wrong begins with when one of the owner's other bots asked, as it hears only what
@@ -772,12 +782,16 @@ impl AdapterRouter {
             .partition(|b| matches!(b, ContentBlock::Text { .. }));
         let mut blocks = Vec::with_capacity(2 + texts.len() + others.len());
         blocks.push(ContentBlock::Text { text: header });
-        blocks.extend(texts);
-        if !prompt.is_empty() {
-            blocks.push(ContentBlock::Text {
-                text: prompt.to_string(),
-            });
-        }
+        // fork: the agent goes by the header for whose word this is, so nothing that was written or attached passes for one.
+        let said = texts.into_iter().chain(
+            (!prompt.is_empty()).then(|| ContentBlock::Text { text: prompt.to_string() }),
+        );
+        blocks.extend(said.map(|block| match block {
+            ContentBlock::Text { text } => ContentBlock::Text {
+                text: SENDER_TAG.replace_all(&text, "&lt;$1").into_owned(),
+            },
+            other => other,
+        }));
         blocks.extend(others);
         blocks
     }
