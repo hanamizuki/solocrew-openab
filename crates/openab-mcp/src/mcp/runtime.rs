@@ -2188,7 +2188,7 @@ fn stdio_child_env(explicit: &HashMap<String, String>) -> HashMap<String, String
     env
 }
 
-fn baseline_child_env() -> HashMap<String, String> {
+pub(super) fn baseline_child_env() -> HashMap<String, String> {
     let mut env = HashMap::new();
     for key in baseline_env_keys() {
         if let Ok(val) = std::env::var(key) {

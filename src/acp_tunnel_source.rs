@@ -638,6 +638,7 @@ mod tests {
 
     fn ctx() -> SessionCtx {
         SessionCtx {
+            session_id: "test".into(),
             channel_id: "acp_x".into(),
         }
     }

@@ -206,11 +206,6 @@ pub trait DispatchTarget: Send + Sync + 'static {
         false
     }
 
-    /// fork: whether its agent has OpenAB's own tools, which is known once a session has begun.
-    fn has_tools(&self) -> bool {
-        true
-    }
-
     /// One isolated arrival. Never fall through to ordinary prompt handling.
     /// Implementations must serialize with ordinary turns on the session key.
     async fn dispatch_task(
@@ -268,10 +263,6 @@ impl DispatchTarget for AdapterRouter {
     async fn is_reset(&self, session_key: &str) -> bool {
         let is_reset = self.pool().with_connection(session_key, |conn| Box::pin(async move { Ok(conn.session_reset) }));
         is_reset.await.unwrap_or(false)
-    }
-
-    fn has_tools(&self) -> bool {
-        self.pool().has_tools()
     }
 
     async fn dispatch_task(
@@ -829,16 +820,6 @@ async fn consumer_loop(
     }
 }
 
-/// fork: what a message comes with, without the last field, how to read a link in it: this agent has no tool for that. In a
-/// value a quote has a `\` before it.
-fn without_tools(mut sender_json: String) -> String {
-    if let Some(at) = sender_json.rfind(r#","solocrew_link":""#) {
-        sender_json.truncate(at);
-        sender_json.push('}');
-    }
-    sender_json
-}
-
 fn posting_for(
     adapter: &Arc<dyn ChatAdapter>,
     messages: &[BufferedMessage],
@@ -871,11 +852,6 @@ async fn prepare_turn(
         }
     }
 
-    if !target.has_tools() {
-        for msg in batch.iter_mut() {
-            msg.sender_json = without_tools(std::mem::take(&mut msg.sender_json));
-        }
-    }
     for work in batch.iter().filter_map(|msg| msg.work.as_ref()) {
         work.is_given();
     }
@@ -1227,13 +1203,6 @@ mod tests {
     mod task_transaction;
 
     use super::*;
-
-    #[test]
-    fn an_agent_without_our_tools_hears_nothing_of_them() {
-        let from = |rest: &str| format!(r#"{{"sender_name":"a, \"solocrew_link\":\"b\""{rest}}}"#);
-        assert_eq!(super::without_tools(from(r#","solocrew_link":"To read a link like l, call it.""#)), from(""));
-        assert_eq!(super::without_tools(from("")), from(""));
-    }
 
     #[test]
     fn estimate_tokens_empty() {

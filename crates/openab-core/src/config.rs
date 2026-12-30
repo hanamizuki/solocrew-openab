@@ -232,8 +232,20 @@ fn default_filestore_max_file_size_mb() -> u64 {
     250
 }
 
+/// A local stdio service for the broker's conversations, separate from the host-wide MCP facade.
+#[derive(Debug, Deserialize)]
+pub struct ConversationTools {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub inherit_env: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Config {
+    pub conversation_tools: Option<ConversationTools>,
     pub discord: Option<DiscordConfig>,
     pub slack: Option<SlackConfig>,
     pub gateway: Option<GatewayConfig>,

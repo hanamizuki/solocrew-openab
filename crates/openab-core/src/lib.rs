@@ -27,8 +27,6 @@ pub mod reactions;
 pub mod remind;
 pub mod secrets;
 pub mod setup;
-#[cfg(feature = "discord")]
-pub mod solocrew_links;
 pub mod stt;
 pub(crate) mod thread_title;
 pub mod timestamp;
