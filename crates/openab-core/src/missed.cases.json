@@ -206,10 +206,7 @@
 		"chats": [
 			{
 				"apart": true,
-				"said": [
-					{"id": "a1", "by": "amy", "ago": 9},
-					{"id": "a2", "by": "amy", "ago": 8}
-				]
+				"said": [{"id": "a1", "by": "amy", "ago": 9}, {"id": "a2", "by": "amy", "ago": 8}]
 			}
 		],
 		"gives": [{"chat": 0, "turns": [["a1"], ["a2"]]}]
