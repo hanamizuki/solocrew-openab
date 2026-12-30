@@ -13,10 +13,11 @@ const KEPT: usize = 500;
 #[derive(Default)]
 pub struct Taken(Mutex<VecDeque<u64>>);
 
-/// A message the bot took on. Dropped before it is `done`, the message may be taken on again.
+/// A message the bot took on. Dropped before it is on its way to the agent, the message may be taken on again.
 pub struct Once {
     taken: Arc<Taken>,
     message: u64,
+    stays: bool,
 }
 
 impl Taken {
@@ -30,7 +31,7 @@ impl Taken {
         if all.len() > KEPT {
             all.pop_front();
         }
-        Some(Once { taken: self.clone(), message })
+        Some(Once { taken: self.clone(), message, stays: false })
     }
 
     pub fn has(&self, message: u64) -> bool {
@@ -45,13 +46,25 @@ impl Taken {
 impl Once {
     /// It was seen to: it stays taken.
     pub fn done(mut self) {
-        self.message = 0;
+        self.stays = true;
+    }
+
+    /// From here on it stays taken, also where it is dropped, as by `/reset`: the agent may have done some of it.
+    pub fn is_on_its_way(&mut self) {
+        self.stays = true;
+    }
+
+    /// The bot couldn't answer it: it may be taken on again.
+    pub fn free(mut self) {
+        self.stays = false;
     }
 }
 
 impl Drop for Once {
     fn drop(&mut self) {
-        self.taken.all().retain(|its| *its != self.message);
+        if !self.stays {
+            self.taken.all().retain(|its| *its != self.message);
+        }
     }
 }
 
