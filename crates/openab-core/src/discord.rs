@@ -3110,7 +3110,7 @@ impl Handler {
         let mut is_there = false;
         for on in all {
             // As old as what a bot is still told of that was said while it was off.
-            let is_old = connected.unix_timestamp() - on.since as i64 > 24 * 3600;
+            let is_old = connected.unix_timestamp() - on.since as i64 > (crate::missed::OLDEST_MS / 1000) as i64;
             let found = if is_old { Ok(None) } else { find(&ctx.http, place, &on.message).await };
             is_there |= matches!(&found, Ok(Some(msg)) if on.is_given || msg.channel_id != place);
             match found {

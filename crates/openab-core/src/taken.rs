@@ -7,7 +7,7 @@
 //!
 //! With a file (`[discord] missed`) this outlasts OpenAB, and so does up to where the bot heard all there was.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -30,6 +30,8 @@ struct State {
     up_to: Option<u64>,
     /// The next one for that, and since when.
     next: Option<(u64, Instant)>,
+    /// The same of single chats, further than that.
+    read: HashMap<u64, u64>,
     /// Nothing was missed that isn't found yet: else `up_to` stays.
     is_known: bool,
 }
@@ -55,16 +57,16 @@ struct Entry {
 pub struct Once {
     taken: Arc<Taken>,
     message: u64,
-    /// What becomes of it when this is dropped.
-    leaves: How,
+    /// What becomes of it when this is dropped: `None` is as if it had never been taken on.
+    leaves: Option<How>,
 }
 
 impl Taken {
     pub fn kept_in(file: PathBuf) -> Self {
         let mut state = State::default();
         let text = std::fs::read_to_string(&file).unwrap_or_default();
-        if let Ok((up_to, all)) = serde_json::from_str::<(u64, Vec<(u64, u64, bool)>)>(&text) {
-            state.up_to = Some(up_to);
+        if let Ok((up_to, read, all)) = serde_json::from_str::<(u64, HashMap<u64, u64>, Vec<(u64, u64, bool)>)>(&text) {
+            (state.up_to, state.read) = (Some(up_to), read);
             let entry = |(message, with, is_done)| Entry { message, with, how: if is_done { How::Done } else { How::Not } };
             state.all = all.into_iter().map(entry).collect();
         }
@@ -88,7 +90,7 @@ impl Taken {
             state.all.pop_front();
         }
         self.keep(&state);
-        Some(Once { taken: self.clone(), message, leaves: How::Not })
+        Some(Once { taken: self.clone(), message, leaves: None })
     }
 
     pub fn has(&self, message: u64) -> bool {
@@ -112,17 +114,12 @@ impl Taken {
         if those.len() < 2 {
             return false;
         }
-        state.up_to = state.up_to.min(those.iter().min().map(|first| first - 1));
-        drop(state);
-        self.forget(&those);
-        true
-    }
-
-    /// As if they had never been taken on.
-    pub fn forget(&self, those: &[u64]) {
-        let mut state = self.state();
+        let first = those.iter().min().copied().unwrap_or_default();
+        state.up_to = state.up_to.min(Some(first - 1));
+        state.read.retain(|_, up_to| *up_to < first);
         state.all.retain(|its| !those.contains(&its.message));
         self.keep(&state);
+        true
     }
 
     /// A message came by the connection, for the bot or not.
@@ -149,7 +146,20 @@ impl Taken {
     pub fn found(&self, up_to: u64) {
         let mut state = self.state();
         (state.is_known, state.up_to) = (true, state.up_to.max(Some(up_to)));
+        let from = state.up_to.unwrap_or_default();
+        state.read.retain(|_, its| *its > from);
         self.keep(&state);
+    }
+
+    /// All there was in a chat up to that one was handed over, or is said to be too much.
+    pub fn is_read(&self, chat: u64, up_to: u64) {
+        let mut state = self.state();
+        state.read.insert(chat, up_to);
+        self.keep(&state);
+    }
+
+    pub fn read_up_to(&self, chat: u64) -> Option<u64> {
+        self.state().read.get(&chat).copied()
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -161,7 +171,7 @@ impl Taken {
         let (Some(file), Some(up_to)) = (&self.file, state.up_to) else { return };
         let all: Vec<_> = state.all.iter().map(|its| (its.message, its.with, its.how == How::Done)).collect();
         let next = file.with_extension("next");
-        let text = serde_json::to_string(&(up_to, all)).unwrap_or_default();
+        let text = serde_json::to_string(&(up_to, &state.read, all)).unwrap_or_default();
         if let Err(e) = std::fs::write(&next, text).and_then(|()| std::fs::rename(&next, file)) {
             tracing::warn!(file = %file.display(), error = %e, "couldn't keep which messages the bot took on");
         }
@@ -177,25 +187,26 @@ impl State {
 impl Once {
     /// It was seen to: it stays taken.
     pub fn done(mut self) {
-        self.leaves = How::Done;
+        self.leaves = Some(How::Done);
     }
 
     /// From here on it stays taken, also where it is dropped, as by `/reset`: the agent may have done some of it.
     pub fn is_on_its_way(&mut self) {
-        self.leaves = How::Dropped;
+        self.leaves = Some(How::Dropped);
     }
 
     /// The bot couldn't answer it: it may be taken on again.
     pub fn free(mut self) {
-        self.leaves = How::Not;
+        self.leaves = Some(How::Not);
     }
 }
 
 impl Drop for Once {
     fn drop(&mut self) {
         let mut state = self.taken.state();
-        if let Some(its) = state.all.iter_mut().find(|its| its.message == self.message) {
-            its.how = self.leaves;
+        match self.leaves {
+            None => state.all.retain(|its| its.message != self.message),
+            Some(how) => state.all.iter_mut().filter(|its| its.message == self.message).for_each(|its| its.how = how),
         }
         self.taken.keep(&state);
     }
@@ -214,6 +225,8 @@ mod tests {
         one.done();
         assert!(taken.take(1).is_none() && taken.has(1), "once it is done");
         drop(two);
+        assert!(!taken.had(2), "nothing was done with it");
+        taken.take(2).unwrap().free();
         assert!(!taken.has(2) && taken.had(2) && taken.take(2).is_some(), "it couldn't be answered");
     }
 
@@ -248,9 +261,11 @@ mod tests {
         assert!(again.had(150) && again.take(150).is_some(), "it is gone on with");
         assert!(again.had(102) && again.had(103), "it isn't looked for: what was cut off is gone on with");
         assert!(!again.never_went(101) && again.had(101), "one alone is found by what was cut off");
+        again.is_read(7, 300);
         again.found(200);
+        assert_eq!(start().read_up_to(7), Some(300));
         assert!(again.never_went(103) && !again.had(102) && !again.had(103));
-        assert_eq!(start().lost(), Some(101), "the agent never got them");
+        assert_eq!((start().lost(), start().read_up_to(7)), (Some(101), None), "the agent never got them");
     }
 
     #[test]
