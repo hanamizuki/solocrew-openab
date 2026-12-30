@@ -1509,6 +1509,7 @@ async fn main() -> anyhow::Result<()> {
             forum_guidelines: discord_cfg.forum_guidelines,
             tables: cfg.markdown.tables,
         });
+        let taken = Arc::<openab_core::taken::Taken>::default();
         let handler = discord::Handler {
             text_only: cli.text_only,
             router,
@@ -1538,8 +1539,9 @@ async fn main() -> anyhow::Result<()> {
             thread_history_messages: discord_cfg.thread_history_messages,
             forum_guidelines: discord_cfg.forum_guidelines.then(Default::default),
             owner_bots: discord_cfg.owner_bots.then(|| {
-                openab_core::owner_bots::OwnerBots::new(owners, others, chinese)
+                openab_core::owner_bots::OwnerBots::new(owners, others, chinese, taken.clone())
             }),
+            taken,
             talkers: discord_cfg.talkers.then(Default::default),
             chinese,
             max_bot_turns: discord_cfg.max_bot_turns,

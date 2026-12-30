@@ -70,6 +70,8 @@ pub struct BufferedMessage {
     pub opened_as: Option<String>,
     /// fork: says that the bot is at work on it until this is dropped. `submit` puts one here where there is none.
     pub work: Option<crate::busy::Work>,
+    /// fork: keeps it from being taken on again, which it may be where this is dropped with it: it couldn't be answered.
+    pub once: Option<crate::taken::Once>,
     /// fork: the agent was cut off in the middle of this. It goes on in the same conversation, and where that is gone this
     /// is said instead.
     pub stopped: Option<&'static str>,
@@ -102,6 +104,7 @@ impl BufferedMessage {
             asked_by: None,
             opened_as: None,
             work: None,
+            once: None,
             stopped: None,
         }
     }
@@ -869,6 +872,9 @@ async fn finish_turn(
         // On failure the caller still has a notice to send before it is idle.
         for msg in batch {
             msg.work = None;
+            if let Some(once) = msg.once.take() {
+                once.done();
+            }
         }
         if let Some(message_id) = crate::busy::told(&channel.channel_id) {
             let _ = adapter
@@ -2022,6 +2028,24 @@ mod tests {
         // The next turn starts over.
         let turns = run_consumer_with_messages(vec![by(Some("501")), by(Some("500"))], 1, 100).await;
         assert_eq!(turns.iter().map(|turn| turn.adapter).collect::<Vec<_>>(), ["501", "500"]);
+    }
+
+    /// fork: a server sends one again that the bot couldn't answer.
+    #[tokio::test]
+    async fn only_what_was_answered_stays_taken() {
+        let taken = Arc::new(crate::taken::Taken::default());
+        for (message, fails) in [(1, None), (2, Some("The model is gone."))] {
+            let mock = Arc::new(MockDispatchTarget::new());
+            *mock.stream_err.lock().unwrap() = fails.map(String::from);
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let msg = BufferedMessage { once: taken.take(message), ..make_msg("hi", 1) };
+            assert!(msg.once.is_some() && taken.has(message));
+            tx.send(msg).await.unwrap();
+            drop(tx);
+            let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("mock"));
+            consumer_loop("mock:T".into(), make_channel("T"), rx, mock, adapter, 1, 100, Duration::from_secs(60)).await;
+            assert_eq!(taken.has(message), fails.is_none());
+        }
     }
 
     /// fork: an ambient turn takes what anyone in the channel said, also who may not talk to the bot itself.
