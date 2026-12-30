@@ -2594,7 +2594,7 @@ impl EventHandler for Handler {
         // fork
         crate::missed::afterwards(Default::default(), self.goes_on(&ctx, connected, missed_since.is_some())).await;
         if let Some(looking) = looking {
-            self.catches_up(&ctx, &ready.guilds, missed_since, connected.timestamp_millis().max(0) as u64, looking).await;
+            self.catches_up(&ctx, &ready.guilds, missed_since, connected.unix_timestamp().max(0) as u64 * 1000, looking).await;
         }
     }
 
