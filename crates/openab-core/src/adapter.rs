@@ -968,6 +968,8 @@ impl AdapterRouter {
         let relay = self.workflow_relay;
 
         let scoped = task.is_some();
+        let answered = Arc::new(std::sync::atomic::AtomicBool::new(false)); // fork
+        let answers = answered.clone();
         self.pool
             .with_turn(thread_key, task, move |conn, terminal| {
                 Box::pin(async move {
@@ -1736,11 +1738,13 @@ impl AdapterRouter {
                     if delivery_failed {
                         Err(Undelivered.into())
                     } else {
-                        Ok(is_answered)
+                        answers.store(is_answered, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
                     }
                 })
             })
             .await
+            .map(|()| answered.load(std::sync::atomic::Ordering::SeqCst))
     }
 }
 
