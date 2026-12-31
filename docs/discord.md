@@ -241,6 +241,10 @@ When you @mention the bot in a channel, it creates a **thread** from your messag
 
 Each thread gets its own agent session. Sessions are cleaned up after `session_ttl_hours` (default: 24h).
 
+### Order
+
+What people say in one channel, thread or DM reaches the agent in the order they said it, also when several messages come at once or an earlier one has a file to fetch. Each waits ten seconds at most for the one before it. Another bot's messages go in order among themselves, and messages that each get a thread of their own don't wait for each other. When all of `[pool] max_sessions` are at work, a message in another thread or DM waits until one is done. `/reset` drops what was said before it and still waits.
+
 ### Thread history for new sessions
 
 A new session starts with only the message that triggered it, so a bot @mentioned in a thread or forum post it has no session for answers without the conversation it was pulled into. To give it that conversation:

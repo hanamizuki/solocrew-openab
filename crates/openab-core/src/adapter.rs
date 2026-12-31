@@ -822,6 +822,7 @@ impl AdapterRouter {
 
         let thread_key = ctx.thread_channel.pool_key();
 
+        let Some(place) = self.pool.places().take(&thread_key).await else { return Ok(()) }; // fork
         if let Err(e) = self.pool.get_or_create(&thread_key, None).await {
             let msg = format_user_error(&e.to_string());
             let _ = adapter
@@ -829,6 +830,9 @@ impl AdapterRouter {
                 .await;
             error!("pool error: {e}");
             return Err(e);
+        }
+        if !place.begins() {
+            return Ok(());
         }
 
         // In assistant-status mode (e.g. Slack assistant_mode), status is conveyed

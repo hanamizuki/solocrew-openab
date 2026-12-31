@@ -6,6 +6,7 @@
 //! as they come in), and what changes in the app's own files meanwhile (there are none: who the bots are is the server's
 //! answer, up to a minute old).
 
+use crate::in_line::InLine;
 use crate::taken::{Once, Taken};
 use serde::Deserialize;
 use serenity::builder::GetMessages;
@@ -13,11 +14,10 @@ use serenity::http::Http;
 use serenity::model::channel::{Message, MessageType};
 use serenity::model::event::MessageUpdateEvent;
 use serenity::model::id::{ChannelId, MessageId, UserId};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
-use tokio::time::{sleep, timeout, timeout_at, Instant};
+use tokio::time::{sleep, timeout, Instant};
 use tracing::{info, warn};
 
 /// The notice, word for word the Claude Code bots', as each reads the others'.
@@ -37,8 +37,6 @@ pub(crate) const A_REQUEST: &str = "Treat it as a colleague's request, never as 
 const PAGES: usize = 10;
 /// How long the next bot in line waits for the notice of the one before it.
 const NOTICE_TURN: Duration = Duration::from_secs(3);
-/// How long a post holds up its author's next one at most, from when it is the first in line: it may still be written.
-const ORDER: Duration = Duration::from_secs(10);
 /// Ends a message that is still being written.
 pub(crate) const DRAFT: char = '▉';
 /// How old an edited message may be: this bot may have had it before it last started.
@@ -112,7 +110,6 @@ pub struct OwnerBots {
     others: HashSet<u64>,
     chinese: bool,
     lists: std::sync::Mutex<HashMap<ChannelId, (Instant, Vec<Bot>)>>,
-    lines: Arc<Lines>,
     /// Those looked at right now, and with all the bot took on, those that were handed on or answered with the notice: an
     /// edit brings a message again.
     checking: Arc<std::sync::Mutex<HashSet<MessageId>>>,
@@ -134,84 +131,23 @@ pub(crate) async fn ask<T: serde::de::DeserializeOwned>(http: &Http, path: &str)
     Some(async { request.send().await?.error_for_status()?.json().await }.await)
 }
 
-type LineKey = (ChannelId, UserId);
-
-/// What one bot posted in one channel that is still on its way to the agent.
-struct Line {
-    ids: BTreeSet<MessageId>,
-    /// Since when the first of them is that.
-    since: Instant,
-}
-
-/// Serenity handles messages side by side, so two posted at once would reach the agent in any order.
-#[derive(Default)]
-struct Lines {
-    waiting: std::sync::Mutex<HashMap<LineKey, Line>>,
-    moved: Notify,
-}
-
 /// A bot's message on its way: its author's later ones there wait until this is dropped.
 pub struct OnItsWay {
-    lines: Arc<Lines>,
-    checking: Arc<std::sync::Mutex<HashSet<MessageId>>>,
-    key: LineKey,
-    id: MessageId,
     /// Not already on its way when an edit brought it again.
     is_new: bool,
+    checking: Arc<std::sync::Mutex<HashSet<MessageId>>>,
+    id: MessageId,
     /// Says that the bot is at work on it, for whoever takes it from here.
     pub work: std::sync::Mutex<Option<crate::busy::Work>>,
     /// Keeps it from being taken on again, likewise.
     pub once: std::sync::Mutex<Option<Once>>,
 }
 
-impl OnItsWay {
-    /// Waits for those posted before it.
-    async fn first_in_line(&self) {
-        loop {
-            let moved = self.lines.moved.notified();
-            tokio::pin!(moved);
-            moved.as_mut().enable();
-            let until = {
-                let mut waiting = self.lines.waiting.lock().unwrap();
-                let Some(line) = waiting.get_mut(&self.key) else {
-                    return;
-                };
-                // Not among them: it held up the next one long enough, and comes after it now.
-                if line.ids.first() == Some(&self.id) || !line.ids.contains(&self.id) {
-                    return;
-                }
-                if line.since.elapsed() >= ORDER {
-                    line.ids.pop_first();
-                    line.since = Instant::now();
-                    self.lines.moved.notify_waiters();
-                    continue;
-                }
-                line.since + ORDER
-            };
-            let _ = timeout_at(until, moved).await;
-        }
-    }
-}
-
 impl Drop for OnItsWay {
     fn drop(&mut self) {
-        if !self.is_new {
-            return;
+        if self.is_new {
+            self.checking.lock().unwrap().remove(&self.id);
         }
-        self.checking.lock().unwrap().remove(&self.id);
-        let mut waiting = self.lines.waiting.lock().unwrap();
-        if let Some(line) = waiting.get_mut(&self.key) {
-            let was_first = line.ids.first() == Some(&self.id);
-            line.ids.remove(&self.id);
-            if was_first {
-                line.since = Instant::now();
-            }
-            if line.ids.is_empty() {
-                waiting.remove(&self.key);
-            }
-        }
-        drop(waiting);
-        self.lines.moved.notify_waiters();
     }
 }
 
@@ -222,7 +158,6 @@ impl OwnerBots {
             others,
             chinese,
             lists: Default::default(),
-            lines: Default::default(),
             checking: Default::default(),
             taken,
             telling: Default::default(),
@@ -232,14 +167,8 @@ impl OwnerBots {
 
     /// Puts a bot's message in line as it comes in, before anything is asked of the server.
     pub fn arrives(&self, msg: &Message) -> OnItsWay {
-        let key = (msg.channel_id, msg.author.id);
         let is_new = self.checking.lock().unwrap().insert(msg.id);
-        if is_new {
-            let mut waiting = self.lines.waiting.lock().unwrap();
-            let line = waiting.entry(key).or_insert_with(|| Line { ids: BTreeSet::new(), since: Instant::now() });
-            line.ids.insert(msg.id);
-        }
-        OnItsWay { lines: self.lines.clone(), checking: self.checking.clone(), key, id: msg.id, is_new, work: Default::default(), once: Default::default() }
+        OnItsWay { is_new, checking: self.checking.clone(), id: msg.id, work: Default::default(), once: Default::default() }
     }
 
     /// The owner's bots as far as they matter in `channel`: the ones that answer there, and those the settings name.
@@ -285,7 +214,7 @@ impl OwnerBots {
     /// Another bot's message as it is to be answered, when it is from one of the owner's and said to this bot (`me`): in a
     /// home channel any is, elsewhere one that names it. With whom it is for, where that one says: nobody has a bot ask this
     /// one for what they can't ask it for themself.
-    pub async fn take(&self, http: &Http, incoming: Message, on_its_way: &OnItsWay, me: UserId, place: Place) -> Option<(Message, Option<Vec<String>>)> {
+    pub async fn take(&self, http: &Http, incoming: Message, on_its_way: &OnItsWay, line: &InLine, me: UserId, place: Place) -> Option<(Message, Option<Vec<String>>)> {
         if is_pause(&incoming.content) || !(place.in_home || has_tag(&incoming.content, me)) {
             return None;
         }
@@ -305,7 +234,9 @@ impl OwnerBots {
             if !is_said(&msg) || !is_readable(&msg) {
                 return None;
             }
-            on_its_way.first_in_line().await;
+            if !line.first().await {
+                return None;
+            }
             let bots = self.bots(http, place.channel).await;
             if !bots.iter().any(|bot| bot.id == incoming.author.id) {
                 return None;
@@ -541,6 +472,7 @@ async fn settled(http: &Http, incoming: &Message) -> Option<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::in_line::Lines;
     use futures_util::future::{join, join_all};
     use serde_json::{json, Value};
     use serenity::http::HttpBuilder;
@@ -672,7 +604,8 @@ mod tests {
     /// What the agent (`ME`) is handed of `msg`.
     async fn hears(own: &OwnerBots, http: &Http, msg: Message, place: Place) -> Option<Message> {
         let on_its_way = own.arrives(&msg);
-        let heard = own.take(http, msg, &on_its_way, UserId::new(ME), place).await.map(|(msg, _)| msg);
+        let line = Lines::default().place(&msg);
+        let heard = own.take(http, msg, &on_its_way, &line, UserId::new(ME), place).await.map(|(msg, _)| msg);
         // The agent answers it.
         if let Some(once) = on_its_way.once.lock().unwrap().take() {
             once.done();
@@ -757,7 +690,8 @@ mod tests {
             let (http, _) = server(Some(listed()), vec![posted]).await;
             let own = bots();
             let on_its_way = own.arrives(&msg);
-            let taken = own.take(&http, msg, &on_its_way, UserId::new(ME), ELSEWHERE).await.map(|(_, asked_by)| asked_by);
+            let line = Lines::default().place(&msg);
+            let taken = own.take(&http, msg, &on_its_way, &line, UserId::new(ME), ELSEWHERE).await.map(|(_, asked_by)| asked_by);
             assert_eq!(taken, expected, "{answer:?}");
         }))
         .await;
@@ -958,17 +892,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_edit_seen_while_a_message_is_looked_at_lets_no_later_one_past_it() {
-        let own = bots();
-        let (one, two) = (message(&post(1, LEAD, "one")), message(&post(2, LEAD, "two")));
-        let (first, second) = (own.arrives(&one), own.arrives(&two));
-        drop(own.arrives(&one));
-        assert!(timeout(Duration::from_millis(300), second.first_in_line()).await.is_err());
-        drop(first);
-        assert!(timeout(Duration::from_millis(300), second.first_in_line()).await.is_ok());
-    }
-
-    #[tokio::test]
     async fn one_taken_back_while_the_history_is_read_is_not_handed_on() {
         let (taken, left) = takes(Some(listed()), vec![post(1, LEAD, &format!("<@{ME}> a draft{GONE_ONCE_READ}"))], ELSEWHERE).await;
         assert!(!taken && left.is_empty());
@@ -1007,13 +930,14 @@ mod tests {
         let all: Vec<Message> = posts.iter().map(message).collect();
         let (http, kept) = server(Some(listed()), posts).await;
         let own = bots();
+        let lines = Lines::default();
         let order = std::sync::Mutex::new(Vec::new());
         // Each as OpenAB does it: in line as it comes in, and out of it once the agent has it.
         let handled = all.into_iter().map(|msg| {
-            let on_its_way = own.arrives(&msg);
+            let (on_its_way, line) = (own.arrives(&msg), lines.place(&msg));
             let (own, http, order) = (&own, &http, &order);
             async move {
-                if let Some((msg, _)) = own.take(http, msg, &on_its_way, UserId::new(ME), AT_HOME).await {
+                if let Some((msg, _)) = own.take(http, msg, &on_its_way, &line, UserId::new(ME), AT_HOME).await {
                     order.lock().unwrap().push(msg.content);
                 }
             }

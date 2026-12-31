@@ -326,7 +326,7 @@ impl Wakes {
     /// Whether one more conversation can go on. One place is left for the owner, where there is more than one.
     async fn has_room(&self) -> bool {
         let going = self.going.lock().unwrap().len();
-        let busy = going + self.pool.at_work().await;
+        let busy = going + self.pool.at_work();
         busy == 0 || busy + 1 < self.pool.max_sessions()
     }
 
@@ -346,9 +346,12 @@ impl Wakes {
                     return Ok(End::NotYet);
                 }
             };
+            let key = format!("{WAKE_KEY}{id}");
+            // It doesn't get in line: it is looked at again, and people go first.
+            let Some(_its_place) = self.pool.places().try_take(&key) else { return Ok(End::NotYet) };
             let ready = self
                 .pool
-                .get_or_create_in(&format!("{WAKE_KEY}{id}"), None, Some(&wake.channel))
+                .get_or_create_in(&key, None, Some(&wake.channel))
                 .await;
             let is_full = |e: &anyhow::Error| e.to_string().starts_with("pool exhausted");
             // Its CLI took a while to start.

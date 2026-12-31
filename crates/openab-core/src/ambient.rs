@@ -608,6 +608,7 @@ async fn ambient_consumer_loop(
             }
         }
 
+        let Some(place) = target.place(&session_key).await else { continue }; // fork
         // Ensure session exists.
         if let Err(e) = target.ensure_session(&session_key, None).await {
             warn!(
@@ -615,6 +616,9 @@ async fn ambient_consumer_loop(
                 error = %e,
                 "failed to create ambient session, discarding batch"
             );
+            continue;
+        }
+        if !place.begins() {
             continue;
         }
 
