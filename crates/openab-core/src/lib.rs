@@ -17,6 +17,7 @@ pub mod hooks;
 pub mod markdown;
 pub mod media;
 pub mod multibot_cache;
+pub mod openings; // fork
 pub mod outbound_images;
 #[cfg(feature = "pre-seed")]
 pub mod pre_seed;

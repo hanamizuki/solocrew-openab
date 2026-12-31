@@ -778,16 +778,23 @@ impl AdapterRouter {
         prompt: &str,
         extra_blocks: Vec<ContentBlock>,
     ) -> Vec<ContentBlock> {
-        let header = format!("<sender_context>\n{}\n</sender_context>", sender_json);
+        // fork: all that comes with a message goes through here, names and what was said before included.
+        let sender_json = crate::openings::plain(sender_json);
+        let header = format!("<sender_context>\n{sender_json}\n</sender_context>");
         let (texts, others): (Vec<_>, Vec<_>) = extra_blocks
             .into_iter()
             .partition(|b| matches!(b, ContentBlock::Text { .. }));
         let mut blocks = Vec::with_capacity(2 + texts.len() + others.len());
         blocks.push(ContentBlock::Text { text: header });
-        blocks.extend(texts);
+        blocks.extend(texts.into_iter().map(|block| match block {
+            ContentBlock::Text { text } => ContentBlock::Text {
+                text: crate::openings::plain(&text),
+            },
+            other => other,
+        }));
         if !prompt.is_empty() {
             blocks.push(ContentBlock::Text {
-                text: prompt.to_string(),
+                text: crate::openings::plain(prompt),
             });
         }
         blocks.extend(others);

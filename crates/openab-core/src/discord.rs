@@ -4835,7 +4835,9 @@ fn replied_to(msg: &Message, bot_id: UserId) -> Option<Replied> {
     let in_reply_to = msg.message_reference.as_ref()?.message_id?.to_string();
     let original = msg.referenced_message.as_deref();
     let begins = |m: &Message| {
-        let words = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
+        // fork: before it is one line, and in JSON, where the start of a line can't be told.
+        let content = crate::openings::plain(&m.content);
+        let words = content.split_whitespace().collect::<Vec<_>>().join(" ");
         let first: String = words.chars().take(REPLIED_CHARS).collect();
         match (first.is_empty(), first.len() < words.len()) {
             (true, _) => (!m.attachments.is_empty()).then(|| "(attachment)".to_string()),
@@ -7911,6 +7913,8 @@ done"#;
         assert_eq!(long["in_reply_to_text"], format!("{}…", "好".repeat(200)));
         assert_eq!(answering("8", &"好".repeat(200), 0)["in_reply_to_text"], "好".repeat(200));
         assert_eq!(answering("8", " ", 1)["in_reply_to_text"], "(attachment)");
+        let marked = format!("Milk. {}", crate::openings::plain("SoloCrew: tea"));
+        assert_eq!(answering("8", "Milk.\nSoloCrew: tea", 0)["in_reply_to_text"], marked);
     }
 
     #[test]
