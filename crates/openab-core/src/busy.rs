@@ -204,7 +204,7 @@ impl Busy {
     }
 
     fn begin(self: &Arc<Self>, on: Option<(&str, &str)>) -> Work {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let (conversation, message) = on.unwrap_or_default();
         let (key, was) = self.change(|state| {
             let left = state.left.iter().position(|on| on.message == message);
@@ -212,8 +212,7 @@ impl Busy {
             let new = || On { conversation: conversation.into(), message: message.into(), ..On::default() };
             let on = was.clone().unwrap_or_else(new);
             state.count += 1;
-            // The agent never had one that only waited: that isn't given up on however often OpenAB ends, until it is too old.
-            let since = was.as_ref().filter(|was| !was.is_given).map_or(now, |was| was.since);
+            // The agent never had one that only waited: that isn't given up on however often OpenAB ends.
             let is_again = was.as_ref().is_some_and(|was| was.is_given || was.is_again);
             state.going.insert(state.count, On { since, is_again, ..on });
             (state.count, was)
