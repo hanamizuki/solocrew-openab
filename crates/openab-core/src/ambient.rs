@@ -661,7 +661,7 @@ async fn ambient_consumer_loop(
             )
             .await
         {
-            Ok(()) => {
+            Ok(_) => {
                 debug!(channel_id = %crate::redact::redact_session_ids(&channel_id), "ambient flush dispatched");
             }
             Err(e) => {

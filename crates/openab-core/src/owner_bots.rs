@@ -6,13 +6,14 @@
 //! as they come in), and what changes in the app's own files meanwhile (there are none: who the bots are is the server's
 //! answer, up to a minute old).
 
+use crate::taken::{Once, Taken};
 use serde::Deserialize;
 use serenity::builder::GetMessages;
 use serenity::http::Http;
 use serenity::model::channel::{Message, MessageType};
 use serenity::model::event::MessageUpdateEvent;
 use serenity::model::id::{ChannelId, MessageId, UserId};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -40,8 +41,6 @@ const NOTICE_TURN: Duration = Duration::from_secs(3);
 const ORDER: Duration = Duration::from_secs(10);
 /// Ends a message that is still being written.
 pub(crate) const DRAFT: char = '▉';
-/// How many of the messages looked at are remembered, as an edit brings one again.
-const SEEN: usize = 500;
 /// How old an edited message may be: this bot may have had it before it last started.
 const NEWS: i64 = 60 * 60;
 
@@ -114,10 +113,10 @@ pub struct OwnerBots {
     chinese: bool,
     lists: std::sync::Mutex<HashMap<ChannelId, (Instant, Vec<Bot>)>>,
     lines: Arc<Lines>,
-    /// Those looked at right now, and the last ones that were handed on, or answered with the notice: an edit brings a
-    /// message again.
+    /// Those looked at right now, and with all the bot took on, those that were handed on or answered with the notice: an
+    /// edit brings a message again.
     checking: Arc<std::sync::Mutex<HashSet<MessageId>>>,
-    seen: std::sync::Mutex<VecDeque<MessageId>>,
+    taken: Arc<Taken>,
     /// Where this bot is about to give the notice: once is enough.
     telling: std::sync::Mutex<HashSet<ChannelId>>,
     /// Where the bots were last seen paused, for when one has posted on and on since and the notice is further back than
@@ -161,6 +160,8 @@ pub struct OnItsWay {
     is_new: bool,
     /// Says that the bot is at work on it, for whoever takes it from here.
     pub work: std::sync::Mutex<Option<crate::busy::Work>>,
+    /// Keeps it from being taken on again, likewise.
+    pub once: std::sync::Mutex<Option<Once>>,
 }
 
 impl OnItsWay {
@@ -215,7 +216,7 @@ impl Drop for OnItsWay {
 }
 
 impl OwnerBots {
-    pub fn new(owners: HashSet<u64>, others: HashSet<u64>, chinese: bool) -> Self {
+    pub fn new(owners: HashSet<u64>, others: HashSet<u64>, chinese: bool, taken: Arc<Taken>) -> Self {
         Self {
             owners,
             others,
@@ -223,7 +224,7 @@ impl OwnerBots {
             lists: Default::default(),
             lines: Default::default(),
             checking: Default::default(),
-            seen: Default::default(),
+            taken,
             telling: Default::default(),
             paused: Default::default(),
         }
@@ -238,7 +239,7 @@ impl OwnerBots {
             let line = waiting.entry(key).or_insert_with(|| Line { ids: BTreeSet::new(), since: Instant::now() });
             line.ids.insert(msg.id);
         }
-        OnItsWay { lines: self.lines.clone(), checking: self.checking.clone(), key, id: msg.id, is_new, work: Default::default() }
+        OnItsWay { lines: self.lines.clone(), checking: self.checking.clone(), key, id: msg.id, is_new, work: Default::default(), once: Default::default() }
     }
 
     /// The owner's bots as far as they matter in `channel`: the ones that answer there, and those the settings name.
@@ -288,7 +289,7 @@ impl OwnerBots {
         if is_pause(&incoming.content) || !(place.in_home || has_tag(&incoming.content, me)) {
             return None;
         }
-        if !on_its_way.is_new || self.seen.lock().unwrap().contains(&incoming.id) {
+        if !on_its_way.is_new || self.taken.has(incoming.id.get()) {
             return None;
         }
         // A stranger's bot isn't waited for.
@@ -323,14 +324,9 @@ impl OwnerBots {
             if now.content != msg.content || now.edited_timestamp != msg.edited_timestamp {
                 continue;
             }
-            {
-                let mut seen = self.seen.lock().unwrap();
-                seen.push_back(msg.id);
-                if seen.len() > SEEN {
-                    seen.pop_front();
-                }
-            }
+            let once = self.taken.take(msg.id.get())?;
             if turns >= TURNS {
+                once.done();
                 // One notice, from the first bot the eleventh turn reaches. The next in line, and one a later post reaches,
                 // waits its turn for it, then gives it itself: that bot may be off.
                 if turns != TOLD && self.telling.lock().unwrap().insert(msg.channel_id) {
@@ -347,6 +343,7 @@ impl OwnerBots {
             }
             // What only the gateway says, which the checks after this one and the sender's name go by.
             (msg.guild_id, msg.member) = (incoming.guild_id, incoming.member.clone());
+            *on_its_way.once.lock().unwrap() = Some(once);
             return Some((msg, asked_by));
         }
         None
@@ -666,7 +663,7 @@ mod tests {
 
     /// 905 is the owner's too, by the settings: the server doesn't have it answer in the channel.
     fn bots() -> OwnerBots {
-        OwnerBots::new([OWNER].into(), [905].into(), true)
+        OwnerBots::new([OWNER].into(), [905].into(), true, Default::default())
     }
 
     const AT_HOME: Place = Place { channel: HOME, in_home: true };
@@ -675,7 +672,12 @@ mod tests {
     /// What the agent (`ME`) is handed of `msg`.
     async fn hears(own: &OwnerBots, http: &Http, msg: Message, place: Place) -> Option<Message> {
         let on_its_way = own.arrives(&msg);
-        own.take(http, msg, &on_its_way, UserId::new(ME), place).await.map(|(msg, _)| msg)
+        let heard = own.take(http, msg, &on_its_way, UserId::new(ME), place).await.map(|(msg, _)| msg);
+        // The agent answers it.
+        if let Some(once) = on_its_way.once.lock().unwrap().take() {
+            once.done();
+        }
+        heard
     }
 
     /// Whether the last of these posts is handed to the agent, and what the channel holds after.

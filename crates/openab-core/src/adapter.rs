@@ -451,6 +451,18 @@ impl std::fmt::Display for GaveUp {
 
 impl std::error::Error for GaveUp {}
 
+/// fork: the agent did the work, but the chat hasn't got all of its answer.
+#[derive(Debug)]
+pub struct Undelivered;
+
+impl std::fmt::Display for Undelivered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("streaming finalization had delivery failures; user view is incomplete")
+    }
+}
+
+impl std::error::Error for Undelivered {}
+
 #[async_trait]
 pub trait ChatAdapter: Send + Sync + 'static {
     /// Platform name for logging and session key namespacing.
@@ -870,9 +882,11 @@ impl AdapterRouter {
             false,
         )
         .await
+        .map(drop)
     }
 
     /// Drive one ACP turn with the given pre-packed ContentBlocks.
+    /// fork: gives whether the agent answered: not where it failed, and the chat was told so.
     /// Called by both `handle_message` (per-message mode) and `dispatch::dispatch_batch`
     /// (batched mode).
     #[allow(clippy::too_many_arguments)]
@@ -886,7 +900,7 @@ impl AdapterRouter {
         other_bot_present: bool,
         recipient: Option<(String, String)>,
         may_go_unanswered: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.stream_turn(
             adapter,
             thread_key,
@@ -913,7 +927,7 @@ impl AdapterRouter {
         recipient: Option<(String, String)>,
         may_go_unanswered: bool,
         task: Option<crate::acp::task::Task>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let adapter = adapter.clone();
         let thread_channel = thread_channel.clone();
         let message_limit = reply_message_limit(&thread_channel.platform, adapter.message_limit());
@@ -954,6 +968,8 @@ impl AdapterRouter {
         let relay = self.workflow_relay;
 
         let scoped = task.is_some();
+        let answered = Arc::new(std::sync::atomic::AtomicBool::new(false)); // fork
+        let answers = answered.clone();
         self.pool
             .with_turn(thread_key, task, move |conn, terminal| {
                 Box::pin(async move {
@@ -1444,6 +1460,7 @@ impl AdapterRouter {
                     // Build final content
                     let final_content =
                         display_for(platform_is_acp, &tool_lines, &text_buf, false, tool_display);
+                    let is_answered = response_error.is_none() && !(final_content.is_empty() && turn_result.is_silent_failure()); // fork
                     let final_content = if final_content.is_empty() {
                         if turn_result.is_silent_failure() {
                             warn!(
@@ -1719,15 +1736,15 @@ impl AdapterRouter {
                     }
 
                     if delivery_failed {
-                        Err(anyhow::anyhow!(
-                            "streaming finalization had delivery failures; user view is incomplete"
-                        ))
+                        Err(Undelivered.into())
                     } else {
+                        answers.store(is_answered, std::sync::atomic::Ordering::SeqCst);
                         Ok(())
                     }
                 })
             })
             .await
+            .map(|()| answered.load(std::sync::atomic::Ordering::SeqCst))
     }
 }
 

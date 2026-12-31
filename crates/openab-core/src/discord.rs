@@ -944,6 +944,8 @@ pub struct Handler {
     pub forum_guidelines: Option<ForumGuidelines>,
     /// fork: the owner's other bots, when they may talk to this one (`[discord] owner_bots`).
     pub owner_bots: Option<crate::owner_bots::OwnerBots>,
+    /// fork: the messages it took on, which `owner_bots` goes by too.
+    pub taken: Arc<crate::taken::Taken>,
     /// fork: whom the bot's owner lets talk to it, when it goes by the server's list (`[discord] talkers`).
     pub talkers: Option<crate::talkers::Talkers>,
     /// fork: whether it answers commands in Chinese (`[discord] locale`).
@@ -1723,6 +1725,16 @@ impl EventHandler for Handler {
             }
         }
 
+        // fork: once. Another bot's was taken on above.
+        let once = match &on_its_way {
+            Some(its) => its.once.lock().unwrap().take(),
+            None => self.taken.take(msg.id.get()),
+        };
+        let Some(once) = once else {
+            tracing::debug!(message_id = %msg.id, "a message it took on before, ignoring");
+            return;
+        };
+
         // fork: from here on it is answered, which may take a while to begin: a command waits for the turn that goes on, what
         // came before is read, a thread is opened, files come. One from another bot was waited for as well.
         let since_it_came = on_its_way.as_ref().and_then(|its| its.work.lock().unwrap().take());
@@ -1748,6 +1760,7 @@ impl EventHandler for Handler {
                 .answers_command(&adapter, &here, &text, starts_thread, &bot)
                 .await
             {
+                once.done();
                 return;
             }
         }
@@ -2159,6 +2172,7 @@ impl EventHandler for Handler {
             buf_msg.asked_by = asked_by;
             buf_msg.opened_as = opened_as;
             buf_msg.work = work;
+            buf_msg.once = Some(once);
             buf_msg.stopped = stopped;
             if let Err(e) = dispatcher
                 .enqueue(thread_key, thread_channel, adapter, buf_msg)
@@ -5455,6 +5469,7 @@ done"#;
                 thread_history_messages: 0,
                 forum_guidelines: None,
                 owner_bots: None,
+                taken: Default::default(),
                 talkers: None,
                 chinese: false,
                 max_bot_turns: 1,
@@ -5512,6 +5527,7 @@ done"#;
                     owners,
                     HashSet::new(),
                     true,
+                    Default::default(),
                 )),
                 talkers: Some(Default::default()),
                 thread_history_messages: 50,
@@ -5997,7 +6013,7 @@ done"#;
         #[tokio::test]
         async fn a_reply_to_the_bot_mentions_it_without_a_ping() {
             let dir = tempfile::tempdir().unwrap();
-            let owner_bots = crate::owner_bots::OwnerBots::new(HashSet::from([7]), HashSet::new(), false);
+            let owner_bots = crate::owner_bots::OwnerBots::new(HashSet::from([7]), HashSet::new(), false, Default::default());
             let with = Handler { owner_bots: Some(owner_bots), ..handler(dir.path()) };
             let mentioned = |handler: &Handler, kind: u8, to: &str| {
                 let said = |id: &str, by: &str| {

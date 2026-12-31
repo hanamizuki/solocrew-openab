@@ -70,6 +70,8 @@ pub struct BufferedMessage {
     pub opened_as: Option<String>,
     /// fork: says that the bot is at work on it until this is dropped. `submit` puts one here where there is none.
     pub work: Option<crate::busy::Work>,
+    /// fork: keeps it from being taken on again, which it may be only once this is freed: it couldn't be answered.
+    pub once: Option<crate::taken::Once>,
     /// fork: the agent was cut off in the middle of this. It goes on in the same conversation, and where that is gone this
     /// is said instead.
     pub stopped: Option<&'static str>,
@@ -102,6 +104,7 @@ impl BufferedMessage {
             asked_by: None,
             opened_as: None,
             work: None,
+            once: None,
             stopped: None,
         }
     }
@@ -219,6 +222,7 @@ pub trait DispatchTarget: Send + Sync + 'static {
     }
 
     /// Drive one ACP turn with the pre-packed `content_blocks`.
+    /// fork: gives whether the agent answered: not where it failed, and the chat was told so.
     #[allow(clippy::too_many_arguments)]
     async fn stream_prompt_blocks(
         &self,
@@ -230,7 +234,7 @@ pub trait DispatchTarget: Send + Sync + 'static {
         other_bot_present: bool,
         recipient: Option<(String, String)>,
         may_go_unanswered: bool,
-    ) -> Result<()>;
+    ) -> Result<bool>;
 }
 
 #[async_trait]
@@ -322,10 +326,10 @@ impl DispatchTarget for AdapterRouter {
             std::slice::from_mut(message),
             reactions,
             config,
-            result.is_ok(),
+            &result,
         )
         .await;
-        result
+        result.map(drop)
     }
 
     async fn stream_prompt_blocks(
@@ -338,7 +342,7 @@ impl DispatchTarget for AdapterRouter {
         other_bot_present: bool,
         recipient: Option<(String, String)>,
         may_go_unanswered: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         AdapterRouter::stream_prompt_blocks(
             self,
             adapter,
@@ -505,6 +509,9 @@ impl Dispatcher {
             Some(work) => work.goes_on_in(&thread_channel.channel_id),
             None => msg.work = crate::busy::begin(Some((&thread_channel.channel_id, &msg.trigger_msg.message_id))),
         }
+        if let Some(once) = &mut msg.once {
+            once.is_on_its_way();
+        }
         let cap = self.max_buffered_messages;
         let target = Arc::clone(&self.target);
         let max_tokens = self.max_batch_tokens;
@@ -606,7 +613,8 @@ impl Dispatcher {
                     let mut map = self.per_thread.lock().unwrap();
                     Self::try_evict_locked(&mut map, &thread_key, retry_gen);
                 }
-                let failed_msg = e2.0;
+                let mut failed_msg = e2.0;
+                failed_msg.once.take().into_iter().for_each(crate::taken::Once::free);
                 let _ = adapter
                     .add_reaction(
                         &failed_msg.trigger_msg,
@@ -863,8 +871,15 @@ async fn finish_turn(
     batch: &mut [BufferedMessage],
     reactions: Arc<StatusReactionController>,
     config: &ReactionsConfig,
-    success: bool,
+    result: &Result<bool>,
 ) {
+    // fork: one the agent couldn't answer may be sent again. Whatever else becomes of it, the agent may have done it.
+    if !result.as_ref().map_or_else(|e| e.is::<crate::adapter::Undelivered>(), |is_answered| *is_answered) {
+        for once in batch.iter_mut().filter_map(|msg| msg.once.take()) {
+            once.free();
+        }
+    }
+    let success = result.is_ok();
     if success {
         // On failure the caller still has a notice to send before it is idle.
         for msg in batch {
@@ -984,6 +999,7 @@ async fn dispatch_batch(
                 .send_message(&dispatch_channel, &format!("{to}⚠️ {user_msg}"))
                 .await;
             error!("pool error in dispatch_batch: {e}");
+            batch.into_iter().filter_map(|msg| msg.once).for_each(crate::taken::Once::free);
             return;
         }
     };
@@ -1003,6 +1019,7 @@ async fn dispatch_batch(
             )
             .await;
         }
+        gone.into_iter().filter_map(|msg| msg.once).for_each(crate::taken::Once::free);
         if batch.is_empty() {
             target.discard_session(&session_key).await;
             return;
@@ -1130,7 +1147,7 @@ async fn dispatch_batch(
         &mut batch,
         reactions,
         reactions_config,
-        result.is_ok(),
+        &result,
     )
     .await;
 
@@ -1741,6 +1758,8 @@ mod tests {
         ensure_err: Mutex<Option<String>>,
         /// If set, `stream_prompt_blocks` returns this error once.
         stream_err: Mutex<Option<String>>,
+        /// The agent fails, and the chat is told so.
+        fails: std::sync::atomic::AtomicBool,
         /// fork: a turn doesn't end while a test holds this.
         held: tokio::sync::Mutex<()>,
         /// fork: how many turns the agent gives up on, without a network.
@@ -1754,6 +1773,7 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
                 ensure_err: Mutex::new(None),
                 stream_err: Mutex::new(None),
+                fails: false.into(),
                 held: Default::default(),
                 gives_up: Default::default(),
             }
@@ -1825,7 +1845,7 @@ mod tests {
             other_bot_present: bool,
             _recipient: Option<(String, String)>,
             may_go_unanswered: bool,
-        ) -> Result<()> {
+        ) -> Result<bool> {
             self.calls.lock().unwrap().push(RecordedDispatch {
                 session_key: session_key.to_string(),
                 block_count: content_blocks.len(),
@@ -1849,14 +1869,17 @@ mod tests {
             });
             let _ = self.held.lock().await;
             if let Some(msg) = self.stream_err.lock().unwrap().take() {
-                return Err(anyhow::anyhow!(msg));
+                return Err(match msg.as_str() {
+                    "undelivered" => crate::adapter::Undelivered.into(),
+                    _ => anyhow::anyhow!(msg),
+                });
             }
             let mut gives_up = self.gives_up.lock().unwrap();
             if *gives_up > 0 {
                 *gives_up -= 1;
                 return Err(crate::adapter::GaveUp("no network".into()).into());
             }
-            Ok(())
+            Ok(!self.fails.load(Ordering::Relaxed))
         }
     }
 
@@ -2022,6 +2045,45 @@ mod tests {
         // The next turn starts over.
         let turns = run_consumer_with_messages(vec![by(Some("501")), by(Some("500"))], 1, 100).await;
         assert_eq!(turns.iter().map(|turn| turn.adapter).collect::<Vec<_>>(), ["501", "500"]);
+    }
+
+    /// fork: a server sends one again that the bot couldn't answer.
+    #[tokio::test]
+    async fn what_couldnt_be_answered_may_be_sent_again() {
+        let taken = Arc::new(crate::taken::Taken::default());
+        // The answer to it, that the agent failed and the chat was told so, an error, and an answer that wasn't posted.
+        for (message, fails, error, stays) in
+            [(1, false, None, true), (2, true, None, false), (3, false, Some("The model is gone."), false), (4, false, Some("undelivered"), true)]
+        {
+            let mock = Arc::new(MockDispatchTarget::new());
+            mock.fails.store(fails, Ordering::Relaxed);
+            *mock.stream_err.lock().unwrap() = error.map(String::from);
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let mut once = taken.take(message).unwrap();
+            once.is_on_its_way();
+            tx.send(BufferedMessage { once: Some(once), ..make_msg("hi", 1) }).await.unwrap();
+            drop(tx);
+            let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("mock"));
+            consumer_loop("mock:T".into(), make_channel("T"), rx, mock, adapter, 1, 100, Duration::from_secs(60)).await;
+            assert_eq!(taken.has(message), stays, "{message}");
+        }
+    }
+
+    /// fork: `/reset` drops what the agent is at and what waits: a server sending it again doesn't bring that back.
+    #[tokio::test]
+    async fn what_was_reset_isnt_taken_on_again() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let held = mock.held.lock().await;
+        let dispatcher = Dispatcher::with_idle_timeout(mock.clone(), 10, 100, BatchGrouping::Thread, Duration::from_secs(60));
+        let taken = Arc::new(crate::taken::Taken::default());
+        for message in [1, 2] {
+            let msg = BufferedMessage { once: taken.take(message), ..make_msg("hi", 1) };
+            dispatcher.submit("mock:T".into(), make_channel("T"), Arc::new(MockChatAdapter("mock")), msg).await.unwrap();
+        }
+        dispatcher.cancel_buffered_thread("mock", "T");
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(taken.has(1) && taken.has(2));
     }
 
     /// fork: an ambient turn takes what anyone in the channel said, also who may not talk to the bot itself.
