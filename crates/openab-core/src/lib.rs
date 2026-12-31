@@ -38,6 +38,8 @@ pub mod workflow_tail;
 #[cfg(feature = "discord")]
 pub mod discord;
 #[cfg(feature = "discord")]
+pub mod in_line;
+#[cfg(feature = "discord")]
 pub mod forum_guidelines;
 #[cfg(feature = "discord")]
 pub mod missed;

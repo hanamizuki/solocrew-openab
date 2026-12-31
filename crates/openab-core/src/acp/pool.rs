@@ -1,3 +1,4 @@
+use super::places::Places;
 use crate::acp::connection::{verify_config_option_applied, AcpConnection, SessionActivity};
 use crate::acp::protocol::ConfigOption;
 use crate::config::AgentConfig;
@@ -115,6 +116,7 @@ pub struct SessionPool {
     state: RwLock<PoolState>,
     config: AgentConfig,
     max_sessions: usize,
+    places: Places,
     /// Force-evict sessions stuck in-flight longer than this threshold
     /// (`prompt_hard_timeout_secs + hung_grace_secs`, wired in main.rs).
     hung_threshold_secs: u64,
@@ -455,6 +457,7 @@ impl SessionPool {
             }),
             config,
             max_sessions,
+            places: Places::new(max_sessions),
             hung_threshold_secs,
             mapping_path,
             meta_path,
@@ -836,12 +839,14 @@ impl SessionPool {
             state.tools_keys.remove(thread_id);
         }
 
-        if state.active.len() >= self.max_sessions {
+        let mut looked = 0;
+        while state.active.len() >= self.max_sessions {
             // fork: chosen now, not before this one's CLI started: a turn may have begun in any of them since.
             let mut eviction_candidate: Option<EvictionCandidate> = None;
             let mut skipped_locked_candidates = 0usize;
             for (key, conn) in &state.active {
-                let Ok(conn) = conn.try_lock() else {
+                let conn = (!self.places.has(key)).then(|| conn.try_lock().ok()).flatten();
+                let Some(conn) = conn else {
                     skipped_locked_candidates += 1;
                     continue;
                 };
@@ -872,10 +877,16 @@ impl SessionPool {
                     "pool full but all other sessions were busy during eviction scan"
                 );
             }
-        }
-
-        if state.active.len() >= self.max_sessions {
-            return Err(anyhow!("pool exhausted ({} sessions)", self.max_sessions));
+            // fork: whoever has a place is due one. What is at one without a turn, as a menu is, is so for a moment.
+            if state.active.len() >= self.max_sessions {
+                if looked >= 100 || !self.places.has(thread_id) {
+                    return Err(anyhow!("pool exhausted ({} sessions)", self.max_sessions));
+                }
+                looked += 1;
+                drop(state);
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                state = self.state.write().await;
+            }
         }
 
         if cancel_session_id.is_empty() {
@@ -1044,13 +1055,18 @@ impl SessionPool {
     /// fork: whether a turn of the thread's session is under way.
     pub async fn is_at_work(&self, thread_id: &str) -> bool {
         let state = self.state.read().await;
-        state.activity.get(thread_id).is_some_and(|activity| activity.in_flight())
+        self.places.is_pending(thread_id) || state.activity.get(thread_id).is_some_and(|activity| activity.in_flight())
     }
 
-    /// fork: how many conversations have a turn under way, but for those of schedules' runs.
-    pub async fn at_work(&self) -> usize {
-        let state = self.state.read().await;
-        state.activity.iter().filter(|(key, activity)| !key.starts_with(WAKE_KEY) && activity.in_flight()).count()
+    /// fork: how many conversations have a turn under way or waiting, but for those of schedules' runs.
+    pub fn at_work(&self) -> usize {
+        self.places.count(|key| !key.starts_with(WAKE_KEY))
+    }
+
+    /// fork: which conversations are at work, or about to be. Whoever has one do a turn takes its place before `get_or_create`
+    /// and keeps it until the turn is over.
+    pub fn places(&self) -> &Places {
+        &self.places
     }
 
     pub fn max_sessions(&self) -> usize {
@@ -1138,13 +1154,12 @@ impl SessionPool {
     /// Recovery exception: cancellation stays available even while fenced.
     /// Uses pre-stored cancel handles to avoid locking the connection (which is held during streaming).
     pub async fn cancel_session(&self, thread_id: &str) -> Result<()> {
-        let (stdin, session_id) = {
-            let state = self.state.read().await;
-            state
-                .cancel_handles
-                .get(thread_id)
-                .cloned()
-                .ok_or_else(|| anyhow!("no session for thread {}", crate::redact::redact_session_ids(thread_id)))?
+        let was_pending = self.places.call_off(thread_id); // fork
+        let handle = self.state.read().await.cancel_handles.get(thread_id).cloned();
+        let (stdin, session_id) = match handle {
+            Some(handle) => handle,
+            None if was_pending => return Ok(()),
+            None => return Err(anyhow!("no session for thread {}", crate::redact::redact_session_ids(thread_id))),
         };
         let data = serde_json::to_string(&serde_json::json!({
             "jsonrpc": "2.0",
@@ -1315,7 +1330,8 @@ impl SessionPool {
                     activity.touch();
                 }
             }
-            if classify_idle(conn.last_active, conn.alive(), cutoff) {
+            // fork: nor one whose turn is about to begin.
+            if !self.places.has(&key) && classify_idle(conn.last_active, conn.alive(), cutoff) {
                 stale.push((key, conn_handle, conn.acp_session_id.clone()));
             }
         }
@@ -1345,6 +1361,7 @@ impl SessionPool {
         }
         for (key, expected_conn) in hung {
             if apply_hung_eviction(&mut state, &key, &expected_conn) {
+                self.places.forget(&key);
                 // The DropGuard cannot fire — the hung streaming task still holds an Arc, so the
                 // connection never drops. Revoke the exact token synchronously, or it keeps
                 // resolving to the channel and a successor's tunnel becomes reachable by the hung
@@ -2487,6 +2504,32 @@ done"#;
         let mut left: Vec<_> = pool.state.read().await.active.keys().cloned().collect();
         left.sort();
         assert_eq!(left, ["a", "c", "d", "e"]);
+    }
+
+    #[tokio::test]
+    async fn one_about_to_begin_makes_no_room_for_another_and_one_too_many_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = options_pool(dir.path(), &[]);
+        let (mut places, all) = (Vec::new(), ["a", "b", "c", "d"]);
+        for thread in all {
+            places.push(pool.places().take(thread).await);
+            pool.get_or_create(thread, None).await.unwrap();
+        }
+        let fifth = async {
+            let _place = pool.places().take("e").await;
+            pool.get_or_create("e", None).await
+        };
+        let ends = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            // It hasn't come before anyone, though none of them has begun its turn.
+            assert_eq!(pool.state.read().await.active.len(), all.len());
+            drop(places.remove(2));
+        };
+        let (made, ()) = tokio::join!(fifth, ends);
+        assert!(made.unwrap());
+        let mut left: Vec<_> = pool.state.read().await.active.keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, ["a", "b", "d", "e"]);
     }
 
     #[tokio::test]

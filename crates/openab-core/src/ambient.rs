@@ -609,14 +609,18 @@ async fn ambient_consumer_loop(
         }
 
         // Ensure session exists.
-        if let Err(e) = target.ensure_session(&session_key, None).await {
-            warn!(
-                channel_id = %crate::redact::redact_session_ids(&channel_id),
-                error = %e,
-                "failed to create ambient session, discarding batch"
-            );
-            continue;
-        }
+        let _place = match target.ready(&session_key, None).await {
+            Ok(Some((place, _))) => place,
+            Ok(None) => continue, // fork
+            Err(e) => {
+                warn!(
+                    channel_id = %crate::redact::redact_session_ids(&channel_id),
+                    error = %e,
+                    "failed to create ambient session, discarding batch"
+                );
+                continue;
+            }
+        };
 
         // Dispatch batch to agent using AmbientCaptureAdapter which intercepts
         // [NO_REPLY] responses before they reach the channel. Non-streaming mode

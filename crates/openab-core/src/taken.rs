@@ -1,8 +1,8 @@
 //! fork: which messages the bot took on, so that it does none twice. A server may send one again, as it can't be sure that
 //! the bot got it, an edit of another bot's brings it again, and so does looking for what the bot missed (`crate::missed`).
 //!
-//! One counts from when it is taken on. It doesn't any more where the bot couldn't answer it, as while all its
-//! conversations were at work: that is when it is sent again for a reason. The bot said so then, so that one isn't looked
+//! One counts from when it is taken on. It doesn't any more where the bot couldn't answer it, as when its
+//! agent failed: that is when it is sent again for a reason. The bot said so then, so that one isn't looked
 //! for either.
 //!
 //! With a file (`[discord] missed`) this outlasts OpenAB, and so does up to where the bot heard all there was.

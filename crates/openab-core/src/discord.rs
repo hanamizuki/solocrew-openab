@@ -944,6 +944,8 @@ pub struct Handler {
     pub forum_guidelines: Option<ForumGuidelines>,
     /// fork: the owner's other bots, when they may talk to this one (`[discord] owner_bots`).
     pub owner_bots: Option<crate::owner_bots::OwnerBots>,
+    /// fork: what is said, in the order it goes to the agent.
+    pub lines: crate::in_line::Lines,
     /// fork: the messages it took on, which `owner_bots` goes by too.
     pub taken: Arc<crate::taken::Taken>,
     /// fork: what was said while it had no connection, when it looks for that (`[discord] missed`).
@@ -1081,13 +1083,14 @@ impl Handler {
 #[serenity::async_trait]
 impl EventHandler for Handler {
     async fn message(&self, ctx: Context, msg: Message) {
+        // fork: in line as it comes in, before anything is awaited: what is said there later goes to the agent after it.
+        let in_line = self.lines.place(&msg);
         // fork: what is said in another server is none of this bot's, whoever says it.
         if self.is_elsewhere(msg.guild_id) {
             return;
         }
         let bot_id = ctx.cache.current_user().id;
 
-        // fork: in line as it comes in, before anything is awaited: its author's later ones go to the agent after it.
         let on_its_way = match &self.owner_bots {
             Some(owner_bots) if msg.author.bot && msg.author.id != bot_id => Some(owner_bots.arrives(&msg)),
             _ => None,
@@ -1505,7 +1508,7 @@ impl EventHandler for Handler {
                 }
                 let place = crate::owner_bots::Place { channel, in_home };
                 let Some(on_its_way) = &on_its_way else { return };
-                match owner_bots.take(&ctx.http, msg, on_its_way, bot_id, place).await {
+                match owner_bots.take(&ctx.http, msg, on_its_way, &in_line, bot_id, place).await {
                     // The author may have added a file while finishing the message.
                     Some((msg, _)) if self.skips_file_message(&msg) => return,
                     Some((msg, users)) => {
@@ -1741,6 +1744,9 @@ impl EventHandler for Handler {
             tracing::debug!(message_id = %msg.id, "a message it took on before, ignoring");
             return;
         };
+        if route == Route::InPlace {
+            in_line.is_for_agent();
+        }
         let late = late.unwrap_or_default();
         let with = late.with.iter().filter_map(|id| self.taken.take_with(*id, msg.id.get()));
         let once: Vec<_> = with.chain([once]).collect();
@@ -1767,7 +1773,7 @@ impl EventHandler for Handler {
                 shown.unwrap_or(&me.name).clone()
             };
             if self
-                .answers_command(&adapter, &here, &text, starts_thread, &bot)
+                .answers_command(&adapter, &here, &text, starts_thread, &bot, msg.id)
                 .await
             {
                 once.into_iter().for_each(crate::taken::Once::done);
@@ -2074,6 +2080,8 @@ impl EventHandler for Handler {
                 }
             }
         };
+        // fork: those in a thread of their own don't wait for each other.
+        let in_line = Some(in_line).filter(|_| thread_channel.channel_id == msg.channel_id.to_string());
 
         if let Some(options) = &task_options {
             let allowed = task_policy::route_matches(&msg, structural_parent_id, &thread_channel);
@@ -2196,14 +2204,21 @@ impl EventHandler for Handler {
             buf_msg.work = work;
             buf_msg.once = once;
             buf_msg.stopped = stopped;
+            // fork
+            if let Some(in_line) = &in_line {
+                if !in_line.first().await {
+                    buf_msg.once.iter_mut().for_each(crate::taken::Once::is_on_its_way);
+                    return;
+                }
+            }
             if let Err(e) = dispatcher
                 .enqueue(thread_key, thread_channel, adapter, buf_msg)
                 .await
             {
                 error!("dispatcher submit error: {e}");
             }
-            // fork: its author's next one goes in after it.
-            drop(on_its_way);
+            // fork: the next one goes in after it.
+            drop((on_its_way, in_line));
         });
     }
 
@@ -2490,6 +2505,7 @@ impl EventHandler for Handler {
     }
 
     async fn ready(&self, ctx: Context, ready: Ready) {
+        self.lines.listen(&ctx.shard); // fork
         let connected = serenity::model::Timestamp::now(); // fork: what is said from now on comes by itself
         // fork
         let (missed_since, looking) = match &self.missed {
@@ -3171,6 +3187,7 @@ impl Handler {
         text: &str,
         starts_thread: bool,
         bot: &str,
+        id: MessageId,
     ) -> bool {
         let say = |text: String| async move {
             let limit = adapter.delivery_limit(&text).await;
@@ -3180,7 +3197,7 @@ impl Handler {
                 }
             }
         };
-        let command = self.typed_command(text, &here.channel_id, bot);
+        let command = self.typed_command(text, &here.channel_id, bot, id);
         tokio::pin!(command);
         // Only one that waits for the session to be free takes this long.
         let answer = match tokio::time::timeout(TYPED_COMMAND_NOTICE, &mut command).await {
@@ -3204,10 +3221,10 @@ impl Handler {
     }
 
     /// What a command typed to the bot did, or `None` for any other text.
-    async fn typed_command(&self, text: &str, channel_id: &str, bot: &str) -> Option<String> {
+    async fn typed_command(&self, text: &str, channel_id: &str, bot: &str, id: MessageId) -> Option<String> {
         match text {
-            "/cancel" => Some(self.cancel(channel_id).await),
-            "/reset" => Some(self.reset(channel_id).await),
+            "/cancel" => Some(self.cancel(channel_id, id).await),
+            "/reset" => Some(self.reset(channel_id, id).await),
             _ => {
                 let key = format!("discord:{channel_id}");
                 let chinese = self.chinese.then_some(bot);
@@ -3217,11 +3234,15 @@ impl Handler {
     }
 
     /// Stop what the session of a thread or DM is doing, and say how that went.
-    async fn cancel(&self, channel_id: &str) -> String {
+    async fn cancel(&self, channel_id: &str, id: MessageId) -> String {
         let thread_key = format!("discord:{channel_id}");
         crate::busy::call_off(channel_id); // fork
         let at_work = self.router.pool().is_at_work(&thread_key).await;
-        match self.router.pool().cancel_session(&thread_key).await {
+        // fork: it hasn't got to the agent, as while a file comes.
+        let waits = !at_work && self.call_off(channel_id, id) > 0;
+        let at_work = at_work || waits;
+        let sent = if waits { Ok(()) } else { self.router.pool().cancel_session(&thread_key).await };
+        match sent {
             // fork: in Chinese by `[discord] locale`. Without an I/O error, there is no session.
             Ok(()) if self.chinese && at_work => "🛑 收到，目前的工作會停下來。".to_string(),
             Ok(()) if self.chinese => "⚠️ 這裡沒有進行中的工作。".to_string(),
@@ -3231,14 +3252,21 @@ impl Handler {
         }
     }
 
+    /// fork: what was said in a thread or DM before that message or command and hasn't got to the agent never does. How much.
+    fn drop_waiting(&self, channel_id: &str, before: MessageId) -> usize {
+        self.call_off(channel_id, before) + self.dispatcher.cancel_buffered_thread("discord", channel_id)
+    }
+
+    fn call_off(&self, channel_id: &str, before: MessageId) -> usize {
+        channel_id.parse().map_or(0, |channel| self.lines.call_off(ChannelId::new(channel), before))
+    }
+
     /// Clear every lane's buffer in a thread or DM and tear down the shared ACP
     /// session, so the next message there starts a fresh conversation, and say
     /// how that went.
-    async fn reset(&self, channel_id: &str) -> String {
+    async fn reset(&self, channel_id: &str, id: MessageId) -> String {
         let session_key = format!("discord:{channel_id}");
-        let dropped = self
-            .dispatcher
-            .cancel_buffered_thread("discord", channel_id);
+        let dropped = self.drop_waiting(channel_id, id);
 
         match self.router.pool().reset_session(&session_key).await {
             // fork: in Chinese by `[discord] locale`. `is_reset_answer` has to know each of them.
@@ -3269,7 +3297,7 @@ impl Handler {
         ctx: &Context,
         cmd: &serenity::model::application::CommandInteraction,
     ) {
-        let msg = self.cancel(&cmd.channel_id.to_string()).await;
+        let msg = self.cancel(&cmd.channel_id.to_string(), MessageId::new(cmd.id.get())).await;
 
         let response = CreateInteractionResponse::Message(
             CreateInteractionResponseMessage::new()
@@ -3290,9 +3318,7 @@ impl Handler {
         // every lane's buffer in this thread, so a human can intervene from a clean slate.
         let session_key = format!("discord:{}", cmd.channel_id.get());
         crate::busy::call_off(&cmd.channel_id.to_string()); // fork
-        let dropped = self
-            .dispatcher
-            .cancel_buffered_thread("discord", &cmd.channel_id.get().to_string());
+        let dropped = self.drop_waiting(&cmd.channel_id.to_string(), MessageId::new(cmd.id.get()));
 
         let cancel_result = self.router.pool().cancel_session(&session_key).await;
 
@@ -3322,7 +3348,7 @@ impl Handler {
         ctx: &Context,
         cmd: &serenity::model::application::CommandInteraction,
     ) {
-        let msg = self.reset(&cmd.channel_id.to_string()).await;
+        let msg = self.reset(&cmd.channel_id.to_string(), MessageId::new(cmd.id.get())).await;
 
         let response = CreateInteractionResponse::Message(
             CreateInteractionResponseMessage::new()
@@ -5510,6 +5536,7 @@ done"#;
                 thread_history_messages: 0,
                 forum_guidelines: None,
                 owner_bots: None,
+                lines: Default::default(),
                 taken: Default::default(),
                 missed: None,
                 talkers: None,
@@ -6083,7 +6110,7 @@ done"#;
         async fn one_is_answered_and_any_other_message_is_left() {
             let dir = tempfile::tempdir().unwrap();
             let handler = handler(dir.path());
-            let answer = |text: &'static str| handler.typed_command(text, "500", "Writer");
+            let answer = |text: &'static str| handler.typed_command(text, "500", "Writer", MessageId::new(1));
             let is_reset = |by: u64, text: &str| {
                 let mut msg = Message::default();
                 msg.author.id = UserId::new(by);
@@ -6172,13 +6199,13 @@ done"#;
                 ("/reset", "🔄 這裡的對話清空了，下一則訊息會從頭開始。"),
             ];
             for (text, says) in before {
-                assert_eq!(handler.typed_command(text, "500", "Writer").await.as_deref(), Some(says), "{text}");
+                assert_eq!(handler.typed_command(text, "500", "Writer", MessageId::new(1)).await.as_deref(), Some(says), "{text}");
                 assert_eq!(is_reset(says), text == "/reset", "{says}");
             }
             let pool = handler.router.pool();
             pool.get_or_create("discord:500", None).await.unwrap();
             for (text, says) in after {
-                assert_eq!(handler.typed_command(text, "500", "Writer").await.as_deref(), Some(says), "{text}");
+                assert_eq!(handler.typed_command(text, "500", "Writer", MessageId::new(1)).await.as_deref(), Some(says), "{text}");
                 assert!(!is_reset(says), "{says}");
             }
             // The CLI never answers this, so the turn goes on.
@@ -6186,7 +6213,7 @@ done"#;
                 .await
                 .unwrap();
             for (text, says) in at_work {
-                assert_eq!(handler.typed_command(text, "500", "Writer").await.as_deref(), Some(says), "{text}");
+                assert_eq!(handler.typed_command(text, "500", "Writer", MessageId::new(1)).await.as_deref(), Some(says), "{text}");
                 assert_eq!(is_reset(says), text == "/reset", "{says}");
             }
             assert!(is_reset("🔄 這裡的對話清空了，還在排隊的 2 則訊息也取消了。下一則訊息會從頭開始。"));

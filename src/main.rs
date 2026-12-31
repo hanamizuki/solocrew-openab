@@ -1543,6 +1543,7 @@ async fn main() -> anyhow::Result<()> {
             owner_bots: discord_cfg.owner_bots.then(|| {
                 openab_core::owner_bots::OwnerBots::new(owners, others, chinese, taken.clone())
             }),
+            lines: Default::default(),
             taken,
             missed: is_looking,
             talkers: discord_cfg.talkers.then(Default::default),

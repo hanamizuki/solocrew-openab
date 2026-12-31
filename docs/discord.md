@@ -241,6 +241,10 @@ When you @mention the bot in a channel, it creates a **thread** from your messag
 
 Each thread gets its own agent session. Sessions are cleaned up after `session_ttl_hours` (default: 24h).
 
+### Order
+
+With messages handled one by one (`message_processing_mode = "per-message"`, the default), what people say in one channel, thread or DM reaches the agent in the order they said it, also when several messages come at once or an earlier one has a file to fetch. Each waits ten seconds at most for the one before it. Another bot's messages go in order among themselves, and messages that each get a thread of their own don't wait for each other. When all of `[pool] max_sessions` are at work, a message in another thread or DM waits until one is done. `/reset` drops what was said before it and still waits.
+
 ### Thread history for new sessions
 
 A new session starts with only the message that triggered it, so a bot @mentioned in a thread or forum post it has no session for answers without the conversation it was pulled into. So does one that begins anew in its home channel or a DM. To give it that conversation:
@@ -657,7 +661,7 @@ missed = "/Users/you/.my-bot/openab-missed.json"    # default: none
 
 - **What:** what it would have answered, by the same settings, in the channels, open threads and direct messages it can read. The first start with it only notes where it is: nothing from before counts.
 - **How much:** of the last 24 hours, and of the last hour what another bot said without a mention; the last 20 messages of a chat and 50 in all. Where that isn't all, the bot says so in the chat.
-- **In which order:** the chat last written in first, and one after the other, so that they don't fill `[pool] max_sessions`. In a chat in the order they were sent, before what comes there meanwhile, which waits ten seconds at most.
+- **In which order:** the chat last written in first, and one after the other, so that they don't fill `[pool] max_sessions`. In a chat in the order they were sent, before what comes there meanwhile, which waits some twenty seconds at most.
 - What one person said in a row goes to the agent as one message, a JSON object a line, but not where each message gets a thread of its own. It is told when that was, and to see first what was said and done since.
 - `/cancel` and `/reset` call off what was said before them, and `/reset` is carried out. Another command isn't, as it could undo what was done since: the bot says so.
 - None is answered twice, also when the server sends it itself, or OpenAB starts once more. What the agent was in the middle of it goes on with, as ever.

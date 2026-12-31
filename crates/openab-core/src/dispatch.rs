@@ -17,7 +17,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tracing::{debug, error, info, info_span, warn};
 
-use crate::acp::ContentBlock;
+use crate::acp::{ContentBlock, Place, Places};
 use crate::adapter::{AdapterRouter, ChannelRef, ChatAdapter, MessageRef};
 use crate::config::ReactionsConfig;
 use crate::error_display::format_user_error;
@@ -163,6 +163,8 @@ struct ThreadHandle {
     /// so `cancel_buffered_thread` matches exact conversation scope without prefix collisions
     /// between Telegram non-thread lane keys and `<chat_id>:<thread_id>` topic keys.
     session_key: String,
+    /// fork: what was to go to it is called off, also what still waits for room.
+    is_called_off: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ThreadHandle {
@@ -192,13 +194,39 @@ pub trait DispatchTarget: Send + Sync + 'static {
     /// Bot home directory (security boundary for workspace resolution).
     fn bot_home(&self) -> std::path::PathBuf;
 
+    /// fork: the conversation's place among those at work, for which it waits while there is none. To be had before
+    /// `ensure_session` until the turn is over; `None` when it was called off meanwhile.
+    async fn place(&self, session_key: &str) -> Option<Place> {
+        Places::new(1).try_take(session_key)
+    }
+
+    /// fork: whether that conversation had a turn that hadn't begun, which it doesn't now.
+    fn call_off(&self, _session_key: &str) -> bool {
+        false
+    }
+
     /// Ensure the ACP session for `session_key` exists (idempotent).
     /// Returns `true` if a new session was created, `false` if it already existed.
     async fn ensure_session(&self, session_key: &str, working_dir: Option<&str>) -> Result<bool>;
 
     /// Destroy the session for `session_key` (used to rollback on directive failure).
     /// Keeps the thread's stored workspace, which the rolled-back turn did not create.
-    async fn discard_session(&self, session_key: &str);
+    /// fork: `with_workspace` where the turn that created it chose that.
+    async fn discard_session(&self, session_key: &str, with_workspace: bool);
+
+    /// fork: has the conversation's session ready for a turn: its place, until the turn is over, and what `ensure_session`
+    /// says. `None` when it was called off by then: nothing of it is done.
+    async fn ready(&self, session_key: &str, working_dir: Option<&str>) -> Result<Option<(Place, bool)>> {
+        let Some(place) = self.place(session_key).await else { return Ok(None) };
+        let created = self.ensure_session(session_key, working_dir).await?;
+        if place.begins() {
+            return Ok(Some((place, created)));
+        }
+        if created && place.is_alone() {
+            self.discard_session(session_key, working_dir.is_some()).await;
+        }
+        Ok(None)
+    }
 
     /// fork: the titles the session's agent gives it.
     async fn titles(&self, _session_key: &str) -> Option<crate::thread_title::Titles> {
@@ -256,8 +284,19 @@ impl DispatchTarget for AdapterRouter {
         self.pool().get_or_create(session_key, working_dir).await
     }
 
-    async fn discard_session(&self, session_key: &str) {
-        let _ = self.pool().discard_session(session_key).await;
+    async fn place(&self, session_key: &str) -> Option<Place> {
+        self.pool().places().take(session_key).await
+    }
+
+    fn call_off(&self, session_key: &str) -> bool {
+        self.pool().places().call_off(session_key)
+    }
+
+    async fn discard_session(&self, session_key: &str, with_workspace: bool) {
+        let _ = match with_workspace {
+            true => self.pool().reset_session(session_key).await,
+            false => self.pool().discard_session(session_key).await,
+        };
     }
 
     async fn titles(&self, session_key: &str) -> Option<crate::thread_title::Titles> {
@@ -286,7 +325,7 @@ impl DispatchTarget for AdapterRouter {
             correlation,
             options,
         };
-        self.ensure_session(session_key, None).await?;
+        let Some((_place, _)) = self.ready(session_key, None).await? else { return Ok(()) };
         prepare_turn(
             self,
             session_key,
@@ -522,7 +561,7 @@ impl Dispatcher {
 
         let session_key = Self::session_key(&thread_channel);
 
-        let (tx, my_generation) = {
+        let (tx, my_generation, is_called_off) = {
             // SAFETY: no .await while this guard is held — guard drops at end of block.
             let mut map = self.per_thread.lock().unwrap();
 
@@ -555,12 +594,16 @@ impl Dispatcher {
                     channel_id: thread_channel.channel_id.clone(),
                     adapter_kind: adapter.platform().to_string(),
                     session_key: session_key.clone(),
+                    is_called_off: Default::default(),
                 }
             });
-            (entry.tx.clone(), entry.generation)
+            (entry.tx.clone(), entry.generation, entry.is_called_off.clone())
         };
 
         if let Err(e) = tx.send(msg).await {
+            if is_called_off.load(Ordering::SeqCst) {
+                return Ok(()); // fork
+            }
             // Consumer has exited between our check and the send — race-safe
             // eviction under lock (§2.5), then transparent retry once.
             //
@@ -600,6 +643,7 @@ impl Dispatcher {
                         channel_id: thread_channel.channel_id.clone(),
                         adapter_kind: adapter.platform().to_string(),
                         session_key: session_key.clone(),
+                        is_called_off: Default::default(),
                     }
                 });
                 (entry.tx.clone(), entry.generation)
@@ -649,16 +693,17 @@ impl Dispatcher {
     pub fn cancel_buffered_thread(&self, platform: &str, thread_id: &str) -> usize {
         let target = format!("{platform}:{thread_id}");
         // SAFETY: no .await while this guard is held — function is sync.
+        let mut dropped = usize::from(self.target.call_off(&target)); // fork
         let mut map = self.per_thread.lock().unwrap();
         let keys: Vec<String> = map
             .iter()
             .filter(|(_, handle)| handle.session_key == target)
             .map(|(k, _)| k.clone())
             .collect();
-        let mut dropped = 0;
         for k in keys {
             if let Some(handle) = map.remove(&k) {
                 dropped += handle.pending_count();
+                handle.is_called_off.store(true, Ordering::SeqCst);
                 handle.consumer.abort();
             }
         }
@@ -905,6 +950,13 @@ async fn finish_turn(
 // dispatch_batch
 // ---------------------------------------------------------------------------
 
+/// fork: what was called off before it began isn't looked at any more.
+async fn unsee(target: &Arc<dyn DispatchTarget>, adapter: &Arc<dyn ChatAdapter>, batch: &[BufferedMessage]) {
+    for msg in batch {
+        let _ = adapter.remove_reaction(&msg.trigger_msg, &target.reactions_config().emojis.queued).await;
+    }
+}
+
 async fn dispatch_batch(
     thread_key: &str,
     thread_channel: &ChannelRef,
@@ -990,11 +1042,12 @@ async fn dispatch_batch(
 
     // Ensure session exists. The create_gate mutex inside get_or_create serializes
     // concurrent callers — only the winner gets created_now == true.
-    let created_now = match target
-        .ensure_session(&session_key, workspace_override.as_deref())
+    let (_place, created_now) = match target
+        .ready(&session_key, workspace_override.as_deref())
         .await
     {
-        Ok(created) => created,
+        Ok(Some(ready)) => ready,
+        Ok(None) => return unsee(target, adapter, &batch).await,
         Err(e) => {
             let user_msg = format_user_error(&e.to_string());
             let _ = posting_for(adapter, &batch)
@@ -1023,7 +1076,7 @@ async fn dispatch_batch(
         }
         gone.into_iter().flat_map(|msg| msg.once).for_each(crate::taken::Once::free);
         if batch.is_empty() {
-            target.discard_session(&session_key).await;
+            target.discard_session(&session_key, false).await;
             return;
         }
     }
@@ -1040,7 +1093,7 @@ async fn dispatch_batch(
                 // If workspace resolution failed on a NEW session, rollback and abort.
                 // Discard FIRST to minimize TOCTOU window (擺渡 F1), then rename.
                 if let Some(Err(e)) = ws_resolved {
-                    target.discard_session(&session_key).await;
+                    target.discard_session(&session_key, false).await;
                     // Apply title after the discard so the thread is identifiable.
                     if let Some(ref title) = title_to_apply {
                         if !title.is_empty() {
@@ -1535,6 +1588,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel::<BufferedMessage>(1);
         let consumer = tokio::spawn(async {});
         ThreadHandle {
+            is_called_off: Default::default(),
             tx,
             consumer,
             generation,
@@ -1633,6 +1687,7 @@ mod tests {
             _ => key.to_string(),
         };
         let handle = ThreadHandle {
+            is_called_off: Default::default(),
             tx,
             consumer,
             generation: 0,
@@ -1689,6 +1744,7 @@ mod tests {
             std::future::pending::<()>().await;
         });
         ThreadHandle {
+            is_called_off: Default::default(),
             tx,
             consumer,
             generation: 0,
@@ -1790,6 +1846,8 @@ mod tests {
         held: tokio::sync::Mutex<()>,
         /// fork: how many turns the agent gives up on, without a network.
         gives_up: Mutex<usize>,
+        /// fork: how many conversations are at work at once.
+        places: Places,
     }
 
     impl MockDispatchTarget {
@@ -1802,6 +1860,7 @@ mod tests {
                 fails: false.into(),
                 held: Default::default(),
                 gives_up: Default::default(),
+                places: Places::new(2),
             }
         }
 
@@ -1824,6 +1883,14 @@ mod tests {
             std::path::PathBuf::from("/tmp")
         }
 
+        async fn place(&self, session_key: &str) -> Option<Place> {
+            self.places.take(session_key).await
+        }
+
+        fn call_off(&self, session_key: &str) -> bool {
+            self.places.call_off(session_key)
+        }
+
         async fn ensure_session(
             &self,
             _session_key: &str,
@@ -1835,7 +1902,7 @@ mod tests {
             Ok(self.calls().is_empty()) // fork: as long as nothing was said in it
         }
 
-        async fn discard_session(&self, _session_key: &str) {}
+        async fn discard_session(&self, _session_key: &str, _with_workspace: bool) {}
 
         async fn dispatch_task(
             &self,
@@ -2096,6 +2163,38 @@ mod tests {
     }
 
     /// fork: `/reset` drops what the agent is at and what waits: a server sending it again doesn't bring that back.
+    #[tokio::test]
+    async fn a_reset_leaves_nothing_of_what_waits_for_a_place_or_for_room() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("mock"));
+        let dispatcher = Arc::new(Dispatcher::with_idle_timeout(mock.clone(), 1, 1000, BatchGrouping::Thread, Duration::from_secs(5)));
+        let submit = |chat: &'static str, words: &'static str| {
+            let (dispatcher, adapter) = (dispatcher.clone(), adapter.clone());
+            let msg = make_msg(words, 10);
+            tokio::spawn(async move { dispatcher.submit(format!("mock:{chat}"), make_channel(chat), adapter, msg).await })
+        };
+        let soon = || tokio::time::sleep(Duration::from_millis(50));
+        let held = mock.held.lock().await;
+        for chat in ["one", "two"] {
+            submit(chat, chat).await.unwrap().unwrap();
+        }
+        soon().await;
+        // One waits for a place, one behind it, and two for room behind that.
+        let waiting: Vec<_> = ["a", "b", "c", "d"].map(|words| submit("three", words)).into();
+        soon().await;
+        assert_eq!(dispatcher.cancel_buffered_thread("mock", "three"), 2);
+        for sent in waiting {
+            assert!(sent.await.unwrap().is_ok());
+        }
+        let after = submit("three", "after");
+        drop(held);
+        after.await.unwrap().unwrap();
+        soon().await;
+        let mut done: Vec<_> = mock.calls().into_iter().flat_map(|call| call.prompts).collect();
+        done.sort();
+        assert_eq!(done, ["after", "one", "two"]);
+    }
+
     #[tokio::test]
     async fn what_was_reset_isnt_taken_on_again() {
         let mock = Arc::new(MockDispatchTarget::new());
@@ -2424,6 +2523,7 @@ mod tests {
             let consumer = tokio::spawn(std::future::pending::<()>());
             let abort = consumer.abort_handle();
             let handle = ThreadHandle {
+                is_called_off: Default::default(),
                 tx,
                 consumer,
                 generation: 999,
@@ -2622,6 +2722,7 @@ mod tests {
             d.per_thread.lock().unwrap().insert(
                 key.to_string(),
                 ThreadHandle {
+                    is_called_off: Default::default(),
                     tx,
                     consumer,
                     generation: 0,
