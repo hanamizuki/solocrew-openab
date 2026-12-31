@@ -168,7 +168,12 @@ struct ThreadHandle {
     session_key: String,
     /// fork: what was to go to it is called off, also what still waits for room.
     is_called_off: Arc<std::sync::atomic::AtomicBool>,
+    /// fork: what its next turn is for, until that begins.
+    starting: Starting,
 }
+
+/// fork: the messages of a turn that hasn't begun, each with a 👀, and what takes that away.
+type Starting = Arc<Mutex<Option<(Arc<dyn ChatAdapter>, Vec<MessageRef>)>>>;
 
 impl ThreadHandle {
     /// Approximate number of messages still buffered in the mpsc — used for
@@ -580,6 +585,7 @@ impl Dispatcher {
 
             let entry = map.entry(thread_key.clone()).or_insert_with(|| {
                 let (tx, rx) = tokio::sync::mpsc::channel(cap);
+                let starting = Starting::default();
                 let consumer = tokio::spawn(consumer_loop(
                     thread_key.clone(),
                     thread_channel.clone(),
@@ -589,6 +595,7 @@ impl Dispatcher {
                     cap,
                     max_tokens,
                     idle_timeout,
+                    starting.clone(),
                 ));
                 ThreadHandle {
                     tx,
@@ -598,6 +605,7 @@ impl Dispatcher {
                     adapter_kind: adapter.platform().to_string(),
                     session_key: session_key.clone(),
                     is_called_off: Default::default(),
+                    starting,
                 }
             });
             (entry.tx.clone(), entry.generation, entry.is_called_off.clone())
@@ -629,6 +637,7 @@ impl Dispatcher {
                 let mut map = self.per_thread.lock().unwrap();
                 let entry = map.entry(thread_key.clone()).or_insert_with(|| {
                     let (tx, rx) = tokio::sync::mpsc::channel(cap);
+                    let starting = Starting::default();
                     let consumer = tokio::spawn(consumer_loop(
                         thread_key.clone(),
                         thread_channel.clone(),
@@ -638,6 +647,7 @@ impl Dispatcher {
                         cap,
                         max_tokens,
                         idle_timeout,
+                        starting.clone(),
                     ));
                     ThreadHandle {
                         tx,
@@ -647,6 +657,7 @@ impl Dispatcher {
                         adapter_kind: adapter.platform().to_string(),
                         session_key: session_key.clone(),
                         is_called_off: Default::default(),
+                        starting,
                     }
                 });
                 (entry.tx.clone(), entry.generation)
@@ -696,7 +707,8 @@ impl Dispatcher {
     pub fn cancel_buffered_thread(&self, platform: &str, thread_id: &str) -> usize {
         let target = format!("{platform}:{thread_id}");
         // SAFETY: no .await while this guard is held — function is sync.
-        let mut dropped = usize::from(self.target.call_off(&target)); // fork
+        let mut is_starting = self.target.call_off(&target); // fork
+        let mut dropped = 0;
         let mut map = self.per_thread.lock().unwrap();
         let keys: Vec<String> = map
             .iter()
@@ -708,9 +720,33 @@ impl Dispatcher {
                 dropped += handle.pending_count();
                 handle.is_called_off.store(true, Ordering::SeqCst);
                 handle.consumer.abort();
+                // fork: it can't do that itself any more.
+                if let Some((adapter, messages)) = handle.starting.lock().unwrap().take() {
+                    is_starting = true;
+                    let target = self.target.clone();
+                    tokio::spawn(async move { unsee(&target, &adapter, &messages).await });
+                }
             }
         }
-        dropped
+        dropped + usize::from(is_starting)
+    }
+
+    /// fork: `/cancel`: the turn the agent is at stops, and what waits behind it stays. While the agent has none of it, as all
+    /// of it waits for a place or a file, all that was said before is off, with what `on_its_way` calls off of what hasn't got
+    /// here yet. Whether there was anything to stop.
+    pub async fn cancel(
+        &self,
+        pool: &crate::acp::SessionPool,
+        platform: &str,
+        thread_id: &str,
+        on_its_way: impl FnOnce() -> usize,
+    ) -> Result<bool> {
+        let key = format!("{platform}:{thread_id}");
+        let is_under_way = pool.is_at_work(&key) && !pool.places().is_pending(&key);
+        if !is_under_way && on_its_way() + self.cancel_buffered_thread(platform, thread_id) > 0 {
+            return Ok(true);
+        }
+        pool.cancel_session(&key).await.map(|()| is_under_way)
     }
 
     /// §2.5 race-safe eviction. Caller must hold the `per_thread` mutex.
@@ -779,6 +815,7 @@ async fn consumer_loop(
     max_batch: usize,
     max_tokens: usize,
     idle_timeout: Duration,
+    starting: Starting,
 ) {
     // `pending` holds the next arrival across a token or task boundary;
     // it becomes the first message of the next batch, preserving FIFO.
@@ -811,7 +848,7 @@ async fn consumer_loop(
 
         // fork
         if crate::companion::is_called_off(&thread_channel.channel_id, first.arrived_at) {
-            unsee(&target, &adapter, std::slice::from_ref(&first)).await;
+            unsee(&target, &adapter, std::slice::from_ref(&first.trigger_msg)).await;
             continue;
         }
 
@@ -876,8 +913,10 @@ async fn consumer_loop(
             &adapter,
             batch,
             bot_present,
+            &starting,
         )
         .await;
+        starting.lock().unwrap().take();
     }
 }
 
@@ -960,9 +999,9 @@ async fn finish_turn(
 // ---------------------------------------------------------------------------
 
 /// fork: what was called off before it began isn't looked at any more.
-async fn unsee(target: &Arc<dyn DispatchTarget>, adapter: &Arc<dyn ChatAdapter>, batch: &[BufferedMessage]) {
-    for msg in batch {
-        let _ = adapter.remove_reaction(&msg.trigger_msg, &target.reactions_config().emojis.queued).await;
+async fn unsee(target: &Arc<dyn DispatchTarget>, adapter: &Arc<dyn ChatAdapter>, messages: &[MessageRef]) {
+    for msg in messages {
+        let _ = adapter.remove_reaction(msg, &target.reactions_config().emojis.queued).await;
     }
 }
 
@@ -973,9 +1012,13 @@ async fn dispatch_batch(
     adapter: &Arc<dyn ChatAdapter>,
     batch: Vec<BufferedMessage>,
     other_bot_present: bool,
+    starting: &Starting,
 ) {
     let dispatch_start = Instant::now();
     let batch_size = batch.len();
+    // fork: before anything is awaited, so that a `/cancel` finds it from here on.
+    let seen: Vec<_> = batch.iter().map(|msg| msg.trigger_msg.clone()).collect();
+    *starting.lock().unwrap() = Some((adapter.clone(), seen.clone()));
     let session_key = Dispatcher::session_key(thread_channel);
     // Apply 👀 reaction to every message in the batch before dispatch (§6.7).
     // Skip when assistant status API is active — uses
@@ -1056,7 +1099,7 @@ async fn dispatch_batch(
         .await
     {
         Ok(Some(ready)) => ready,
-        Ok(None) => return unsee(target, adapter, &batch).await,
+        Ok(None) => return unsee(target, adapter, &seen).await,
         Err(e) => {
             let user_msg = format_user_error(&e.to_string());
             let _ = posting_for(adapter, &batch)
@@ -1069,6 +1112,7 @@ async fn dispatch_batch(
         }
     };
 
+    starting.lock().unwrap().take(); // fork: it has begun
     // fork: before what it says of the conversation itself is done.
     let came = batch[0].arrived_at;
     let is_called_off = || crate::companion::is_called_off(&dispatch_channel.channel_id, came);
@@ -1076,7 +1120,7 @@ async fn dispatch_batch(
         if created_now {
             target.discard_session(&session_key, workspace_override.is_some()).await;
         }
-        return unsee(target, adapter, &batch).await;
+        return unsee(target, adapter, &seen).await;
     }
 
     // fork: what a new conversation knows nothing of can't be gone on with. What was said there since is answered.
@@ -1160,7 +1204,7 @@ async fn dispatch_batch(
         if created_now {
             target.discard_session(&session_key, workspace_override.is_some()).await;
         }
-        return unsee(target, adapter, &batch).await;
+        return unsee(target, adapter, &seen).await;
     }
     let goes_on = batch.iter().any(|msg| msg.stopped.is_some()) || turn.as_ref().is_some_and(crate::companion::Turn::is_again); // fork
     for msg in &mut batch {
@@ -1626,6 +1670,7 @@ mod tests {
         let consumer = tokio::spawn(async {});
         ThreadHandle {
             is_called_off: Default::default(),
+            starting: Default::default(),
             tx,
             consumer,
             generation,
@@ -1725,6 +1770,7 @@ mod tests {
         };
         let handle = ThreadHandle {
             is_called_off: Default::default(),
+            starting: Default::default(),
             tx,
             consumer,
             generation: 0,
@@ -1782,6 +1828,7 @@ mod tests {
         });
         ThreadHandle {
             is_called_off: Default::default(),
+            starting: Default::default(),
             tx,
             consumer,
             generation: 0,
@@ -2146,6 +2193,7 @@ mod tests {
             max_batch,
             max_tokens,
             Duration::from_secs(60),
+            Default::default(),
         )
         .await;
 
@@ -2194,7 +2242,7 @@ mod tests {
             tx.send(BufferedMessage { once: vec![once], ..make_msg("hi", 1) }).await.unwrap();
             drop(tx);
             let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("mock"));
-            consumer_loop("mock:T".into(), make_channel("T"), rx, mock, adapter, 1, 100, Duration::from_secs(60)).await;
+            consumer_loop("mock:T".into(), make_channel("T"), rx, mock, adapter, 1, 100, Duration::from_secs(60), Default::default()).await;
             assert_eq!(taken.has(message), stays, "{message}");
         }
     }
@@ -2230,6 +2278,60 @@ mod tests {
         let mut done: Vec<_> = mock.calls().into_iter().flat_map(|call| call.prompts).collect();
         done.sort();
         assert_eq!(done, ["after", "one", "two"]);
+    }
+
+    /// fork: shows what it was seen with until that is taken away. `slow`: the 👀 takes a while to get there.
+    struct Eyes {
+        on: Mutex<Vec<String>>,
+        slow: tokio::sync::Mutex<()>,
+    }
+
+    #[async_trait]
+    impl ChatAdapter for Eyes {
+        fn platform(&self) -> &'static str {
+            "mock"
+        }
+        fn message_limit(&self) -> usize {
+            2000
+        }
+        async fn send_message(&self, channel: &ChannelRef, _content: &str) -> Result<MessageRef> {
+            Ok(MessageRef { channel: channel.clone(), message_id: "mock-msg".into() })
+        }
+        async fn create_thread(&self, channel: &ChannelRef, _: &MessageRef, _: &str) -> Result<ChannelRef> {
+            Ok(channel.clone())
+        }
+        async fn add_reaction(&self, _msg: &MessageRef, emoji: &str) -> Result<()> {
+            self.on.lock().unwrap().push(emoji.into());
+            drop(self.slow.lock().await);
+            Ok(())
+        }
+        async fn remove_reaction(&self, _msg: &MessageRef, emoji: &str) -> Result<()> {
+            self.on.lock().unwrap().retain(|its| its != emoji);
+            Ok(())
+        }
+        fn use_streaming(&self, _other_bot_present: bool) -> bool {
+            false
+        }
+    }
+
+    /// fork: called off while it waits for a place, or in the moment before, it is one that there was, and isn't looked at.
+    #[tokio::test]
+    async fn what_is_called_off_before_it_begins_loses_its_eyes() {
+        for is_slow in [false, true] {
+            let mock = Arc::new(MockDispatchTarget::new());
+            let _places = [mock.places.try_take("mock:a"), mock.places.try_take("mock:b")];
+            let eyes = Arc::new(Eyes { on: Default::default(), slow: Default::default() });
+            let slow = if is_slow { Some(eyes.slow.lock().await) } else { None };
+            let dispatcher = Dispatcher::with_idle_timeout(mock.clone(), 10, 100, BatchGrouping::Thread, Duration::from_secs(60));
+            dispatcher.submit("mock:T".into(), make_channel("T"), eyes.clone(), make_msg("hi", 1)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(eyes.on.lock().unwrap().len(), 1);
+            assert_eq!(dispatcher.cancel_buffered_thread("mock", "T"), 1, "{is_slow}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(eyes.on.lock().unwrap().is_empty() && mock.calls().is_empty());
+            assert_eq!(dispatcher.cancel_buffered_thread("mock", "T"), 0);
+            drop(slow);
+        }
     }
 
     #[tokio::test]
@@ -2286,7 +2388,7 @@ mod tests {
             let target: Arc<dyn DispatchTarget> = mock.clone();
             let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("discord"));
             let msg = BufferedMessage { is_request, ..make_msg("[[title:New name]]\nhi", 1) };
-            dispatch_batch("k", &make_channel("T"), &target, &adapter, vec![msg], false).await;
+            dispatch_batch("k", &make_channel("T"), &target, &adapter, vec![msg], false, &Starting::default()).await;
             assert_eq!(mock.calls()[0].prompts.last().unwrap(), words);
         }
     }
@@ -2467,6 +2569,7 @@ mod tests {
             10,
             24_000,
             Duration::from_secs(60),
+            Default::default(),
         )
         .await;
 
@@ -2505,6 +2608,7 @@ mod tests {
             10,
             24_000,
             Duration::from_millis(50),
+            Default::default(),
         ));
         // Wait enough for the timeout branch + a tick for the task to finish.
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -2561,6 +2665,7 @@ mod tests {
             let abort = consumer.abort_handle();
             let handle = ThreadHandle {
                 is_called_off: Default::default(),
+                starting: Default::default(),
                 tx,
                 consumer,
                 generation: 999,
@@ -2760,6 +2865,7 @@ mod tests {
                 key.to_string(),
                 ThreadHandle {
                     is_called_off: Default::default(),
+                    starting: Default::default(),
                     tx,
                     consumer,
                     generation: 0,

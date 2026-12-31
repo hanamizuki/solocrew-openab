@@ -17,6 +17,10 @@ struct Taken {
     has_begun: bool,
     /// None begins up to this one.
     called_off: u64,
+    /// The agent has its message: from then on it can be told to stop.
+    is_asked: bool,
+    /// It was to stop before that.
+    is_stopped: bool,
 }
 
 struct All {
@@ -37,6 +41,21 @@ pub struct Place {
     turn: u64,
 }
 
+pub struct Asked {
+    all: Places,
+    key: String,
+    /// It was to stop before the agent had it, which knew nothing to stop then: it is to be told again.
+    pub is_stopped: bool,
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if let Some(its) = self.all.0.taken.lock().unwrap().0.get_mut(&self.key) {
+            its.is_asked = false;
+        }
+    }
+}
+
 impl Places {
     pub fn new(most: usize) -> Self {
         Self(Arc::new(All { free: Arc::new(Semaphore::new(most.max(1))), taken: Mutex::default(), waiting: Mutex::default() }))
@@ -52,7 +71,7 @@ impl Places {
             return Some(Place { all: self.clone(), key: key.into(), id: its.id, turn: *last });
         }
         *last += 1;
-        taken.insert(key.into(), Taken { _permit: permit?, by: 1, id: *last, last: *last, has_begun: false, called_off: 0 });
+        taken.insert(key.into(), Taken { _permit: permit?, by: 1, id: *last, last: *last, has_begun: false, called_off: 0, is_asked: false, is_stopped: false });
         Some(Place { all: self.clone(), key: key.into(), id: *last, turn: *last })
     }
 
@@ -81,14 +100,28 @@ impl Places {
             || self.0.taken.lock().unwrap().0.get(key).is_some_and(|its| !its.has_begun && its.last > its.called_off)
     }
 
-    /// None of those begins any more. Whether there was one.
+    /// None of those begins any more, and one that has begun stops as soon as the agent has it (`asked`). Whether there was
+    /// one that hadn't.
     pub fn call_off(&self, key: &str) -> bool {
         let is_pending = self.is_pending(key);
         self.0.waiting.lock().unwrap().retain(|(whose, _)| whose != key);
-        if let Some(its) = self.0.taken.lock().unwrap().0.get_mut(key).filter(|its| !its.has_begun) {
-            its.called_off = its.last;
+        if let Some(its) = self.0.taken.lock().unwrap().0.get_mut(key) {
+            match its.has_begun {
+                false => its.called_off = its.last,
+                true => its.is_stopped |= !its.is_asked,
+            }
         }
         is_pending
+    }
+
+    /// The agent has been given that conversation's message, until what it returns is dropped.
+    pub fn asked(&self, key: &str) -> Asked {
+        let taken = &mut self.0.taken.lock().unwrap().0;
+        let is_stopped = taken.get_mut(key).is_some_and(|its| {
+            its.is_asked = true;
+            std::mem::take(&mut its.is_stopped)
+        });
+        Asked { all: self.clone(), key: key.into(), is_stopped }
     }
 
     /// How many conversations `counts` have a place or wait for one.
@@ -190,6 +223,22 @@ mod tests {
         assert!(!c.begins() && next.begins());
         drop(c);
         assert!(next.is_alone());
+    }
+
+    #[test]
+    fn one_that_is_stopped_before_the_agent_has_it_is_stopped_once_it_has() {
+        let places = Places::new(1);
+        let turn = places.try_take("a").unwrap();
+        assert!(turn.begins());
+        places.call_off("a");
+        let asked = places.asked("a");
+        assert!(asked.is_stopped);
+        // The agent itself is told from then on. The next one there isn't stopped for it.
+        places.call_off("a");
+        drop(asked);
+        assert!(!places.asked("a").is_stopped);
+        drop(turn);
+        assert!(!places.asked("a").is_stopped);
     }
 
     #[test]

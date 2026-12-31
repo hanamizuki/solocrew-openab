@@ -987,6 +987,7 @@ impl AdapterRouter {
         let scoped = task.is_some();
         let answered = Arc::new(std::sync::atomic::AtomicBool::new(false)); // fork
         let answers = answered.clone();
+        let (places, key) = (self.pool.places().clone(), thread_key.to_string()); // fork
         self.pool
             .with_turn(thread_key, task, move |conn, terminal| {
                 Box::pin(async move {
@@ -1005,6 +1006,11 @@ impl AdapterRouter {
                     );
 
                     let (mut rx, request_id) = conn.session_prompt(content_blocks).await?;
+                    // fork: until the turn is over. A `/cancel` that came before the prompt stopped nothing.
+                    let asked = places.asked(&key);
+                    if asked.is_stopped {
+                        conn.session_cancel().await;
+                    }
                     // This prompt cancelled the previous turn's tail (see
                     // `session_prompt`). Let its final post, if any, land before this reply.
                     if let Some(done) = conn.tail_done.take() {
@@ -1459,8 +1465,13 @@ impl AdapterRouter {
                         let why = response_error.unwrap_or_else(|| last.trim_start_matches("⚠ ").into());
                         return Err(GaveUp(why).into());
                     }
-                    // fork: the work may be another's by now.
-                    if !crate::companion::may_post(&thread_channel.channel_id).await {
+                    // fork: what a bot said may need no answer: then nothing is posted, nor what it took to see that. A
+                    // person always gets one, but where the agent was told that their message may be for another bot.
+                    let unanswered = (may_go_unanswered || !to.is_empty())
+                        && response_error.is_none()
+                        && select_delivery_text(&text_buf, answer_start, false).trim_start_matches(RESET_NOTICE).trim() == NO_REPLY;
+                    // fork: the work may be another's by now. Of a turn that says nothing it isn't asked: no answer is held back.
+                    if !unanswered && !crate::companion::may_post(&thread_channel.channel_id).await {
                         if let Some(msg) = placeholder_slot.and_then(|slot| slot.lock().unwrap().take()) {
                             let _ = adapter.delete_message(&msg).await;
                         }
@@ -1478,11 +1489,6 @@ impl AdapterRouter {
                     // FULL buffer (they sit at output start, which the slice may
                     // drop) so a leading [[reply_to:...]] survives the narration
                     // it was emitted alongside.
-                    // fork: what a bot said may need no answer: then nothing is posted, nor what it took to see that. A
-                    // person always gets one, but where the agent was told that their message may be for another bot.
-                    let unanswered = (may_go_unanswered || !to.is_empty())
-                        && response_error.is_none()
-                        && select_delivery_text(&text_buf, answer_start, false).trim_start_matches(RESET_NOTICE).trim() == NO_REPLY;
                     let (mut directives, text_buf) =
                         split_delivery(&text_buf, answer_start, keep_full_text);
                     // The session-reset notice lives at the head of the buffer; a

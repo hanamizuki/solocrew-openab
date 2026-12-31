@@ -8,9 +8,10 @@
 //! ends with that once OpenAB does, as nobody has to wait any more.
 //!
 //! What was unfinished then stays, from the next start on after `left `, until the bot is connected and goes on with it
-//! (`Handler::goes_on`), where it is `again` for `prompt`: once, so that nothing is done over and over. A message that is cut
-//! off then too is said to have stopped, in a line of the bot's own there, which `told <conversation> <that line's
-//! message>` keeps until the next answer. Whoever wants none of it gone on with takes the file away while OpenAB is off.
+//! (`Handler::goes_on`): once, so that nothing is done over and over. From when the agent has it again it is `again` for
+//! `prompt`. A message that is cut off then too is said to have stopped, in a line of the bot's own there, which `told
+//! <conversation> <that line's message>` keeps until the next answer. Whoever wants none of it gone on with takes the file
+//! away while OpenAB is off.
 //! Without the variable none of this is.
 
 use crate::adapter::{ChannelRef, ChatAdapter, MessageRef};
@@ -90,6 +91,13 @@ async fn no_more_goes_out(posting: &'static RwLock<()>) -> JoinSet<()> {
 pub fn call_off(conversation: &str) {
     if let Some(busy) = BUSY.get() {
         busy.call_off(conversation);
+    }
+}
+
+/// What was said there before that message and isn't done doesn't get to the agent any more: nor does it after a restart.
+pub fn drop_before(conversation: &str, before: u64) {
+    if let Some(busy) = BUSY.get() {
+        busy.drop_before(conversation, before);
     }
 }
 
@@ -213,9 +221,7 @@ impl Busy {
             let new = || On { conversation: conversation.into(), message: message.into(), ..On::default() };
             let on = was.clone().unwrap_or_else(new);
             state.count += 1;
-            // The agent never had one that only waited: that isn't given up on however often OpenAB ends.
-            let is_again = was.as_ref().is_some_and(|was| was.is_given || was.is_again);
-            state.going.insert(state.count, On { since, is_again, ..on });
+            state.going.insert(state.count, On { since, ..on });
             (state.count, was)
         });
         Work { busy: self.clone(), key, was }
@@ -228,9 +234,25 @@ impl Busy {
     fn call_off(&self, conversation: &str) {
         self.change(|state| {
             for on in state.going.values_mut().filter(|on| on.is_given && on.conversation == conversation) {
-                *on = On { since: on.since, ..On::default() };
+                on.is_nobodys();
             }
         });
+    }
+
+    fn drop_before(&self, conversation: &str, before: u64) {
+        self.change(|state| {
+            let is_before = |on: &On| on.message.parse::<u64>().is_ok_and(|id| id < before);
+            for on in state.going.values_mut().filter(|on| on.conversation == conversation && is_before(on)) {
+                on.is_nobodys();
+            }
+        });
+    }
+}
+
+impl On {
+    /// It is over, as far as anyone after a restart is concerned.
+    fn is_nobodys(&mut self) {
+        *self = On { since: self.since, ..On::default() };
     }
 }
 
@@ -245,9 +267,13 @@ impl Work {
         self.change(|on| on.conversation = conversation.into());
     }
 
-    /// The agent has it now.
+    /// The agent has it now: once more, where it had it before it was cut off. One that only waited isn't given up on,
+    /// however often OpenAB ends.
     pub fn is_given(&self) {
-        self.change(|on| on.is_given = true);
+        self.change(|on| {
+            on.is_again |= on.is_given;
+            on.is_given = true;
+        });
     }
 
     /// It gave up without a network, and goes on now, as it would after a restart.
@@ -368,6 +394,13 @@ mod tests {
         // In its thread, although it was posted in the channel above.
         let again = busy.begin(Some(("70", "802")));
         assert!(again.was().is_some_and(|was| was.is_given && !was.is_again && was.conversation == "78"));
+        // It waits for its turn, and OpenAB ends once more: the agent hasn't gone on with it yet.
+        assert_eq!(said(&file), ["prompt 78 802 given", "left prompt 79 803", "told 77 900"]);
+        std::mem::forget(again);
+        let busy = Busy::new(file.clone());
+        assert!(busy.state().left.iter().all(|on| !on.is_again));
+        let again = busy.begin(Some(("70", "802")));
+        again.is_given();
         assert_eq!(said(&file), ["again 78 802 given", "left prompt 79 803", "told 77 900"]);
         assert_eq!(busy.begin(Some(("70", "804"))).was(), None, "another one");
 
@@ -392,6 +425,20 @@ mod tests {
         assert_eq!(said(&file), ["prompt", "prompt 77 802", "prompt 78 803 given"]);
         std::mem::forget(all);
         assert_eq!(Busy::new(file).state().left.iter().map(|on| on.message.as_str()).collect::<Vec<_>>(), ["802", "803"]);
+    }
+
+    /// A file of it may still be on its way, so that the agent has none of it, or it waits to be gone on with.
+    #[test]
+    fn what_was_said_before_a_cancel_isnt_begun_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("openab-turns");
+        let busy = Busy::new(file.clone());
+        let all = [("77", "801"), ("77", "802"), ("77", "804"), ("78", "801")].map(|on| busy.begin(Some(on)));
+        all[1].is_given();
+        busy.drop_before("77", 803);
+        std::mem::forget(all);
+        let left: Vec<_> = Busy::new(file).state().left.iter().map(|on| (on.conversation.clone(), on.message.clone())).collect();
+        assert_eq!(left, [("77".to_string(), "804".to_string()), ("78".to_string(), "801".to_string())]);
     }
 
     #[test]

@@ -85,7 +85,15 @@ impl Lines {
         let count = count.sum();
         drop(waiting);
         self.0.moved.notify_waiters();
+        crate::busy::drop_before(&channel.to_string(), before.get());
         count
+    }
+
+    /// Whether something said there before that one is still on its way to the agent.
+    pub(crate) fn has_before(&self, channel: ChannelId, id: MessageId) -> bool {
+        let waiting = self.0.waiting.lock().unwrap();
+        let mut lines = waiting.iter().filter(|((its, _), _)| *its == channel);
+        lines.any(|(_, line)| line.range(..id).any(|(_, its)| its.is_for_agent && !its.is_called_off))
     }
 
     /// Its place in line, before anything is awaited: whoever has it is to let go of it.
@@ -194,7 +202,11 @@ mod tests {
         // The first is still being read, the second only waits for that. The third is the reset.
         all[1].is_for_agent();
         assert!(all[1].first().now_or_never().is_none() && all[3].first().now_or_never().is_none());
+        // What a mention alone, said after it, would be about.
+        let has_before = |id| lines.has_before(ChannelId::new(1), MessageId::new(id));
+        assert!(has_before(4) && !has_before(2) && !lines.has_before(ChannelId::new(2), MessageId::new(4)));
         assert_eq!(lines.call_off(ChannelId::new(1), MessageId::new(3)), 1);
+        assert!(!has_before(4));
         assert_eq!((all[0].first().now_or_never(), all[1].first().now_or_never()), (Some(false), Some(false)));
         let mut all = all.into_iter();
         drop((all.next(), all.next(), all.next()));

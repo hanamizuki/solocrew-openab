@@ -1327,7 +1327,9 @@ impl EventHandler for Handler {
         let mut msg = msg;
         msg.guild_id = guild;
         let in_home = msg.guild_id.is_some()
-            && in_home_channel(channel_id, structural_parent_id, &self.home_channels);
+            && in_home_channel(channel_id, structural_parent_id, &self.home_channels)
+            // fork: there the program says who is heard: a task that went to another bot is that one's.
+            && !crate::companion::has(&structural_parent_id.unwrap_or(channel_id).to_string());
 
         // fork: with `owner_bots`, what a person says to another bot there is that one's to answer. One that speaks of another
         // further on may still be for this one: it comes with a note (`also_mentions`, below).
@@ -1846,7 +1848,8 @@ impl EventHandler for Handler {
             && !(is_mentioned
                 && !msg.content.is_empty()
                 && thread_history.is_some()
-                && !self.router.pool().is_at_work(&format!("discord:{}", msg.channel_id)))
+                && !self.router.pool().is_at_work(&format!("discord:{}", msg.channel_id))
+                && !self.lines.has_before(msg.channel_id, msg.id))
         {
             return;
         }
@@ -2105,6 +2108,13 @@ impl EventHandler for Handler {
                 Ok(ch) => ch,
                 Err(e) => {
                     error!("failed to create thread: {e}");
+                    // fork: said where it was asked. Not to a bot, which may answer that, and be told the same again.
+                    if let Some(why) = why_no_thread(&e, self.chinese).filter(|_| !msg.author.bot) {
+                        let here = in_place_channel(msg.channel_id, None);
+                        if let Err(e) = adapter.send_message_with_reply(&here, why, &msg.id.to_string()).await {
+                            warn!(channel_id = %msg.channel_id, error = %e, "couldn't say that no thread was opened");
+                        }
+                    }
                     return;
                 }
             }
@@ -3265,20 +3275,14 @@ impl Handler {
 
     /// Stop what the session of a thread or DM is doing, and say how that went.
     async fn cancel(&self, channel_id: &str, id: MessageId) -> String {
-        let thread_key = format!("discord:{channel_id}");
         crate::busy::call_off(channel_id); // fork
-        let pool = self.router.pool();
-        // fork: while the agent has none of it, as all of it waits for a place or a file, all that was said before is off.
-        let is_under_way = pool.is_at_work(&thread_key) && !pool.places().is_pending(&thread_key);
-        let waits = !is_under_way && self.drop_waiting(channel_id, id) > 0;
-        let at_work = is_under_way || waits;
-        let sent = if waits { Ok(()) } else { pool.cancel_session(&thread_key).await };
-        match sent {
+        let on_its_way = || self.call_off(channel_id, id);
+        match self.dispatcher.cancel(self.router.pool(), "discord", channel_id, on_its_way).await {
             // fork: in Chinese by `[discord] locale`. Without an I/O error, there is no session.
-            Ok(()) if self.chinese && at_work => "🛑 收到，目前的工作會停下來。".to_string(),
-            Ok(()) if self.chinese => "⚠️ 這裡沒有進行中的工作。".to_string(),
+            Ok(true) if self.chinese => "🛑 收到，目前的工作會停下來。".to_string(),
+            Ok(false) if self.chinese => "⚠️ 這裡沒有進行中的工作。".to_string(),
             Err(e) if self.chinese && !e.is::<std::io::Error>() => "⚠️ 這裡沒有進行中的工作。".to_string(),
-            Ok(()) => "🛑 Cancel signal sent.".to_string(),
+            Ok(_) => "🛑 Cancel signal sent.".to_string(),
             Err(e) => format!("⚠️ {e}"),
         }
     }
@@ -4830,6 +4834,32 @@ fn is_thread_already_exists_error(err: &anyhow::Error) -> bool {
     let msg = err.to_string();
     // fork: a Discord-compatible server may name its errors where Discord numbers them.
     ["160004", "already been created", "THREAD_ALREADY_CREATED_FOR_MESSAGE"].iter().any(|said| msg.contains(said))
+}
+
+/// fork: what is said where a message got no thread, and so no answer; nothing where the message is gone.
+fn why_no_thread(e: &anyhow::Error, chinese: bool) -> Option<&'static str> {
+    let status = match e.downcast_ref() {
+        Some(serenity::Error::Http(e)) => e.status_code().map(|status| status.as_u16()),
+        _ => None,
+    };
+    // Discord says it in words, and a server that names its errors has the name in what Serenity couldn't read.
+    let is_full = ["MAX_ACTIVE_THREADS", "Maximum number of active threads"].iter().any(|said| e.to_string().contains(said));
+    let (english, in_chinese) = match status {
+        Some(404) => return None,
+        Some(403) => (
+            "⚠️ I can't answer: I'm not allowed to open a thread in this channel. Someone who manages it can let me.",
+            "⚠️ 我沒辦法回答：我在這個頻道沒有開討論串的權限，請管理頻道的人幫我打開。",
+        ),
+        _ if is_full => (
+            "⚠️ I can't answer: there are too many open threads. Archive some, then ask me again.",
+            "⚠️ 我沒辦法回答：開著的討論串太多了。先封存幾個，再跟我說一次。",
+        ),
+        _ => (
+            "⚠️ I couldn't open a thread to answer in. Please ask me again in a moment.",
+            "⚠️ 我開不了討論串，所以還沒回答。請過一下再跟我說一次。",
+        ),
+    };
+    Some(if chinese { in_chinese } else { english })
 }
 
 static ROLE_MENTION_RE: LazyLock<regex::Regex> =
@@ -7296,6 +7326,37 @@ done"#;
         for thread in [first, second] {
             assert!(is_thread_already_exists_error(&thread.unwrap_err()));
         }
+    }
+
+    /// Without a thread there is no answer: whoever asked is told why, as either server refuses it.
+    #[tokio::test]
+    async fn where_no_thread_can_be_opened_it_says_why() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let why = |status: &'static str, body: &'static str| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = sock.read(&mut [0u8; 4096]).await.unwrap();
+                let answer = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                sock.write_all(answer.as_bytes()).await.unwrap();
+            });
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let http = Arc::new(HttpBuilder::new("fake-test-token").client(client).proxy(&origin).ratelimiter_disabled(true).build());
+            let channel = in_place_channel(ChannelId::new(2), None);
+            let trigger = MessageRef { channel: channel.clone(), message_id: "3".into() };
+            let e = super::DiscordAdapter::new(http).create_thread(&channel, &trigger, "plans").await.unwrap_err();
+            [false, true].map(|chinese| why_no_thread(&e, chinese))
+        };
+        let says = |said: [Option<&str>; 2], english: &str, chinese: &str| {
+            assert!(said[0].unwrap().contains(english) && said[1].unwrap().contains(chinese), "{said:?}");
+        };
+        says(why("403 Forbidden", r#"{"code":"MISSING_PERMISSIONS","message":"No."}"#).await, "not allowed", "權限");
+        says(why("403 Forbidden", r#"{"code":50013,"message":"Missing Permissions"}"#).await, "not allowed", "權限");
+        says(why("400 Bad Request", r#"{"code":"MAX_ACTIVE_THREADS","message":"Full."}"#).await, "too many", "太多");
+        says(why("400 Bad Request", r#"{"code":160006,"message":"Maximum number of active threads reached"}"#).await, "too many", "太多");
+        says(why("500 Internal Server Error", "{}").await, "in a moment", "過一下");
+        assert_eq!(why("404 Not Found", r#"{"code":"UNKNOWN_MESSAGE","message":"Gone."}"#).await, [None, None]);
     }
 
     type Opened = anyhow::Result<(ChannelRef, Option<String>)>;

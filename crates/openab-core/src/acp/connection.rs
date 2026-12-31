@@ -997,6 +997,11 @@ impl AcpConnection {
     /// See #732.
     pub async fn abandon_request(&self, request_id: u64) {
         self.pending.lock().await.remove(&request_id);
+        self.session_cancel().await;
+    }
+
+    /// The `session/cancel` alone: the prompt's answer, which says that it was cancelled, is still to come.
+    pub async fn session_cancel(&self) {
         let Some(session_id) = self.acp_session_id.as_deref() else {
             return;
         };

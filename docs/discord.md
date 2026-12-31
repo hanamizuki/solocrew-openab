@@ -694,7 +694,7 @@ OpenAB's and the child's alone: whoever can write there speaks to the agent.
 |---|---|---|
 | `inbox/<digits>.json` | the child | `chat` and `text`; optionally `parent`, `asked_by` (user IDs), `stops`, `private`. The agent gets it as the bot's own message, never as a person's. With `stops`, what the agent is at in that chat and all that came there before is called off first. Lower numbers go first, one at a time in each chat. One that was cut off is given again, three times in all |
 | `turns/<turn>.begins.json`, `.goes-on.json`, `.ends.json` | OpenAB | Every turn in a chat: what it is `from` (IDs of messages, or of the inbox), `by` whom (null when unknown), and in the end `ends` (`done`, `stopped`, `failed`), `why`, `problem` (`limit`, `signed-out`) and `answer`, the last message it posted. The child deletes what it has read, and may read an end twice: it goes by `turn` |
-| `listens.json` | the child | `until` (milliseconds) and `chats`: where those who may talk to the bot needn't mention it until then. `channels`: where the bot never opens a thread itself |
+| `listens.json` | the child | `until` (milliseconds) and `chats`: where those who may talk to the bot needn't mention it until then. `channels`: where the bot never opens a thread itself, and only `chats` says where it needs no mention, not `home_channels` |
 
 Write each file whole, under another name first. `companion.cases.json` in `crates/openab-core/src` has examples.
 
@@ -704,7 +704,7 @@ goes on as if it had none of this.
 | Request | Answer |
 |---|---|
 | `openab/takes` `{chat, message}` | `false` for a message with a mention, in a thread or in one of `channels`, that the child sees to itself |
-| `openab/may_post` (the turn) | `false` when what the agent came to isn't wanted any more: nothing is posted |
+| `openab/may_post` (the turn) | `false` when what the agent came to isn't wanted any more: nothing is posted. Also asked before what was cut off by a restart is given to the agent again |
 | `openab/thread` `{channel, name, schedule}` | The ID of the thread for a schedule's report in one of `channels`. Within a minute; without one, the report is tried again later |
 
 It is told `openab/run` `{run, is_connected}` when it starts and whenever the bot's connection changes: with another

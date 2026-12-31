@@ -243,7 +243,7 @@ pub fn listens(chat: &str) -> bool {
     COMPANION.get().is_some_and(|companion| companion.listens().hears(chat, now_ms()))
 }
 
-/// Whether the threads there are the program's to open.
+/// Whether the threads there are the program's to open. It says who is heard there without a mention, too.
 pub fn has(channel: &str) -> bool {
     COMPANION.get().is_some_and(|companion| companion.listens().channels.contains(channel))
 }
@@ -256,7 +256,11 @@ pub async fn takes(chat: &str, message: &str) -> bool {
 /// Whether what the agent came to in its turn there is still wanted.
 pub async fn may_post(chat: &str) -> bool {
     let Some(turn) = facts(chat) else { return true };
-    ask("openab/may_post", turn, QUESTION).await != Some(json!(false))
+    is_wanted(turn).await
+}
+
+async fn is_wanted(what: Value) -> bool {
+    ask("openab/may_post", what, QUESTION).await != Some(json!(false))
 }
 
 /// The thread there for what a schedule reports.
@@ -653,7 +657,9 @@ mod at_server {
             if asked.text.trim().is_empty() {
                 return given.over("done", None);
             }
-            if is_called_off(&asked.chat, given.came) {
+            // It may have become another's while OpenAB was off, and what the agent does by the time that is stopped is done.
+            let is_wanted = asked.times == 0 || is_wanted(json!({"chat": asked.chat})).await;
+            if !is_wanted || is_called_off(&asked.chat, given.came) {
                 return given.over("stopped", None);
             }
             let (me, name) = {
@@ -792,7 +798,9 @@ mod tests {
             .map(|name| {
                 let mut what: Value = serde_json::from_slice(&std::fs::read(companion.folder.join("turns").join(name)).unwrap()).unwrap();
                 assert!(what["turn"].as_u64().is_some_and(|turn| turn > 0));
-                ["turn", "at"].map(|key| what.as_object_mut().unwrap().remove(key));
+                for key in ["turn", "at"] {
+                    what.as_object_mut().unwrap().remove(key);
+                }
                 what
             })
             .collect()

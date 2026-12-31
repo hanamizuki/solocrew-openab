@@ -636,8 +636,8 @@ async fn try_handle_slash_command(
         return Some(msg);
     }
     if trimmed == "/cancel" {
-        let msg = match router.pool().cancel_session(&thread_key).await {
-            Ok(()) => "🛑 Cancel signal sent.".to_string(),
+        let msg = match dispatcher.cancel(router.pool(), event.platform.as_str(), conv_id.as_ref(), || 0).await {
+            Ok(_) => "🛑 Cancel signal sent.".to_string(),
             Err(e) => format!("⚠️ {e}"),
         };
         return Some(msg);

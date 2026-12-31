@@ -162,6 +162,7 @@ async fn errors_stay_busy_until_the_asking_bot_is_notified() {
                     10,
                     100,
                     Duration::from_secs(1),
+                    Default::default(),
                 )
                 .await;
                 NOTICES.with(|sent| {
