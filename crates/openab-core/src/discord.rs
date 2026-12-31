@@ -1744,9 +1744,6 @@ impl EventHandler for Handler {
             tracing::debug!(message_id = %msg.id, "a message it took on before, ignoring");
             return;
         };
-        if route == Route::InPlace {
-            in_line.is_for_agent();
-        }
         let late = late.unwrap_or_default();
         let with = late.with.iter().filter_map(|id| self.taken.take_with(*id, msg.id.get()));
         let once: Vec<_> = with.chain([once]).collect();
@@ -1779,6 +1776,9 @@ impl EventHandler for Handler {
                 once.into_iter().for_each(crate::taken::Once::done);
                 return;
             }
+        }
+        if route == Route::InPlace {
+            in_line.is_for_agent();
         }
 
         // A message that starts a new session where it was posted, in a thread or forum post
@@ -1814,10 +1814,13 @@ impl EventHandler for Handler {
         // No text and no attachments → skip, unless the text was only a mention of the
         // bot, in a thread whose earlier messages give the turn its content. (System
         // messages that name the bot, such as it being added to or removed from a thread,
-        // have no text.)
+        // have no text.) fork: nor where what it would do is waiting for its turn, and would be done twice.
         if prompt.is_empty()
             && msg.attachments.is_empty()
-            && !(is_mentioned && !msg.content.is_empty() && thread_history.is_some())
+            && !(is_mentioned
+                && !msg.content.is_empty()
+                && thread_history.is_some()
+                && !self.router.pool().is_at_work(&format!("discord:{}", msg.channel_id)))
         {
             return;
         }
@@ -3237,11 +3240,12 @@ impl Handler {
     async fn cancel(&self, channel_id: &str, id: MessageId) -> String {
         let thread_key = format!("discord:{channel_id}");
         crate::busy::call_off(channel_id); // fork
-        let at_work = self.router.pool().is_at_work(&thread_key).await;
-        // fork: it hasn't got to the agent, as while a file comes.
-        let waits = !at_work && self.call_off(channel_id, id) > 0;
-        let at_work = at_work || waits;
-        let sent = if waits { Ok(()) } else { self.router.pool().cancel_session(&thread_key).await };
+        let pool = self.router.pool();
+        // fork: while the agent has none of it, as all of it waits for a place or a file, all that was said before is off.
+        let is_under_way = pool.is_at_work(&thread_key) && !pool.places().is_pending(&thread_key);
+        let waits = !is_under_way && self.drop_waiting(channel_id, id) > 0;
+        let at_work = is_under_way || waits;
+        let sent = if waits { Ok(()) } else { pool.cancel_session(&thread_key).await };
         match sent {
             // fork: in Chinese by `[discord] locale`. Without an I/O error, there is no session.
             Ok(()) if self.chinese && at_work => "🛑 收到，目前的工作會停下來。".to_string(),
@@ -4547,8 +4551,7 @@ async fn new_session_thread_history(
     // duplicate context, never lost context), and a saved session that fails to
     // resume starts without the history, as with the key off. Deciding in dispatch on a
     // pool outcome that tells a blank session from a resumed one would close both gaps.
-    // Like attachment downloads, the read runs before the message reaches the dispatcher,
-    // so back-to-back messages in a thread without a session can reach it in either order.
+    // fork: so does one behind another that waits for a place (`acp::places`).
     let read = msg
         .channel_id
         .messages(history.http, GetMessages::new().before(msg.id).limit(limit))
@@ -6208,10 +6211,12 @@ done"#;
                 assert_eq!(handler.typed_command(text, "500", "Writer", MessageId::new(1)).await.as_deref(), Some(says), "{text}");
                 assert!(!is_reset(says), "{says}");
             }
-            // The CLI never answers this, so the turn goes on.
-            pool.with_connection("discord:500", |c| Box::pin(async move { c.session_prompt(vec![]).await.map(drop) }))
-                .await
-                .unwrap();
+            // One that waits is called off. One that has begun keeps its place until its answer is posted.
+            let waits = pool.places().take("discord:500").await.unwrap();
+            let stops = handler.typed_command("/cancel", "500", "Writer", MessageId::new(1)).await;
+            assert!(stops.is_some_and(|says| says == at_work[0].1) && !waits.begins());
+            drop(waits);
+            let _under_way = pool.places().take("discord:500").await.filter(|place| place.begins()).unwrap();
             for (text, says) in at_work {
                 assert_eq!(handler.typed_command(text, "500", "Writer", MessageId::new(1)).await.as_deref(), Some(says), "{text}");
                 assert_eq!(is_reset(says), text == "/reset", "{says}");

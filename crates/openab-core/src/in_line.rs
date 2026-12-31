@@ -118,7 +118,7 @@ impl InLine {
                     return !its.is_called_off;
                 }
                 let Some((_, first)) = line.range_mut(..self.id).find(|(_, its)| !its.is_passed) else { return true };
-                let until = (*first.first_since.get_or_insert(asked)).max(asked) + ORDER;
+                let until = (*first.first_since.get_or_insert_with(Instant::now)).max(asked) + ORDER;
                 if Instant::now() >= until {
                     first.is_passed = true;
                     self.lines.0.moved.notify_waiters();
@@ -223,5 +223,21 @@ mod tests {
         assert_eq!(lines.place(&said(1, false)).first().now_or_never(), Some(true));
         lines.call_off(ChannelId::new(1), MessageId::new(4));
         assert_eq!(slow.first().now_or_never(), Some(false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn those_behind_one_that_takes_too_long_stay_in_order_whoever_asks_first() {
+        let (lines, went) = (Lines::default(), Mutex::new(Vec::new()));
+        let [_slow, second, third] = [1, 2, 3].map(|id| lines.place(&said(id, false)));
+        let goes = |its: InLine, after: u64| {
+            let went = &went;
+            async move {
+                tokio::time::sleep(Duration::from_secs(after)).await;
+                its.first().await;
+                went.lock().unwrap().push(its.id.get());
+            }
+        };
+        tokio::join!(goes(third, 0), goes(second, 1));
+        assert_eq!(*went.lock().unwrap(), [2, 3]);
     }
 }

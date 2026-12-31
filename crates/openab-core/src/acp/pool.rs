@@ -1052,10 +1052,9 @@ impl SessionPool {
         conn.set_config_option(config_id, value).await
     }
 
-    /// fork: whether a turn of the thread's session is under way.
-    pub async fn is_at_work(&self, thread_id: &str) -> bool {
-        let state = self.state.read().await;
-        self.places.is_pending(thread_id) || state.activity.get(thread_id).is_some_and(|activity| activity.in_flight())
+    /// fork: whether a turn of the thread's session waits or is under way, which it is until its answer is posted.
+    pub fn is_at_work(&self, thread_id: &str) -> bool {
+        self.places.is_pending(thread_id) || self.places.has(thread_id)
     }
 
     /// fork: how many conversations have a turn under way or waiting, but for those of schedules' runs.

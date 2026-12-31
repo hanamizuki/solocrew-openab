@@ -204,7 +204,7 @@ impl Busy {
     }
 
     fn begin(self: &Arc<Self>, on: Option<(&str, &str)>) -> Work {
-        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let (conversation, message) = on.unwrap_or_default();
         let (key, was) = self.change(|state| {
             let left = state.left.iter().position(|on| on.message == message);
@@ -212,7 +212,10 @@ impl Busy {
             let new = || On { conversation: conversation.into(), message: message.into(), ..On::default() };
             let on = was.clone().unwrap_or_else(new);
             state.count += 1;
-            state.going.insert(state.count, On { since, is_again: was.is_some(), ..on });
+            // The agent never had one that only waited: that isn't given up on however often OpenAB ends, until it is too old.
+            let since = was.as_ref().filter(|was| !was.is_given).map_or(now, |was| was.since);
+            let is_again = was.as_ref().is_some_and(|was| was.is_given || was.is_again);
+            state.going.insert(state.count, On { since, is_again, ..on });
             (state.count, was)
         });
         Work { busy: self.clone(), key, was }
@@ -368,8 +371,9 @@ mod tests {
         assert_eq!(said(&file), ["again 78 802 given", "left prompt 79 803", "told 77 900"]);
         assert_eq!(busy.begin(Some(("70", "804"))).was(), None, "another one");
 
-        // Killed: no `ok`, and not a third time.
-        std::mem::forget(again);
+        // Killed: no `ok`, and not a third time. One the agent never had is as it was.
+        let waits = busy.begin(Some(("79", "803")));
+        std::mem::forget((again, waits));
         let busy = Busy::new(file.clone());
         let left: Vec<_> = busy.state().left.iter().map(|on| (on.message.clone(), on.is_given, on.is_again)).collect();
         assert_eq!(left, [("802".to_string(), true, true), ("803".to_string(), false, false)]);
