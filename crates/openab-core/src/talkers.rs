@@ -5,10 +5,10 @@
 use serde::Deserialize;
 use serenity::http::Http;
 use serenity::model::channel::Message;
-use serenity::model::id::{GuildId, RoleId, UserId};
+use serenity::model::id::{ChannelId, GuildId, RoleId, UserId};
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use tracing::warn;
 
 /// How long the server's answer counts, which is how long someone taken out of the bot's channel can still talk to it. It is
@@ -28,10 +28,19 @@ struct Answer {
 
 #[derive(Deserialize)]
 struct Channel {
+    #[serde(default)]
+    channel_id: Option<ChannelId>,
     guild_id: GuildId,
+    /// Whether some of the guild may be kept from reading it. A server from before this leaves it out.
+    #[serde(default = "yes")]
+    closed_to_some: bool,
     /// The bot's own.
     #[serde(default)]
     home: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Default, Deserialize)]
@@ -57,6 +66,35 @@ impl Talkers {
         self.allows(http, me, Some(guild), msg.author.id, Some(&member.roles)).await
     }
 
+    /// Whether only some of the guild read `channel`, a thread's being the one it is in. A direct message is, which the server
+    /// lists none of, and so is one it doesn't say of, or can't be asked about.
+    pub async fn is_private(&self, http: &Http, me: UserId, channel: ChannelId) -> bool {
+        let last = self.answer(http, me).await;
+        let listed = last.as_ref().and_then(|(_, _, answer)| answer.channels.iter().find(|each| each.channel_id == Some(channel)));
+        listed.is_none_or(|each| each.closed_to_some)
+    }
+
+    /// The server's answer, asked for again once the last one no longer counts.
+    async fn answer(&self, http: &Http, me: UserId) -> MutexGuard<'_, Option<(SystemTime, Duration, Answer)>> {
+        // Held while the server is asked: what comes in meanwhile waits for the same answer, and goes on in its order.
+        let mut last = self.last.lock().await;
+        let counts = |(since, how_long, _): &(SystemTime, Duration, Answer)| since.elapsed().is_ok_and(|age| age < *how_long);
+        if !last.as_ref().is_some_and(counts) {
+            let now = SystemTime::now();
+            let Some(answer) = crate::owner_bots::ask(http, &format!("applications/{me}/solocrew/channels")).await else {
+                return last;
+            };
+            *last = Some(match answer {
+                Ok(answer) => (now, LOOK_AGAIN, answer),
+                Err(e) => {
+                    warn!(error = %e, "couldn't ask whom the bot's owner lets talk to it, so nobody else may for now");
+                    (SystemTime::now(), TRY_AGAIN, Answer::default())
+                }
+            });
+        }
+        last
+    }
+
     /// Gateway messages already have roles. For history the server has verified the named users' membership.
     pub(crate) async fn allows(
         &self,
@@ -67,22 +105,7 @@ impl Talkers {
         roles: Option<&[RoleId]>,
     ) -> bool {
         let Some(guild) = guild else { return false };
-        // Held while the server is asked: what comes in meanwhile waits for the same answer, and goes on in its order.
-        let mut last = self.last.lock().await;
-        let counts = |(since, how_long, _): &(SystemTime, Duration, Answer)| since.elapsed().is_ok_and(|age| age < *how_long);
-        if !last.as_ref().is_some_and(counts) {
-            let now = SystemTime::now();
-            let Some(answer) = crate::owner_bots::ask(http, &format!("applications/{me}/solocrew/channels")).await else {
-                return false;
-            };
-            *last = Some(match answer {
-                Ok(answer) => (now, LOOK_AGAIN, answer),
-                Err(e) => {
-                    warn!(error = %e, "couldn't ask whom the bot's owner lets talk to it, so nobody else may for now");
-                    (SystemTime::now(), TRY_AGAIN, Answer::default())
-                }
-            });
-        }
+        let last = self.answer(http, me).await;
         let Some((_, _, answer)) = last.as_ref() else { return false };
         if !answer.channels.iter().any(|channel| channel.home && channel.guild_id == guild) {
             return false;
@@ -170,8 +193,8 @@ mod tests {
     fn list(role_ids: Value, user_ids: Value) -> Value {
         json!({
             "channels": [
-                {"channel_id": "1", "guild_id": ELSEWHERE.to_string(), "name": "news", "home": false, "private": false},
-                {"channel_id": "2", "guild_id": TEAM.to_string(), "name": "writer", "home": true, "private": true},
+                {"channel_id": "1", "guild_id": ELSEWHERE.to_string(), "name": "news", "home": false, "private": false, "closed_to_some": false},
+                {"channel_id": "2", "guild_id": TEAM.to_string(), "name": "writer", "home": true, "private": false, "closed_to_some": true},
             ],
             "peer_ids": [], "takes_others": true,
             "talkers": {"role_ids": role_ids, "user_ids": user_ids},
@@ -298,6 +321,26 @@ mod tests {
         let (one, two, three) = tokio::join!(may(&talkers, &http, sam()), may(&talkers, &http, sam()), may(&talkers, &http, sam()));
         assert!(one && two && three);
         assert_eq!(asked(&server), 5);
+    }
+
+    #[tokio::test]
+    async fn only_a_channel_the_server_says_all_read_is_not_private() {
+        let mut before = list(json!([]), json!([]));
+        before["channels"][0].as_object_mut().unwrap().remove("closed_to_some");
+        let now = || list(json!([]), json!([]));
+        for (what, status, answer, channel, private) in [
+            ("open to all", "200 OK", now(), 1, false),
+            ("closed to some", "200 OK", now(), 2, true),
+            ("a direct message, or one it isn't in", "200 OK", now(), 3, true),
+            ("a server that doesn't say", "200 OK", before, 1, true),
+            ("a server that can't be asked", "500 Internal Server Error", now(), 1, true),
+        ] {
+            let (http, _) = server(status, answer).await;
+            assert_eq!(Talkers::default().is_private(&http, ME, ChannelId::new(channel)).await, private, "{what}");
+        }
+        // Discord itself, which isn't asked.
+        let http = HttpBuilder::new("fake-test-token").build();
+        assert!(Talkers::default().is_private(&http, ME, ChannelId::new(1)).await);
     }
 
     #[test]

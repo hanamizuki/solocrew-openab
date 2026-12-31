@@ -1820,7 +1820,7 @@ impl EventHandler for Handler {
             .and_then(|m| m.nick.as_ref())
             .or(msg.author.global_name.as_ref())
             .unwrap_or(&msg.author.name);
-        let sender = build_sender_context(
+        let mut sender = build_sender_context(
             &msg.author.id.to_string(),
             &msg.author.name,
             display_name,
@@ -1831,6 +1831,12 @@ impl EventHandler for Handler {
             &msg.id.to_string(),
             &bot_id.to_string(),
         );
+        // fork: what it keeps for later goes by these: its owner's word alone, and nothing said where only some read it.
+        if let Some(talkers) = &self.talkers {
+            sender.from_owner = Some(self.allowed_users.contains(&msg.author.id.get()));
+            let in_private_thread = kind == Some(serenity::model::channel::ChannelType::PrivateThread);
+            sender.private = Some(in_private_thread || talkers.is_private(&ctx.http, bot_id, channel).await);
+        }
         // Build extra content blocks from attachments (audio -> STT, text -> inline,
         // image -> encode, video -> URL for agent-side inspection).
         let mut extra_blocks = Vec::new();
@@ -2117,7 +2123,6 @@ impl EventHandler for Handler {
         // Backfill thread_id: when OAB just created a new thread, the sender
         // was built before the thread existed. Patch it so the agent sees
         // thread_id on the very first turn.
-        let mut sender = sender;
         if sender.thread_id.is_none() && thread_channel.parent_id.is_some() {
             sender.thread_id = Some(thread_channel.channel_id.clone());
         }
@@ -4857,8 +4862,8 @@ fn replied_to(msg: &Message, bot_id: UserId) -> Option<Replied> {
     })
 }
 
-/// `sender` as the agent reads it, with the message its reply answers. Someone else may have written that one, so nothing
-/// in it can end the `<sender_context>` it is read in.
+/// `sender` as the agent reads it, with the message its reply answers. Someone else may have written that one, and chose the
+/// names, so nothing in it can end the `<sender_context>` it is read in.
 fn sender_json(sender: &SenderContext, replied: Option<Replied>) -> String {
     #[derive(serde::Serialize)]
     struct Sent<'a> {
@@ -4867,12 +4872,8 @@ fn sender_json(sender: &SenderContext, replied: Option<Replied>) -> String {
         #[serde(flatten)]
         replied: Option<Replied>,
     }
-    let quotes = replied.is_some();
     let json = serde_json::to_string(&Sent { sender, replied }).unwrap();
-    match quotes {
-        true => json.replace('<', "\\u003c").replace('>', "\\u003e"),
-        false => json,
-    }
+    json.replace('<', "\\u003c").replace('>', "\\u003e")
 }
 
 /// Build a `SenderContext` for Discord messages.
@@ -4912,6 +4913,8 @@ fn build_sender_context(
         timestamp: Some(timestamp.to_string()),
         message_id: Some(message_id.to_string()),
         receiver_id: Some(receiver_id.to_string()),
+        from_owner: None,
+        private: None,
     }
 }
 

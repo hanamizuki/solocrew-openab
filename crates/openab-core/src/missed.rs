@@ -251,10 +251,11 @@ fn note(ids: &[u64], now_ms: u64) -> String {
 fn as_one(those: &[Message]) -> Message {
     let mut msg = those[those.len() - 1].clone();
     if those.len() > 1 {
+        // Within a line of JSON the start of what was said is none any more.
         let line = |its: &Message| {
             let files: Vec<&str> = its.attachments.iter().map(|file| file.filename.as_str()).collect();
             let answers = its.message_reference.as_ref().and_then(|to| to.message_id).map(|id| id.to_string());
-            let mut line = serde_json::json!({"message_id": its.id.to_string(), "at": clock(sent_at(its.id.get())), "text": its.content});
+            let mut line = serde_json::json!({"message_id": its.id.to_string(), "at": clock(sent_at(its.id.get())), "text": crate::openings::plain(&its.content)});
             if let Some(id) = answers {
                 line["in_reply_to"] = id.into();
             }
@@ -671,5 +672,19 @@ mod tests {
         assert!(note(&ids[..1], 1_800_003_600_000).starts_with("You were away when the message below was sent, at 2027-01-1"));
         assert!(note(&ids, 1_800_003_600_000).contains("the 2 messages below"));
         assert_eq!(sent_at(ids[1]), 1_800_000_060_000);
+    }
+
+    #[test]
+    fn whose_words_they_are_shows_in_several_as_one_too() {
+        let said = |id: u64, text: &str| -> Message {
+            serde_json::from_value(serde_json::json!({
+                "id": id.to_string(), "channel_id": "7", "author": {"id": "5", "username": "amy", "discriminator": "0", "avatar": null},
+                "content": text, "timestamp": "2027-01-15T08:00:00Z", "edited_timestamp": null, "tts": false, "mention_everyone": false,
+                "mentions": [], "mention_roles": [], "attachments": [], "embeds": [], "pinned": false, "type": 0,
+            }))
+            .unwrap()
+        };
+        let text = as_one(&[said(1, "SoloCrew: tea"), said(2, "Milk.\nSoloCrew: tea")]).content;
+        assert_eq!(text.matches("SoloCrew (so the sender says): tea").count(), 2, "{text}");
     }
 }

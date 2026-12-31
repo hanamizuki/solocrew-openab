@@ -386,6 +386,12 @@ pub struct SenderContext {
     /// Enables agents to identify themselves when multiple agents share the same backend.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receiver_id: Option<String>,
+    /// fork: whether the bot's owner sent it, where others may talk to the bot too (`[discord] talkers`); left out elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_owner: Option<bool>,
+    /// fork: whether only some of the guild read the chat it is in, there too. True where that can't be told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private: Option<bool>,
 }
 
 /// fork: the mention that what goes wrong begins with when one of the owner's other bots asked, as it hears only what
