@@ -22,25 +22,23 @@ fn key(msg: &Message) -> Key {
     (msg.channel_id, msg.author.bot.then_some(msg.author.id))
 }
 
-/// What was said there and is still on its way to the agent.
-struct Line {
-    ids: BTreeMap<MessageId, Waits>,
-    /// Since when the first of them is that.
-    since: Instant,
-}
-
+/// One that was said there and is still on its way to the agent.
 #[derive(Default)]
 struct Waits {
     /// How many are at it: a server may send one again, and an edit brings another bot's again.
     by: usize,
-    /// It would go to the agent now, were it the first.
-    is_ready: bool,
+    /// It is for the agent, in that chat.
+    is_for_agent: bool,
     is_called_off: bool,
+    /// Since when the next one waits for it as the first.
+    first_since: Option<Instant>,
+    /// It held up the next one long enough, and comes after it now.
+    is_passed: bool,
 }
 
 #[derive(Default)]
 struct All {
-    waiting: Mutex<HashMap<Key, Line>>,
+    waiting: Mutex<HashMap<Key, BTreeMap<MessageId, Waits>>>,
     moved: Notify,
     /// Which connection says what comes.
     connection: AtomicU64,
@@ -72,26 +70,22 @@ impl Lines {
 
     fn add(&self, key: Key, id: MessageId, by: usize) {
         let mut waiting = self.0.waiting.lock().unwrap();
-        let line = waiting.entry(key).or_insert_with(|| Line { ids: BTreeMap::new(), since: Instant::now() });
-        if line.ids.keys().next().is_some_and(|first| id < *first) {
-            line.since = Instant::now();
-        }
-        line.ids.entry(id).or_default().by += by;
+        waiting.entry(key).or_default().entry(id).or_default().by += by;
     }
 
-    /// What was said there before that one doesn't go to the agent. Gives how much of it was ready to.
+    /// What was said there before that one doesn't go to the agent. Gives how much of it was for the agent.
     pub(crate) fn call_off(&self, channel: ChannelId, before: MessageId) -> usize {
         let mut waiting = self.0.waiting.lock().unwrap();
         let lines = waiting.iter_mut().filter(|((its, _), _)| *its == channel);
-        let those = lines.flat_map(|(_, line)| line.ids.range_mut(..before)).filter(|(_, its)| !its.is_called_off);
-        let ready = those.map(|(_, its)| {
+        let those = lines.flat_map(|(_, line)| line.range_mut(..before)).filter(|(_, its)| !its.is_called_off);
+        let count = those.map(|(_, its)| {
             its.is_called_off = true;
-            usize::from(its.is_ready)
+            usize::from(its.is_for_agent)
         });
-        let ready = ready.sum();
+        let count = count.sum();
         drop(waiting);
         self.0.moved.notify_waiters();
-        ready
+        count
     }
 
     /// Its place in line, before anything is awaited: whoever has it is to let go of it.
@@ -102,6 +96,13 @@ impl Lines {
 }
 
 impl InLine {
+    /// The bot takes it on, in that chat.
+    pub(crate) fn is_for_agent(&self) {
+        if let Some(its) = self.lines.0.waiting.lock().unwrap().get_mut(&self.key).and_then(|line| line.get_mut(&self.id)) {
+            its.is_for_agent = true;
+        }
+    }
+
     /// Waits for those said before it. `false` where it was called off by then.
     pub(crate) async fn first(&self) -> bool {
         // All may have waited for what was missed until now: those before it get their time from here on.
@@ -113,17 +114,13 @@ impl InLine {
             let until = {
                 let mut waiting = self.lines.0.waiting.lock().unwrap();
                 let Some(line) = waiting.get_mut(&self.key) else { return true };
-                let first = line.ids.keys().next().copied();
-                // Not among them: it held up the next one long enough, and comes after it now.
-                let Some(its) = line.ids.get_mut(&self.id) else { return true };
-                if its.is_called_off || first == Some(self.id) {
+                if let Some(its) = line.get(&self.id).filter(|its| its.is_called_off || its.is_passed) {
                     return !its.is_called_off;
                 }
-                its.is_ready = true;
-                let until = line.since.max(asked) + ORDER;
+                let Some((_, first)) = line.range_mut(..self.id).find(|(_, its)| !its.is_passed) else { return true };
+                let until = (*first.first_since.get_or_insert(asked)).max(asked) + ORDER;
                 if Instant::now() >= until {
-                    line.ids.pop_first();
-                    line.since = Instant::now();
+                    first.is_passed = true;
                     self.lines.0.moved.notify_waiters();
                     continue;
                 }
@@ -138,17 +135,13 @@ impl Drop for InLine {
     fn drop(&mut self) {
         let mut waiting = self.lines.0.waiting.lock().unwrap();
         if let Some(line) = waiting.get_mut(&self.key) {
-            let is_first = line.ids.keys().next() == Some(&self.id);
-            if let Some(its) = line.ids.get_mut(&self.id) {
-                its.by -= 1;
+            if let Some(its) = line.get_mut(&self.id) {
+                its.by = its.by.saturating_sub(1);
                 if its.by == 0 {
-                    line.ids.remove(&self.id);
-                    if is_first {
-                        line.since = Instant::now();
-                    }
+                    line.remove(&self.id);
                 }
             }
-            if line.ids.is_empty() {
+            if line.is_empty() {
                 waiting.remove(&self.key);
             }
         }
@@ -198,8 +191,9 @@ mod tests {
     async fn what_was_said_before_a_reset_is_called_off_wherever_it_is_and_what_comes_after_is_not() {
         let lines = Lines::default();
         let all: Vec<_> = (1..=4).map(|id| lines.place(&said(id, false))).collect();
-        assert!(all[1].first().now_or_never().is_none() && all[3].first().now_or_never().is_none());
         // The first is still being read, the second only waits for that. The third is the reset.
+        all[1].is_for_agent();
+        assert!(all[1].first().now_or_never().is_none() && all[3].first().now_or_never().is_none());
         assert_eq!(lines.call_off(ChannelId::new(1), MessageId::new(3)), 1);
         assert_eq!((all[0].first().now_or_never(), all[1].first().now_or_never()), (Some(false), Some(false)));
         let mut all = all.into_iter();
@@ -210,7 +204,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn one_that_takes_too_long_holds_up_nobody_for_good() {
         let lines = Lines::default();
-        let (_slow, second, third) = (lines.place(&said(1, false)), lines.place(&said(2, false)), lines.place(&said(3, false)));
+        let (slow, second, third) = (lines.place(&said(1, false)), lines.place(&said(2, false)), lines.place(&said(3, false)));
         // What was missed took its time, for all of them.
         tokio::time::sleep(ORDER * 3).await;
         let began = Instant::now();
@@ -225,5 +219,9 @@ mod tests {
                 assert_eq!(began.elapsed(), ORDER);
             },
         );
+        // It comes after them, unless there was a reset by then.
+        assert_eq!(lines.place(&said(1, false)).first().now_or_never(), Some(true));
+        lines.call_off(ChannelId::new(1), MessageId::new(4));
+        assert_eq!(slow.first().now_or_never(), Some(false));
     }
 }

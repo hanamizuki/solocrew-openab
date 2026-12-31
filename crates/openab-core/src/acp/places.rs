@@ -11,9 +11,12 @@ struct Taken {
     /// Several turns of one conversation wait for each other in the one place it has.
     by: usize,
     id: u64,
-    /// The agent has it: what stops it from then on is the agent's to do.
+    /// The last one there. Each is a number, higher than all before.
+    last: u64,
+    /// The agent has one: what stops it from then on is the agent's to do.
     has_begun: bool,
-    is_called_off: bool,
+    /// None begins up to this one.
+    called_off: u64,
 }
 
 struct All {
@@ -31,6 +34,7 @@ pub struct Place {
     all: Places,
     key: String,
     id: u64,
+    turn: u64,
 }
 
 impl Places {
@@ -42,12 +46,14 @@ impl Places {
     fn sit(&self, key: &str, permit: Option<OwnedSemaphorePermit>) -> Option<Place> {
         let (taken, last) = &mut *self.0.taken.lock().unwrap();
         if let Some(its) = taken.get_mut(key) {
+            *last += 1;
             its.by += 1;
-            return Some(Place { all: self.clone(), key: key.into(), id: its.id });
+            its.last = *last;
+            return Some(Place { all: self.clone(), key: key.into(), id: its.id, turn: *last });
         }
         *last += 1;
-        taken.insert(key.into(), Taken { _permit: permit?, by: 1, id: *last, has_begun: false, is_called_off: false });
-        Some(Place { all: self.clone(), key: key.into(), id: *last })
+        taken.insert(key.into(), Taken { _permit: permit?, by: 1, id: *last, last: *last, has_begun: false, called_off: 0 });
+        Some(Place { all: self.clone(), key: key.into(), id: *last, turn: *last })
     }
 
     /// `None` where it was called off while it waited.
@@ -72,15 +78,15 @@ impl Places {
     /// Whether that conversation has a turn that hasn't begun: one that waits for a place, or whose session is made ready.
     pub fn is_pending(&self, key: &str) -> bool {
         self.0.waiting.lock().unwrap().iter().any(|(whose, its)| whose == key && !its.is_closed())
-            || self.0.taken.lock().unwrap().0.get(key).is_some_and(|its| !its.has_begun && !its.is_called_off)
+            || self.0.taken.lock().unwrap().0.get(key).is_some_and(|its| !its.has_begun && its.last > its.called_off)
     }
 
     /// None of those begins any more. Whether there was one.
     pub fn call_off(&self, key: &str) -> bool {
         let is_pending = self.is_pending(key);
         self.0.waiting.lock().unwrap().retain(|(whose, _)| whose != key);
-        if let Some(its) = self.0.taken.lock().unwrap().0.get_mut(key) {
-            its.is_called_off |= !its.has_begun;
+        if let Some(its) = self.0.taken.lock().unwrap().0.get_mut(key).filter(|its| !its.has_begun) {
+            its.called_off = its.last;
         }
         is_pending
     }
@@ -113,8 +119,14 @@ impl Place {
     pub fn begins(&self) -> bool {
         let taken = &mut self.all.0.taken.lock().unwrap().0;
         let Some(its) = taken.get_mut(&self.key).filter(|its| its.id == self.id) else { return true };
-        its.has_begun |= !its.is_called_off;
-        !its.is_called_off
+        let begins = self.turn > its.called_off;
+        its.has_begun |= begins;
+        begins
+    }
+
+    /// Whether no other turn is there or about to be.
+    pub fn is_alone(&self) -> bool {
+        self.all.0.taken.lock().unwrap().0.get(&self.key).is_some_and(|its| its.id == self.id && its.by == 1)
     }
 }
 
@@ -172,9 +184,12 @@ mod tests {
         assert!((&mut b).now_or_never().unwrap().is_none());
         // Nor does one begin whose session was still made ready. The next one there does.
         let c = places.try_take("c").unwrap();
-        assert!(places.call_off("c") && !c.begins());
+        assert!(places.call_off("c") && !places.is_pending("c"));
+        let next = places.try_take("c").unwrap();
+        assert!(places.is_pending("c") && !c.is_alone());
+        assert!(!c.begins() && next.begins());
         drop(c);
-        assert!(places.try_take("c").unwrap().begins());
+        assert!(next.is_alone());
     }
 
     #[test]

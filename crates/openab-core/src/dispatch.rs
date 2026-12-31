@@ -211,7 +211,22 @@ pub trait DispatchTarget: Send + Sync + 'static {
 
     /// Destroy the session for `session_key` (used to rollback on directive failure).
     /// Keeps the thread's stored workspace, which the rolled-back turn did not create.
-    async fn discard_session(&self, session_key: &str);
+    /// fork: `with_workspace` where the turn that created it chose that.
+    async fn discard_session(&self, session_key: &str, with_workspace: bool);
+
+    /// fork: has the conversation's session ready for a turn: its place, until the turn is over, and what `ensure_session`
+    /// says. `None` when it was called off by then: nothing of it is done.
+    async fn ready(&self, session_key: &str, working_dir: Option<&str>) -> Result<Option<(Place, bool)>> {
+        let Some(place) = self.place(session_key).await else { return Ok(None) };
+        let created = self.ensure_session(session_key, working_dir).await?;
+        if place.begins() {
+            return Ok(Some((place, created)));
+        }
+        if created && place.is_alone() {
+            self.discard_session(session_key, working_dir.is_some()).await;
+        }
+        Ok(None)
+    }
 
     /// fork: the titles the session's agent gives it.
     async fn titles(&self, _session_key: &str) -> Option<crate::thread_title::Titles> {
@@ -277,8 +292,11 @@ impl DispatchTarget for AdapterRouter {
         self.pool().places().call_off(session_key)
     }
 
-    async fn discard_session(&self, session_key: &str) {
-        let _ = self.pool().discard_session(session_key).await;
+    async fn discard_session(&self, session_key: &str, with_workspace: bool) {
+        let _ = match with_workspace {
+            true => self.pool().reset_session(session_key).await,
+            false => self.pool().discard_session(session_key).await,
+        };
     }
 
     async fn titles(&self, session_key: &str) -> Option<crate::thread_title::Titles> {
@@ -307,11 +325,7 @@ impl DispatchTarget for AdapterRouter {
             correlation,
             options,
         };
-        let Some(place) = self.place(session_key).await else { return Ok(()) };
-        self.ensure_session(session_key, None).await?;
-        if !place.begins() {
-            return Ok(());
-        }
+        let Some((_place, _)) = self.ready(session_key, None).await? else { return Ok(()) };
         prepare_turn(
             self,
             session_key,
@@ -1026,18 +1040,14 @@ async fn dispatch_batch(
     let workspace_override: Option<String> =
         ws_resolved.as_ref().and_then(|r| r.as_ref().ok().cloned());
 
-    // fork: until this turn is over. Called off while it waited, nothing of it is done.
-    let Some(place) = target.place(&session_key).await else {
-        return unsee(target, adapter, &batch).await;
-    };
-
     // Ensure session exists. The create_gate mutex inside get_or_create serializes
     // concurrent callers — only the winner gets created_now == true.
-    let created_now = match target
-        .ensure_session(&session_key, workspace_override.as_deref())
+    let (_place, created_now) = match target
+        .ready(&session_key, workspace_override.as_deref())
         .await
     {
-        Ok(created) => created,
+        Ok(Some(ready)) => ready,
+        Ok(None) => return unsee(target, adapter, &batch).await,
         Err(e) => {
             let user_msg = format_user_error(&e.to_string());
             let _ = posting_for(adapter, &batch)
@@ -1048,14 +1058,6 @@ async fn dispatch_batch(
             return;
         }
     };
-
-    // fork
-    if !place.begins() {
-        if created_now {
-            target.discard_session(&session_key).await;
-        }
-        return unsee(target, adapter, &batch).await;
-    }
 
     // fork: what a new conversation knows nothing of can't be gone on with. What was said there since is answered.
     if batch.iter().any(|msg| msg.stopped.is_some()) && (created_now || target.is_reset(&session_key).await) {
@@ -1074,7 +1076,7 @@ async fn dispatch_batch(
         }
         gone.into_iter().flat_map(|msg| msg.once).for_each(crate::taken::Once::free);
         if batch.is_empty() {
-            target.discard_session(&session_key).await;
+            target.discard_session(&session_key, false).await;
             return;
         }
     }
@@ -1091,7 +1093,7 @@ async fn dispatch_batch(
                 // If workspace resolution failed on a NEW session, rollback and abort.
                 // Discard FIRST to minimize TOCTOU window (擺渡 F1), then rename.
                 if let Some(Err(e)) = ws_resolved {
-                    target.discard_session(&session_key).await;
+                    target.discard_session(&session_key, false).await;
                     // Apply title after the discard so the thread is identifiable.
                     if let Some(ref title) = title_to_apply {
                         if !title.is_empty() {
@@ -1900,7 +1902,7 @@ mod tests {
             Ok(self.calls().is_empty()) // fork: as long as nothing was said in it
         }
 
-        async fn discard_session(&self, _session_key: &str) {}
+        async fn discard_session(&self, _session_key: &str, _with_workspace: bool) {}
 
         async fn dispatch_task(
             &self,

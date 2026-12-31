@@ -822,18 +822,18 @@ impl AdapterRouter {
 
         let thread_key = ctx.thread_channel.pool_key();
 
-        let Some(place) = self.pool.places().take(&thread_key).await else { return Ok(()) }; // fork
-        if let Err(e) = self.pool.get_or_create(&thread_key, None).await {
-            let msg = format_user_error(&e.to_string());
-            let _ = adapter
-                .send_message(&ctx.thread_channel, &format!("⚠️ {msg}"))
-                .await;
-            error!("pool error: {e}");
-            return Err(e);
-        }
-        if !place.begins() {
-            return Ok(());
-        }
+        let _place = match crate::dispatch::DispatchTarget::ready(self, &thread_key, None).await {
+            Ok(Some((place, _))) => place,
+            Ok(None) => return Ok(()), // fork
+            Err(e) => {
+                let msg = format_user_error(&e.to_string());
+                let _ = adapter
+                    .send_message(&ctx.thread_channel, &format!("⚠️ {msg}"))
+                    .await;
+                error!("pool error: {e}");
+                return Err(e);
+            }
+        };
 
         // In assistant-status mode (e.g. Slack assistant_mode), status is conveyed
         // via assistant.threads.setStatus, so the emoji-reaction lifecycle is skipped

@@ -1744,6 +1744,9 @@ impl EventHandler for Handler {
             tracing::debug!(message_id = %msg.id, "a message it took on before, ignoring");
             return;
         };
+        if route == Route::InPlace {
+            in_line.is_for_agent();
+        }
         let late = late.unwrap_or_default();
         let with = late.with.iter().filter_map(|id| self.taken.take_with(*id, msg.id.get()));
         let once: Vec<_> = with.chain([once]).collect();
@@ -3218,7 +3221,7 @@ impl Handler {
     /// What a command typed to the bot did, or `None` for any other text.
     async fn typed_command(&self, text: &str, channel_id: &str, bot: &str, id: MessageId) -> Option<String> {
         match text {
-            "/cancel" => Some(self.cancel(channel_id).await),
+            "/cancel" => Some(self.cancel(channel_id, id).await),
             "/reset" => Some(self.reset(channel_id, id).await),
             _ => {
                 let key = format!("discord:{channel_id}");
@@ -3229,11 +3232,15 @@ impl Handler {
     }
 
     /// Stop what the session of a thread or DM is doing, and say how that went.
-    async fn cancel(&self, channel_id: &str) -> String {
+    async fn cancel(&self, channel_id: &str, id: MessageId) -> String {
         let thread_key = format!("discord:{channel_id}");
         crate::busy::call_off(channel_id); // fork
         let at_work = self.router.pool().is_at_work(&thread_key).await;
-        match self.router.pool().cancel_session(&thread_key).await {
+        // fork: it hasn't got to the agent, as while a file comes.
+        let waits = !at_work && self.call_off(channel_id, id) > 0;
+        let at_work = at_work || waits;
+        let sent = if waits { Ok(()) } else { self.router.pool().cancel_session(&thread_key).await };
+        match sent {
             // fork: in Chinese by `[discord] locale`. Without an I/O error, there is no session.
             Ok(()) if self.chinese && at_work => "🛑 收到，目前的工作會停下來。".to_string(),
             Ok(()) if self.chinese => "⚠️ 這裡沒有進行中的工作。".to_string(),
@@ -3245,8 +3252,11 @@ impl Handler {
 
     /// fork: what was said in a thread or DM before that message or command and hasn't got to the agent never does. How much.
     fn drop_waiting(&self, channel_id: &str, before: MessageId) -> usize {
-        let in_line = channel_id.parse().map_or(0, |channel| self.lines.call_off(ChannelId::new(channel), before));
-        in_line + self.dispatcher.cancel_buffered_thread("discord", channel_id)
+        self.call_off(channel_id, before) + self.dispatcher.cancel_buffered_thread("discord", channel_id)
+    }
+
+    fn call_off(&self, channel_id: &str, before: MessageId) -> usize {
+        channel_id.parse().map_or(0, |channel| self.lines.call_off(ChannelId::new(channel), before))
     }
 
     /// Clear every lane's buffer in a thread or DM and tear down the shared ACP
@@ -3285,7 +3295,7 @@ impl Handler {
         ctx: &Context,
         cmd: &serenity::model::application::CommandInteraction,
     ) {
-        let msg = self.cancel(&cmd.channel_id.to_string()).await;
+        let msg = self.cancel(&cmd.channel_id.to_string(), MessageId::new(cmd.id.get())).await;
 
         let response = CreateInteractionResponse::Message(
             CreateInteractionResponseMessage::new()

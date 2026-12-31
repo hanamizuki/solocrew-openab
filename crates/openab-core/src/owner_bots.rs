@@ -235,6 +235,8 @@ impl OwnerBots {
                 return None;
             }
             if !line.first().await {
+                // Nor is it once more.
+                self.taken.take(incoming.id.get()).into_iter().for_each(|mut once| once.is_on_its_way());
                 return None;
             }
             let bots = self.bots(http, place.channel).await;
