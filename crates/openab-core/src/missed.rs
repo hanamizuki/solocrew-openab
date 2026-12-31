@@ -15,6 +15,7 @@ use serenity::model::guild::UnavailableGuild;
 use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use serenity::prelude::{Context, EventHandler, SerenityError};
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -109,7 +110,7 @@ pub fn plan(chats: &[Chat], now_ms: u64) -> Vec<Plan> {
         };
         let (late, mut said): (Vec<Said>, Vec<Said>) = its.said.iter().filter(is_new).partition(|said| said.is == Is::Command);
         let at = said.iter().rposition(|said| matches!(said.is, Is::Cancel | Is::Reset));
-        let stop = at.map(|at| said.drain(..=at).next_back()).flatten();
+        let stop = at.and_then(|at| said.drain(..=at).next_back());
         // Of what bots said it isn't known yet whether any is for this one.
         let mut most: Vec<&Said> = said.iter().rev().collect();
         most.sort_by_key(|said| said.is_bot);
@@ -548,14 +549,14 @@ impl Handler {
         }
         // Who wrote it, and what the server says of them, once for each.
         let its_author = msg.author.id;
-        if !allowed.contains_key(&its_author) {
+        if let Entry::Vacant(its) = allowed.entry(its_author) {
             let as_it_comes = as_it_comes(&ctx.http, msg.clone()).await;
             let is_owner = !is_denied_user(msg.author.bot, self.allow_all_users, &self.allowed_users, its_author.get());
             let is_let = match &self.talkers {
                 Some(talkers) if !is_owner => talkers.lets(&ctx.http, me, &as_it_comes).await,
                 _ => is_owner,
             };
-            allowed.insert(its_author, (is_let, as_it_comes));
+            its.insert((is_let, as_it_comes));
         }
         let (is_let, same) = allowed.get(&its_author)?;
         if !is_let {

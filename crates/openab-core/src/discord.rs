@@ -2084,7 +2084,7 @@ impl EventHandler for Handler {
             }
         };
         // fork: those in a thread of their own don't wait for each other.
-        let in_line = Some(in_line).filter(|_| thread_channel.channel_id == msg.channel_id.to_string());
+        let in_line = (thread_channel.channel_id == msg.channel_id.to_string()).then_some(in_line);
 
         if let Some(options) = &task_options {
             let allowed = task_policy::route_matches(&msg, structural_parent_id, &thread_channel);
