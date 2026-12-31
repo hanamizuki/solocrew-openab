@@ -150,6 +150,8 @@ pub struct Given {
     id: String,
     asked: Asked,
     came: Instant,
+    /// OpenAB had it before it was started again.
+    is_left: bool,
     is_over: bool,
 }
 
@@ -256,11 +258,7 @@ pub async fn takes(chat: &str, message: &str) -> bool {
 /// Whether what the agent came to in its turn there is still wanted.
 pub async fn may_post(chat: &str) -> bool {
     let Some(turn) = facts(chat) else { return true };
-    is_wanted(turn).await
-}
-
-async fn is_wanted(what: Value) -> bool {
-    ask("openab/may_post", what, QUESTION).await != Some(json!(false))
+    ask("openab/may_post", turn, QUESTION).await != Some(json!(false))
 }
 
 /// The thread there for what a schedule reports.
@@ -418,13 +416,15 @@ impl Companion {
                 text => text?,
             };
             let asked: Asked = serde_json::from_slice(&text).unwrap_or_default();
-            found.push(((kind == "json", id.len(), id.to_string()), asked));
+            let is_new = kind == "json";
+            found.push(((is_new, id.len(), id.to_string()), asked, !is_new));
         }
         found.sort_by(|a, b| a.0.cmp(&b.0));
         let takes = |id: &str| std::fs::rename(self.folder.join(format!("inbox/{id}.json")), self.folder.join(format!("inbox/{id}.taken")));
         let mut stops = HashMap::new();
-        for ((is_new, len, id), asked) in &mut found {
-            if asked.stops && asked.over.is_none() {
+        for ((is_new, len, id), asked, _) in &mut found {
+            // One whose words the agent had stopped what there was by then, and not what came since.
+            if asked.stops && asked.times == 0 && asked.over.is_none() {
                 if std::mem::take(is_new) {
                     takes(id)?;
                 }
@@ -435,7 +435,7 @@ impl Companion {
         self.state().off.extend(stops.keys().map(|chat| (chat.clone(), now)));
         let mut next = Vec::new();
         let mut held = HashSet::new();
-        for ((is_new, len, id), asked) in found {
+        for ((is_new, len, id), asked, is_left) in found {
             let is_right = asked.chat.parse::<u64>().is_ok_and(|id| id > 0);
             let is_off = stops.get(&asked.chat).is_some_and(|last| (len, &id) < (last.0, &last.1));
             let is_free = !self.state().has.values().any(|its| its.chat == asked.chat);
@@ -455,7 +455,7 @@ impl Companion {
                 self.is_over(&id, &asked, end);
                 continue;
             }
-            let given = Given { companion: self.clone(), id, asked, came: now, is_over: false };
+            let given = Given { companion: self.clone(), id, asked, came: now, is_left, is_over: false };
             if !is_right {
                 given.failed("It can't be read");
             } else if is_off {
@@ -650,7 +650,7 @@ mod at_server {
     impl Reach {
         async fn hand_over(self: Arc<Self>, given: Given) {
             let asked = given.asked.clone();
-            let has_stopped = !asked.stops || tokio::time::timeout(STOPPING, self.stop(&asked.chat, given.came)).await.is_ok();
+            let has_stopped = !asked.stops || asked.times > 0 || tokio::time::timeout(STOPPING, self.stop(&asked.chat, given.came)).await.is_ok();
             if !has_stopped {
                 return given.failed("The agent didn't stop in time");
             }
@@ -658,8 +658,18 @@ mod at_server {
                 return given.over("done", None);
             }
             // It may have become another's while OpenAB was off, and what the agent does by the time that is stopped is done.
-            let is_wanted = asked.times == 0 || is_wanted(json!({"chat": asked.chat})).await;
-            if !is_wanted || is_called_off(&asked.chat, given.came) {
+            // So it waits for an answer, however long the program takes to start.
+            let is_off = || is_called_off(&asked.chat, given.came);
+            let is_wanted = async {
+                while given.is_left && !is_off() {
+                    match ask("openab/may_post", json!({"chat": asked.chat}), QUESTION).await {
+                        Some(answer) => return answer != json!(false),
+                        None => sleep(LOOK).await,
+                    }
+                }
+                true
+            };
+            if !is_wanted.await || is_off() {
                 return given.over("stopped", None);
             }
             let (me, name) = {

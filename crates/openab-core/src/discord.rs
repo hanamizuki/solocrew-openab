@@ -1326,10 +1326,11 @@ impl EventHandler for Handler {
         // so a DM or a failed lookup without a guild cannot become a home channel.
         let mut msg = msg;
         msg.guild_id = guild;
+        // fork: there the program says who is heard without a mention: a task that went to another bot is that one's.
+        let is_companions = crate::companion::has(&structural_parent_id.unwrap_or(channel_id).to_string());
         let in_home = msg.guild_id.is_some()
-            && in_home_channel(channel_id, structural_parent_id, &self.home_channels)
-            // fork: there the program says who is heard: a task that went to another bot is that one's.
-            && !crate::companion::has(&structural_parent_id.unwrap_or(channel_id).to_string());
+            && !is_companions
+            && in_home_channel(channel_id, structural_parent_id, &self.home_channels);
 
         // fork: with `owner_bots`, what a person says to another bot there is that one's to answer. One that speaks of another
         // further on may still be for this one: it comes with a note (`also_mentions`, below).
@@ -1680,6 +1681,7 @@ impl EventHandler for Handler {
         // threads decide (`decided` above).
         if decided.is_none() && !is_mentioned && !is_dm {
             match self.allow_user_messages {
+                _ if is_companions => return, // fork
                 AllowUsers::Mentions => return,
                 AllowUsers::Involved => {
                     if !in_thread {
@@ -1729,7 +1731,6 @@ impl EventHandler for Handler {
         let route = decided.unwrap_or_else(|| default_route(user_allowed, in_thread, is_dm));
         // fork: threads there are that program's to open, and what the server says of a thread may be for it to see to. It is
         // asked in every thread: one of a channel that is new may be spoken of before the program has that among its own.
-        let is_companions = crate::companion::has(&channel.to_string());
         let route = if is_companions && route == Route::NewThread { Route::InPlace } else { route };
         if (is_companions || in_thread) && route == Route::InPlace && is_mentioned && !crate::companion::takes(&chat, &msg.id.to_string()).await {
             return;
@@ -2113,6 +2114,9 @@ impl EventHandler for Handler {
                         let here = in_place_channel(msg.channel_id, None);
                         if let Err(e) = adapter.send_message_with_reply(&here, why, &msg.id.to_string()).await {
                             warn!(channel_id = %msg.channel_id, error = %e, "couldn't say that no thread was opened");
+                        } else {
+                            // Whoever was told asks again: it isn't one that was missed.
+                            once.into_iter().for_each(crate::taken::Once::done);
                         }
                     }
                     return;
@@ -3176,7 +3180,7 @@ impl Handler {
             let found = if is_old { Ok(None) } else { find(&ctx.http, place, &on.message).await };
             is_there |= matches!(&found, Ok(Some(msg)) if on.is_given || msg.channel_id != place);
             match found {
-                Ok(Some(msg)) if is_over(&msg) => {}
+                Ok(Some(msg)) if is_over(&msg) || !crate::busy::is_left(&on.message) => {}
                 Ok(Some(msg)) if on.is_again => {
                     crate::companion::cut_off(&place.to_string(), &on.message);
                     // Another bot isn't waiting for it: its owner sees what became of that one.

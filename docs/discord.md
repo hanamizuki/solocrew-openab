@@ -694,7 +694,7 @@ OpenAB's and the child's alone: whoever can write there speaks to the agent.
 |---|---|---|
 | `inbox/<digits>.json` | the child | `chat` and `text`; optionally `parent`, `asked_by` (user IDs), `stops`, `private`. The agent gets it as the bot's own message, never as a person's. With `stops`, what the agent is at in that chat and all that came there before is called off first. Lower numbers go first, one at a time in each chat. One that was cut off is given again, three times in all |
 | `turns/<turn>.begins.json`, `.goes-on.json`, `.ends.json` | OpenAB | Every turn in a chat: what it is `from` (IDs of messages, or of the inbox), `by` whom (null when unknown), and in the end `ends` (`done`, `stopped`, `failed`), `why`, `problem` (`limit`, `signed-out`) and `answer`, the last message it posted. The child deletes what it has read, and may read an end twice: it goes by `turn` |
-| `listens.json` | the child | `until` (milliseconds) and `chats`: where those who may talk to the bot needn't mention it until then. `channels`: where the bot never opens a thread itself, and only `chats` says where it needs no mention, not `home_channels` |
+| `listens.json` | the child | `until` (milliseconds) and `chats`: where those who may talk to the bot needn't mention it until then. `channels`: where the bot never opens a thread itself, and only `chats` says where it needs no mention, not `home_channels` or `allow_user_messages` |
 
 Write each file whole, under another name first. `companion.cases.json` in `crates/openab-core/src` has examples.
 
@@ -704,7 +704,7 @@ goes on as if it had none of this.
 | Request | Answer |
 |---|---|
 | `openab/takes` `{chat, message}` | `false` for a message with a mention, in a thread or in one of `channels`, that the child sees to itself |
-| `openab/may_post` (the turn) | `false` when what the agent came to isn't wanted any more: nothing is posted. Also asked before what was cut off by a restart is given to the agent again |
+| `openab/may_post` (the turn) | `false` when what the agent came to isn't wanted any more: nothing is posted. Also asked, with the `chat` alone, before what OpenAB had before a restart is given to the agent: that waits for an answer |
 | `openab/thread` `{channel, name, schedule}` | The ID of the thread for a schedule's report in one of `channels`. Within a minute; without one, the report is tried again later |
 
 It is told `openab/run` `{run, is_connected}` when it starts and whenever the bot's connection changes: with another
@@ -717,6 +717,7 @@ Known limits:
 - Work whose answer was posted right as OpenAB was killed is given again. The agent is told that it may have done it.
 - What a person said that waits for a place (`[pool] max_sessions`) as `stops` calls it off is done after all if OpenAB
   starts again before its turn.
+- A `/cancel` right as the agent is given a message stops it only once the agent has that. One that is handled after a later message came in takes that along.
 - An answer to a person is posted as it is written, so some may have read it by the time `openab/may_post` refuses it.
 - With a disk too full to note how often the agent had something, it may get it more than three times.
 

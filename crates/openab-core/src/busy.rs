@@ -106,6 +106,11 @@ pub fn left() -> Vec<On> {
     BUSY.get().map(|busy| busy.state().left.clone()).unwrap_or_default()
 }
 
+/// Whether nobody went on with that message yet, nor called it off.
+pub fn is_left(message: &str) -> bool {
+    BUSY.get().is_some_and(|busy| busy.state().left.iter().any(|on| on.message == message))
+}
+
 /// Nobody goes on with that message.
 pub fn leave(message: &str) {
     if let Some(busy) = BUSY.get() {
@@ -245,6 +250,7 @@ impl Busy {
             for on in state.going.values_mut().filter(|on| on.conversation == conversation && is_before(on)) {
                 on.is_nobodys();
             }
+            state.left.retain(|on| on.conversation != conversation || !is_before(on));
         });
     }
 }
@@ -437,8 +443,12 @@ mod tests {
         all[1].is_given();
         busy.drop_before("77", 803);
         std::mem::forget(all);
-        let left: Vec<_> = Busy::new(file).state().left.iter().map(|on| (on.conversation.clone(), on.message.clone())).collect();
-        assert_eq!(left, [("77".to_string(), "804".to_string()), ("78".to_string(), "801".to_string())]);
+        let left = |busy: &Busy| -> Vec<_> { busy.state().left.iter().map(|on| format!("{} {}", on.conversation, on.message)).collect() };
+        let busy = Busy::new(file);
+        assert_eq!(left(&busy), ["77 804", "78 801"]);
+        // Nor where it waits to be gone on with by then.
+        busy.drop_before("78", 802);
+        assert_eq!(left(&busy), ["77 804"]);
     }
 
     #[test]
