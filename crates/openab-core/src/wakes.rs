@@ -14,7 +14,7 @@
 use crate::acp::connection::AcpConnection;
 use crate::acp::pool::WAKE_KEY;
 use crate::acp::protocol::{has_failed, JsonRpcError, JsonRpcMessage};
-use crate::acp::{classify_notification, AcpEvent, ContentBlock, SessionPool};
+use crate::acp::{classify_notification, AcpEvent, ContentBlock, Messages, SessionPool};
 use crate::error_display::account_problem;
 use crate::adapter::{parse_output_directives, ChannelRef, ChatAdapter, NO_REPLY};
 use crate::discord::{works_in, DiscordAdapter};
@@ -792,8 +792,7 @@ struct Heard {
     /// Since its last tool, and before that. Only what comes last is the report; the rest is told on the way there.
     now: String,
     before: String,
-    /// The message `now` ends with, for a CLI that numbers them.
-    message: Option<String>,
+    messages: Messages,
     aside: String,
     has_worked: bool,
     has_failed: bool,
@@ -826,10 +825,7 @@ impl Heard {
         if self.is_codex && message.is_none() {
             return self.aside.push_str(&text);
         }
-        if message != self.message.as_deref() && !self.now.is_empty() {
-            self.now.push_str("\n\n");
-        }
-        self.message = message.map(String::from);
+        self.now.push_str(self.messages.between(&self.now, msg));
         self.now.push_str(&text);
     }
 

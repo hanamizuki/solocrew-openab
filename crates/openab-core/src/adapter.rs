@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tracing::{error, warn};
 
 use crate::acp::{
-    classify_notification, is_foreign_session_update, parse_turn_result, AcpEvent, ContentBlock,
+    classify_notification, is_foreign_session_update, parse_turn_result, AcpEvent, ContentBlock, Messages,
     SessionPool, TurnResult,
 };
 use crate::acp::protocol::JsonRpcMessage;
@@ -1026,6 +1026,7 @@ impl AdapterRouter {
                     // send-once mode to drop inter-tool narration (see
                     // `select_delivery_text`).
                     let mut answer_start = 0usize;
+                    let mut messages = Messages::default(); // fork
 
                     if reset {
                         text_buf.push_str(RESET_NOTICE);
@@ -1189,9 +1190,15 @@ impl AdapterRouter {
                             typing.observe(&notification);
                         }
 
+                        let between = messages.between(&text_buf, &notification); // fork
                         if let Some(event) = classify_notification(&notification) {
                             match event {
                                 AcpEvent::Text(t) => {
+                                    // fork: a new message begins in a paragraph of its own, which an answer that starts here leaves out.
+                                    if answer_start == text_buf.len() {
+                                        answer_start += between.len();
+                                    }
+                                    let t = format!("{between}{t}");
                                     text_buf.push_str(&t);
                                     if native {
                                         // Lazy stream_begin: open the stream on first text.

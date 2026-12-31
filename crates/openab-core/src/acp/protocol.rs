@@ -540,10 +540,72 @@ pub fn classify_notification(msg: &JsonRpcMessage) -> Option<AcpEvent> {
     }
 }
 
+/// fork: where one message of the agent's ends and its next begins, as their text comes without anything in between.
+#[derive(Default)]
+pub struct Messages {
+    /// The one the last text was of, for a CLI that numbers them.
+    last: Option<String>,
+    has_worked: bool,
+}
+
+impl Messages {
+    /// What goes between what it has `said` and the text of this notification.
+    pub fn between(&mut self, said: &str, msg: &JsonRpcMessage) -> &'static str {
+        let update = msg.params.as_ref().and_then(|params| params.get("update"));
+        let at = |key: &str| update.and_then(|update| update.get(key)?.as_str());
+        // One that ends is no sign: it may have gone on in the background, in the middle of a message.
+        self.has_worked |= at("sessionUpdate") == Some("tool_call");
+        if at("sessionUpdate") != Some("agent_message_chunk") {
+            return "";
+        }
+        let message = at("messageId");
+        let is_another = match (message, self.last.as_deref()) {
+            (None, None) => self.has_worked,
+            (now, before) => now != before,
+        };
+        self.last = message.map(String::from);
+        self.has_worked = false;
+        if is_another && !said.trim().is_empty() && !said.ends_with("\n\n") { "\n\n" } else { "" }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn said(updates: &[Value]) -> String {
+        let (mut messages, mut said) = (Messages::default(), String::new());
+        for update in updates {
+            let msg = msg(json!({"method": "session/update", "params": {"sessionId": "p", "update": update}}));
+            said.push_str(messages.between(&said, &msg));
+            if let Some(AcpEvent::Text(text)) = classify_notification(&msg) {
+                said.push_str(&text);
+            }
+        }
+        said
+    }
+
+    #[test]
+    fn messages_are_kept_apart() {
+        let text = |id: Option<&str>, text: &str| {
+            let mut update = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}});
+            if let Some(id) = id {
+                update["messageId"] = json!(id);
+            }
+            update
+        };
+        let tool = json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "ls"});
+        let done = json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed"});
+        // Numbered, as Codex's are: what it does meanwhile doesn't cut one in two.
+        let numbered = [text(Some("a"), "to 9 "), tool.clone(), text(Some("a"), "a.m."), text(Some("b"), "I sent it.")];
+        assert_eq!(said(&numbered), "to 9 a.m.\n\nI sent it.");
+        // Not numbered: by what it did in between, once it began and not as it ends.
+        let plain = [text(None, "Look"), text(None, "ing."), tool.clone(), text(None, "Fo"), done, text(None, "und.")];
+        assert_eq!(said(&plain), "Looking.\n\nFound.");
+        // Nothing goes before the first, nor a second break after one.
+        assert_eq!(said(&[tool.clone(), text(None, "Hi\n\n"), tool, text(None, "there")]), "Hi\n\nthere");
+    }
 
     fn msg(v: Value) -> JsonRpcMessage {
         serde_json::from_value(v).unwrap()
