@@ -2141,6 +2141,9 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
             !has_others && !config.ambient.enabled && config.cron.jobs.is_empty() && !config.cron.usercron_enabled,
             "conversation_tools.folder requires [discord] alone, without [ambient] and [cron]"
         );
+        let wakes = config.discord.as_ref().and_then(|d| d.wakes.as_ref());
+        let folder = config.conversation_tools.as_ref().and_then(|tools| tools.folder.as_ref());
+        anyhow::ensure!(wakes.map(std::path::Path::new) != folder.map(|its| its.as_path()), "conversation_tools.folder can't be that of discord.wakes");
     }
     if let Some(ref s) = config.slack {
         anyhow::ensure!(

@@ -54,11 +54,15 @@ impl Child {
         }
     }
 
-    pub async fn tell(&self, method: &str, params: Value) {
-        if let Some(peer) = self.peer() {
+    /// Whether it got through.
+    pub async fn tell(&self, method: &str, params: Value) -> bool {
+        match self.peer() {
+            None => false,
             // It may not read its pipe.
-            let notification = CustomNotification::new(method, Some(params)).into();
-            let _ = timeout(Duration::from_secs(5), peer.send_notification(notification)).await;
+            Some(peer) => {
+                let notification = CustomNotification::new(method, Some(params)).into();
+                matches!(timeout(Duration::from_secs(5), peer.send_notification(notification)).await, Ok(Ok(())))
+            }
         }
     }
 

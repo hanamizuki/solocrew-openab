@@ -311,7 +311,7 @@ impl openab_core::companion::Program for Program {
     async fn ask(&self, method: &str, params: serde_json::Value) -> Option<serde_json::Value> {
         self.0.ask(method, params).await
     }
-    async fn tell(&self, method: &str, params: serde_json::Value) {
+    async fn tell(&self, method: &str, params: serde_json::Value) -> bool {
         self.0.tell(method, params).await
     }
     fn starts(&self) -> u64 {
@@ -488,6 +488,7 @@ async fn main() -> anyhow::Result<()> {
     // cfg-gated like the unified block that consumes it, else unused under
     // default features.
     #[cfg(any(
+        feature = "discord",
         feature = "telegram",
         feature = "line",
                 feature = "acp",
@@ -602,6 +603,7 @@ async fn main() -> anyhow::Result<()> {
     {
         let keys = openab_mcp::mcp::sources::SessionTokens::new();
         if let Some(folder) = &server.folder {
+            anyhow::ensure!(!unified_platform_enabled, "conversation_tools.folder requires [discord] alone");
             openab_core::companion::start(folder)?;
         }
         let start = openab_mcp::mcp::tools::serve(

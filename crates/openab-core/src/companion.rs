@@ -44,7 +44,8 @@ const OPENING: Duration = Duration::from_secs(60);
 pub trait Program: Send + Sync {
     /// `None` while it can't be reached, and null for what it doesn't know.
     async fn ask(&self, method: &str, params: Value) -> Option<Value>;
-    async fn tell(&self, method: &str, params: Value);
+    /// Whether it got through.
+    async fn tell(&self, method: &str, params: Value) -> bool;
     /// How often it was started.
     fn starts(&self) -> u64;
 }
@@ -112,8 +113,10 @@ struct State {
     last: u64,
     /// By chat, each of which has one turn at a time.
     going: HashMap<String, Under>,
-    /// Those of the inbox that it has, and the chat each is for.
-    has: HashMap<String, String>,
+    /// Those of the inbox that it has, with the chat each is for and when it came.
+    has: HashMap<String, (String, Instant)>,
+    /// Those that are over, which couldn't be written.
+    unsaid: HashMap<String, (Asked, Value)>,
     /// By chat: what came to it before then is called off.
     off: HashMap<String, Instant>,
     has_ended: bool,
@@ -355,24 +358,31 @@ impl Companion {
         self.write(&format!("turns/{}.ends.json", end["turn"]), end)
     }
 
-    /// Says what became of one of the inbox, whatever happens meanwhile: `end` is what is said, once more if need be.
+    /// Says what became of one of the inbox, whatever happens meanwhile: `end` is what is said, once more if need be. It isn't
+    /// looked at again before that is done.
     fn is_over(&self, id: &str, asked: &Asked, end: Value) {
         let file = format!("inbox/{id}.taken");
-        let is_kept = self.write(&file, &Asked { over: Some(end.clone()), ..asked.clone() });
-        if self.says_end(&end) {
-            if let Err(e) = std::fs::remove_file(self.folder.join(&file)) {
-                warn!(id, error = %e, "couldn't take away what the conversations' tools asked for");
-            }
-        } else if !is_kept {
-            // Nothing says that it is done: looked at again now, it would be done anew.
-            return;
+        self.write(&file, &Asked { over: Some(end.clone()), ..asked.clone() });
+        let is_gone = || match std::fs::remove_file(self.folder.join(&file)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        let is_said = self.says_end(&end) && is_gone().inspect_err(|e| warn!(id, error = %e, "couldn't take that away")).is_ok();
+        let mut state = self.state();
+        if is_said {
+            state.has.remove(id);
+        } else {
+            state.unsaid.insert(id.into(), (asked.clone(), end));
         }
-        self.state().has.remove(id);
     }
 
     /// What there is for the agent now, the first first: what it had before OpenAB was started again, and then one of each
     /// chat. What came to a chat before something that `stops` it is over.
     fn next(self: &Arc<Self>) -> io::Result<Vec<Given>> {
+        let unsaid = std::mem::take(&mut self.state().unsaid);
+        unsaid.into_iter().for_each(|(id, (asked, end))| self.is_over(&id, &asked, end));
+        // What stops something stops what came until now, here and among what is said there.
+        let now = Instant::now();
         let mut found = Vec::new();
         for each in std::fs::read_dir(self.folder.join("inbox"))? {
             let name = each?.file_name().into_string().unwrap_or_default();
@@ -381,36 +391,50 @@ impl Companion {
             if !is_id || self.state().has.contains_key(id) {
                 continue;
             }
-            // One that was over just now is gone.
-            let Ok(text) = std::fs::read(self.folder.join("inbox").join(&name)) else { continue };
+            let text = match std::fs::read(self.folder.join("inbox").join(&name)) {
+                // It was over just now.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                // Nobody knows what may not go before it.
+                text => text?,
+            };
             let asked: Asked = serde_json::from_slice(&text).unwrap_or_default();
             found.push(((kind == "json", id.len(), id.to_string()), asked));
         }
         found.sort_by(|a, b| a.0.cmp(&b.0));
+        let takes = |id: &str| std::fs::rename(self.folder.join(format!("inbox/{id}.json")), self.folder.join(format!("inbox/{id}.taken")));
         let mut stops = HashMap::new();
-        for ((_, len, id), asked) in &found {
+        for ((is_new, len, id), asked) in &mut found {
             if asked.stops && asked.over.is_none() {
+                if std::mem::take(is_new) {
+                    takes(id)?;
+                }
                 let last = stops.entry(asked.chat.clone()).or_insert_with(|| (*len, id.clone()));
                 *last = last.clone().max((*len, id.clone()));
             }
         }
-        // What the agent has, or is about to, came before.
-        self.state().off.extend(stops.keys().map(|chat| (chat.clone(), Instant::now())));
+        self.state().off.extend(stops.keys().map(|chat| (chat.clone(), now)));
         let mut next = Vec::new();
+        let mut held = HashSet::new();
         for ((is_new, len, id), asked) in found {
             let is_right = asked.chat.parse::<u64>().is_ok_and(|id| id > 0);
             let is_off = stops.get(&asked.chat).is_some_and(|last| (len, &id) < (last.0, &last.1));
-            let is_next = !is_right || is_off || asked.stops || !self.state().has.values().any(|chat| *chat == asked.chat);
-            let file = |kind| self.folder.join(format!("inbox/{id}.{kind}"));
-            if !is_next || is_new && std::fs::rename(file("json"), file("taken")).is_err() {
+            let is_free = !held.contains(&asked.chat) && !self.state().has.values().any(|(chat, _)| *chat == asked.chat);
+            if is_right && !is_off && !asked.stops && !is_free {
                 continue;
             }
-            self.state().has.insert(id.clone(), asked.chat.clone());
+            if is_new {
+                if let Err(e) = takes(&id) {
+                    warn!(id, error = %e, "couldn't take what the conversations' tools ask for");
+                    held.insert(asked.chat);
+                    continue;
+                }
+            }
+            self.state().has.insert(id.clone(), (asked.chat.clone(), now));
             if let Some(end) = asked.over.clone() {
                 self.is_over(&id, &asked, end);
                 continue;
             }
-            let given = Given { companion: self.clone(), id, asked, came: Instant::now(), is_over: false };
+            let given = Given { companion: self.clone(), id, asked, came: now, is_over: false };
             if !is_right {
                 given.failed("It can't be read");
             } else if is_off {
@@ -422,6 +446,13 @@ impl Companion {
             }
         }
         Ok(next)
+    }
+
+    /// Whether something that came there before then isn't over.
+    #[cfg(any(feature = "discord", test))]
+    fn is_at_work(&self, chat: &str, then: Instant) -> bool {
+        let state = self.state();
+        state.going.get(chat).is_some_and(|its| its.came < then) || state.has.values().any(|(its, came)| its == chat && *came < then)
     }
 }
 
@@ -571,8 +602,9 @@ mod at_server {
                 let now = Some((program.starts(), is_connected));
                 if now != told {
                     // What the agent was at in another run is over, and whoever was just started knows of none.
-                    program.tell("openab/run", json!({"run": run, "is_connected": is_connected})).await;
-                    told = now;
+                    if program.tell("openab/run", json!({"run": run, "is_connected": is_connected})).await {
+                        told = now;
+                    }
                 }
             }
             if is_connected {
@@ -594,10 +626,10 @@ mod at_server {
             let asked = given.asked.clone();
             let has_stopped = !asked.stops || tokio::time::timeout(STOPPING, self.stop(&asked.chat, given.came)).await.is_ok();
             if !has_stopped {
-                warn!(chat = %asked.chat, "the agent didn't stop in time");
+                return given.failed("The agent didn't stop in time");
             }
             if asked.text.trim().is_empty() {
-                return if has_stopped { given.over("done", None) } else { given.failed("The agent didn't stop in time") };
+                return given.over("done", None);
             }
             let (me, name) = {
                 let me = self.cache.current_user();
@@ -644,16 +676,21 @@ mod at_server {
             }
         }
 
-        /// Ends the turn the agent is at there, if it is for something from before then. What waited is let go of as it gets to
-        /// its turn (`is_called_off`).
+        /// Ends what the agent is at there, or is about to be, from before then. What is said there and waited is let go of as
+        /// it gets to its turn (`is_called_off`).
         async fn stop(&self, chat: &str, then: Instant) {
             crate::busy::call_off(chat);
             if let Ok(channel) = chat.parse::<ChannelId>() {
-                self.lines.call_off(channel, timestamp_ms_to_snowflake(now_ms()));
+                self.lines.call_off(channel, timestamp_ms_to_snowflake(now_ms() - then.elapsed().as_millis() as u64));
             }
-            let is_at_it = || COMPANION.get().is_some_and(|its| its.state().going.get(chat).is_some_and(|its| its.came < then));
-            while is_at_it() {
-                let _ = self.pool.cancel_session(&format!("discord:{chat}")).await;
+            let key = format!("discord:{chat}");
+            while COMPANION.get().is_some_and(|its| its.is_at_work(chat, then)) {
+                // One that hasn't begun is before all that came since.
+                if facts(chat).is_some() {
+                    let _ = self.pool.cancel_session(&key).await;
+                } else {
+                    self.pool.places().call_off(&key);
+                }
                 sleep(Duration::from_millis(500)).await;
             }
         }
@@ -877,7 +914,10 @@ mod tests {
         assert_eq!((ends.len(), &ends[0]["from"][0], &ends[0]["ends"]), (1, &json!("10"), &json!("stopped")));
         let off = companion.state().off["301"];
         assert!(first[0].came < off && off <= stop[0].came);
-        drop((first, stop));
+        assert!(companion.is_at_work("301", stop[0].came), "9 isn't over");
+        drop(first);
+        assert!(!companion.is_at_work("301", stop[0].came));
+        drop(stop);
         assert_eq!(ids(&companion.next().unwrap()), ["13"]);
     }
 
@@ -891,6 +931,8 @@ mod tests {
         std::fs::remove_dir_all(&turns).unwrap();
         turn.over(&Ok(true));
         assert_eq!(files(&companion, "inbox"), ["7.taken"]);
+        std::fs::remove_file(companion.folder.join("inbox/7.taken")).unwrap();
+        assert!(companion.is_at_work("301", Instant::now()), "nor forgotten");
         std::fs::create_dir(&turns).unwrap();
         assert!(companion.next().unwrap().is_empty(), "it isn't done again");
         assert_eq!(said(&companion, "ends")[0]["ends"], "done");
