@@ -56,7 +56,9 @@ impl Child {
 
     pub async fn tell(&self, method: &str, params: Value) {
         if let Some(peer) = self.peer() {
-            let _ = peer.send_notification(CustomNotification::new(method, Some(params)).into()).await;
+            // It may not read its pipe.
+            let notification = CustomNotification::new(method, Some(params)).into();
+            let _ = timeout(Duration::from_secs(5), peer.send_notification(notification)).await;
         }
     }
 
@@ -71,8 +73,8 @@ impl Child {
             let began = Instant::now();
             match Self::begin(&start).await {
                 Ok(running) => {
-                    self.starts.fetch_add(1, Ordering::SeqCst);
                     *self.peer.write().expect("child lock") = Some(running.peer().clone());
+                    self.starts.fetch_add(1, Ordering::SeqCst);
                     if let Some(first) = first.take() {
                         let _ = first.send(());
                     }

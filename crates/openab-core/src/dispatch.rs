@@ -1143,8 +1143,12 @@ async fn dispatch_batch(
         &mut batch,
     )
     .await;
-    let goes_on = batch.iter().any(|msg| msg.stopped.is_some()); // fork
-    let turn = crate::companion::begins(&dispatch_channel.channel_id, dispatch_channel.parent_id.as_deref(), &mut batch); // fork
+    // fork: called off while the session was made ready. Asked once the turn is one to be stopped, so that neither misses it.
+    let mut turn = crate::companion::begins(&dispatch_channel.channel_id, dispatch_channel.parent_id.as_deref(), &mut batch);
+    if batch.iter().any(|msg| crate::companion::is_called_off(&dispatch_channel.channel_id, msg.arrived_at)) {
+        return;
+    }
+    let goes_on = batch.iter().any(|msg| msg.stopped.is_some()) || turn.as_ref().is_some_and(crate::companion::Turn::is_again); // fork
     for msg in &mut batch {
         let mut event_blocks = AdapterRouter::pack_arrival_event(
             &msg.sender_json,
@@ -1190,6 +1194,9 @@ async fn dispatch_batch(
         info!(session_key, "the network is back: going on with an answer");
         for work in batch.iter().filter_map(|msg| msg.work.as_ref()) {
             work.is_again();
+        }
+        if let Some(turn) = &mut turn {
+            turn.again();
         }
         // Within the first message, which its sender's context begins.
         again.insert(1, ContentBlock::Text { text: crate::busy::GOES_ON.into() });

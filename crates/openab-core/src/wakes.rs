@@ -912,7 +912,7 @@ fn is_shut(e: &anyhow::Error) -> bool {
 
 /// Makes the folder ready, once this is the only OpenAB that sees to it: that from before a restart may take a while to end.
 /// The lock is kept as long as this one runs.
-fn begin(folder: &Path) -> io::Result<Option<File>> {
+pub(crate) fn begin(folder: &Path) -> io::Result<Option<File>> {
     fs::create_dir_all(folder)?;
     #[cfg(unix)]
     fs::set_permissions(folder, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;

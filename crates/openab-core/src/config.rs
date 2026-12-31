@@ -2135,6 +2135,12 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
             config.discord.as_ref().is_some_and(|d| d.message_processing_mode == MessageProcessingMode::Message),
             "conversation_tools.folder requires [discord] with message_processing_mode = \"per-message\""
         );
+        // It tells one turn from another by its Discord channel.
+        let has_others = config.slack.is_some() || config.gateway.is_some() || config.telegram.is_some() || config.line.is_some() || config.lineworks.is_some();
+        anyhow::ensure!(
+            !has_others && !config.ambient.enabled && config.cron.jobs.is_empty() && !config.cron.usercron_enabled,
+            "conversation_tools.folder requires [discord] alone, without [ambient] and [cron]"
+        );
     }
     if let Some(ref s) = config.slack {
         anyhow::ensure!(
@@ -3450,6 +3456,8 @@ command = "echo"
         assert_eq!(with("").unwrap(), Some("/state/companion".into()));
         let refused = with("message_processing_mode = \"per-thread\"").unwrap_err().to_string();
         assert!(refused.contains("conversation_tools.folder requires"), "{refused}");
+        let refused = with("[ambient]\nenabled = true").unwrap_err().to_string();
+        assert!(refused.contains("[discord] alone"), "{refused}");
     }
 
     #[test]

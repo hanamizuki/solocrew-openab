@@ -97,6 +97,10 @@ struct Listens {
 /// A turn that is under way.
 struct Under {
     facts: Value,
+    /// When what it is for came.
+    came: Instant,
+    /// The task it is done in: what else the bot says there meanwhile, as to a command, is no answer.
+    task: Option<tokio::task::Id>,
     answer: Option<String>,
     is_stopped: bool,
     why: Option<String>,
@@ -126,6 +130,7 @@ pub struct Given {
     companion: Arc<Companion>,
     id: String,
     asked: Asked,
+    came: Instant,
     is_over: bool,
 }
 
@@ -169,7 +174,7 @@ pub fn begins(chat: &str, parent: Option<&str>, batch: &mut [BufferedMessage]) -
 /// A message whose answer was cut off and that nobody goes on with.
 pub fn cut_off(chat: &str, message: &str) {
     if let Some(companion) = COMPANION.get() {
-        companion.never_ran(chat, message, "failed", Some("The answer was cut off"));
+        companion.says_end(&companion.never_ran(chat, message, "failed", Some("The answer was cut off")));
     }
 }
 
@@ -191,7 +196,11 @@ fn note(chat: &str, how: impl FnOnce(&mut Under)) {
 
 /// What the bot said there last.
 pub fn posted(chat: &str, message: &str) {
-    note(chat, |its| its.answer = Some(message.into()));
+    note(chat, |its| {
+        if its.task == tokio::task::try_id() {
+            its.answer = Some(message.into());
+        }
+    });
 }
 
 pub fn took_back(chat: &str, message: &str) {
@@ -299,16 +308,18 @@ impl Companion {
         state.last
     }
 
-    fn write(&self, file: &str, what: &impl Serialize) {
-        if let Err(e) = write_whole(&self.folder.join(file), what) {
+    fn write(&self, file: &str, what: &impl Serialize) -> bool {
+        let written = write_whole(&self.folder.join(file), what);
+        if let Err(e) = &written {
             warn!(file, error = %e, "couldn't write for the conversations' tools");
         }
+        written.is_ok()
     }
 
     fn begins(self: &Arc<Self>, chat: &str, parent: Option<&str>, batch: &mut [BufferedMessage]) -> Turn {
+        let came = batch.iter().map(|msg| msg.arrived_at).min().unwrap_or_else(Instant::now);
         let given = batch.iter_mut().find_map(|msg| msg.given.take()).map(|mut given| {
-            given.asked.times += 1;
-            self.write(&format!("inbox/{}.taken", given.id), &given.asked);
+            given.counts();
             given
         });
         let from: Vec<&str> = match &given {
@@ -319,7 +330,7 @@ impl Companion {
         let turn = self.number();
         let facts = json!({"turn": turn, "chat": chat, "parent": parent, "from": from, "by": by.map(|by| by.concat())});
         self.write(&format!("turns/{turn}.begins.json"), &facts);
-        let under = Under { facts, answer: None, is_stopped: false, why: None, said: Instant::now() };
+        let under = Under { facts, came, task: tokio::task::try_id(), answer: None, is_stopped: false, why: None, said: Instant::now() };
         self.state().going.insert(chat.into(), under);
         Turn { companion: self.clone(), chat: chat.into(), given, is_over: false }
     }
@@ -335,62 +346,79 @@ impl Companion {
         self.write(&format!("turns/{turn}.goes-on.json"), &json!({"turn": turn, "chat": chat, "at": now_ms()}));
     }
 
-    /// One that the agent didn't get, or not again.
+    /// The end of one that the agent didn't get, or not again.
     fn never_ran(&self, chat: &str, from: &str, how: &str, why: Option<&str>) -> Value {
-        let end = json!({"turn": self.number(), "chat": chat, "from": [from], "ends": how, "why": why, "at": now_ms()});
-        self.write(&format!("turns/{}.ends.json", end["turn"]), &end);
-        end
+        json!({"turn": self.number(), "chat": chat, "from": [from], "ends": how, "why": why, "at": now_ms()})
+    }
+
+    fn says_end(&self, end: &Value) -> bool {
+        self.write(&format!("turns/{}.ends.json", end["turn"]), end)
     }
 
     /// Says what became of one of the inbox, whatever happens meanwhile: `end` is what is said, once more if need be.
     fn is_over(&self, id: &str, asked: &Asked, end: Value) {
         let file = format!("inbox/{id}.taken");
-        self.write(&file, &Asked { over: Some(end.clone()), ..asked.clone() });
-        self.write(&format!("turns/{}.ends.json", end["turn"]), &end);
-        if let Err(e) = std::fs::remove_file(self.folder.join(&file)) {
-            warn!(id, error = %e, "couldn't take away what the conversations' tools asked for");
+        let is_kept = self.write(&file, &Asked { over: Some(end.clone()), ..asked.clone() });
+        if self.says_end(&end) {
+            if let Err(e) = std::fs::remove_file(self.folder.join(&file)) {
+                warn!(id, error = %e, "couldn't take away what the conversations' tools asked for");
+            }
+        } else if !is_kept {
+            // Nothing says that it is done: looked at again now, it would be done anew.
+            return;
         }
         self.state().has.remove(id);
     }
 
     /// What there is for the agent now, the first first: what it had before OpenAB was started again, and then one of each
-    /// chat, but for what is to stop that.
+    /// chat. What came to a chat before something that `stops` it is over.
     fn next(self: &Arc<Self>) -> io::Result<Vec<Given>> {
         let mut found = Vec::new();
         for each in std::fs::read_dir(self.folder.join("inbox"))? {
             let name = each?.file_name().into_string().unwrap_or_default();
             let Some((id, kind @ ("json" | "taken"))) = name.split_once('.') else { continue };
-            if (1..=20).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_digit()) {
-                found.push((kind == "json", id.len(), id.to_string()));
+            let is_id = (1..=20).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_digit());
+            if !is_id || self.state().has.contains_key(id) {
+                continue;
+            }
+            // One that was over just now is gone.
+            let Ok(text) = std::fs::read(self.folder.join("inbox").join(&name)) else { continue };
+            let asked: Asked = serde_json::from_slice(&text).unwrap_or_default();
+            found.push(((kind == "json", id.len(), id.to_string()), asked));
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut stops = HashMap::new();
+        for ((_, len, id), asked) in &found {
+            if asked.stops && asked.over.is_none() {
+                let last = stops.entry(asked.chat.clone()).or_insert_with(|| (*len, id.clone()));
+                *last = last.clone().max((*len, id.clone()));
             }
         }
-        found.sort();
+        // What the agent has, or is about to, came before.
+        self.state().off.extend(stops.keys().map(|chat| (chat.clone(), Instant::now())));
         let mut next = Vec::new();
-        for (is_new, _, id) in found {
-            if self.state().has.contains_key(&id) {
-                continue;
-            }
-            let (file, taken) = (["taken", "json"][usize::from(is_new)], self.folder.join(format!("inbox/{id}.taken")));
-            let file = self.folder.join(format!("inbox/{id}.{file}"));
-            let text = std::fs::read(&file)?;
-            let asked: Asked = serde_json::from_slice(&text).unwrap_or_default();
+        for ((is_new, len, id), asked) in found {
             let is_right = asked.chat.parse::<u64>().is_ok_and(|id| id > 0);
-            if is_right && !asked.stops && self.state().has.values().any(|chat| *chat == asked.chat) {
+            let is_off = stops.get(&asked.chat).is_some_and(|last| (len, &id) < (last.0, &last.1));
+            let is_next = !is_right || is_off || asked.stops || !self.state().has.values().any(|chat| *chat == asked.chat);
+            let file = |kind| self.folder.join(format!("inbox/{id}.{kind}"));
+            if !is_next || is_new && std::fs::rename(file("json"), file("taken")).is_err() {
                 continue;
-            }
-            if is_new {
-                std::fs::rename(&file, &taken)?;
             }
             self.state().has.insert(id.clone(), asked.chat.clone());
             if let Some(end) = asked.over.clone() {
                 self.is_over(&id, &asked, end);
                 continue;
             }
-            let given = Given { companion: self.clone(), id, asked, is_over: false };
-            match (is_right, given.asked.times < TIMES) {
-                (false, _) => given.failed("It can't be read"),
-                (_, false) => given.failed("The agent was cut off each time"),
-                _ => next.push(given),
+            let given = Given { companion: self.clone(), id, asked, came: Instant::now(), is_over: false };
+            if !is_right {
+                given.failed("It can't be read");
+            } else if is_off {
+                given.over("stopped", None);
+            } else if given.asked.times >= TIMES {
+                given.failed("The agent was cut off each time");
+            } else {
+                next.push(given);
             }
         }
         Ok(next)
@@ -404,6 +432,12 @@ impl Given {
 
     fn over(mut self, how: &str, why: Option<&str>) {
         self.say(how, why);
+    }
+
+    /// The agent gets it now.
+    fn counts(&mut self) {
+        self.asked.times += 1;
+        self.companion.write(&format!("inbox/{}.taken", self.id), &self.asked);
     }
 
     fn say(&mut self, how: &str, why: Option<&str>) {
@@ -422,6 +456,18 @@ impl Drop for Given {
 }
 
 impl Turn {
+    /// Whether the agent had it before.
+    pub fn is_again(&self) -> bool {
+        self.given.as_ref().is_some_and(|given| given.asked.times > 1)
+    }
+
+    /// The agent gets it once more.
+    pub fn again(&mut self) {
+        if let Some(given) = &mut self.given {
+            given.counts();
+        }
+    }
+
     /// The agent's turn is over, and what it said is posted: `result` is what `stream_prompt_blocks` gave.
     pub fn over(mut self, result: &Result<bool>) {
         self.say(match result {
@@ -451,7 +497,7 @@ impl Turn {
                 given.is_over = true;
                 self.companion.is_over(&given.id, &given.asked, end);
             }
-            None => self.companion.write(&format!("turns/{}.ends.json", end["turn"]), &end),
+            None => drop(self.companion.says_end(&end)),
         }
     }
 }
@@ -508,6 +554,15 @@ mod at_server {
     /// Gives the agent what the program asks for, for as long as OpenAB runs and whenever the bot is connected.
     pub async fn watch(reach: Reach) {
         let Some(companion) = COMPANION.get().cloned() else { return };
+        // The one from before a restart may take a while to end.
+        let _lock = loop {
+            match crate::wakes::begin(&companion.folder) {
+                Ok(Some(lock)) => break lock,
+                Ok(None) => {}
+                Err(e) => warn!(error = %e, "couldn't lock the folder of the conversations' tools"),
+            }
+            sleep(LOOK).await;
+        };
         let (reach, run) = (Arc::new(reach), companion.number());
         let (mut told, mut warned) = (None, String::new());
         loop {
@@ -537,11 +592,12 @@ mod at_server {
     impl Reach {
         async fn hand_over(self: Arc<Self>, given: Given) {
             let asked = given.asked.clone();
-            if asked.stops {
-                self.stop(&asked.chat).await;
+            let has_stopped = !asked.stops || tokio::time::timeout(STOPPING, self.stop(&asked.chat, given.came)).await.is_ok();
+            if !has_stopped {
+                warn!(chat = %asked.chat, "the agent didn't stop in time");
             }
             if asked.text.trim().is_empty() {
-                return given.over("done", None);
+                return if has_stopped { given.over("done", None) } else { given.failed("The agent didn't stop in time") };
             }
             let (me, name) = {
                 let me = self.cache.current_user();
@@ -580,6 +636,7 @@ mod at_server {
             msg.may_go_unanswered = true;
             msg.asked_by = asked.asked_by;
             msg.work = crate::busy::begin(None);
+            msg.arrived_at = given.came;
             msg.given = Some(given);
             let key = self.dispatcher.key("discord", &asked.chat, &me);
             if let Err(e) = self.dispatcher.submit(key, channel, self.adapter.clone(), msg).await {
@@ -587,26 +644,15 @@ mod at_server {
             }
         }
 
-        /// What was said there by now is over, and the turn the agent is at. What is said from here on isn't.
-        async fn stop(&self, chat: &str) {
-            if let Some(companion) = COMPANION.get() {
-                companion.state().off.insert(chat.into(), Instant::now());
-            }
+        /// Ends the turn the agent is at there, if it is for something from before then. What waited is let go of as it gets to
+        /// its turn (`is_called_off`).
+        async fn stop(&self, chat: &str, then: Instant) {
             crate::busy::call_off(chat);
             if let Ok(channel) = chat.parse::<ChannelId>() {
                 self.lines.call_off(channel, timestamp_ms_to_snowflake(now_ms()));
             }
-            let turn = || facts(chat).map(|its| its["turn"].clone());
-            let Some(its) = turn() else {
-                // One may wait for its place.
-                self.dispatcher.cancel_buffered_thread("discord", chat);
-                return;
-            };
-            let since = Instant::now();
-            while turn().as_ref() == Some(&its) {
-                if since.elapsed() > STOPPING {
-                    return warn!(chat, "the agent didn't stop in time");
-                }
+            let is_at_it = || COMPANION.get().is_some_and(|its| its.state().going.get(chat).is_some_and(|its| its.came < then));
+            while is_at_it() {
                 let _ = self.pool.cancel_session(&format!("discord:{chat}")).await;
                 sleep(Duration::from_millis(500)).await;
             }
@@ -810,16 +856,58 @@ mod tests {
         assert!(files(&companion, "inbox").is_empty());
     }
 
+    fn ids(all: &[Given]) -> Vec<&str> {
+        all.iter().map(|given| given.id.as_str()).collect()
+    }
+
     #[test]
-    fn a_chat_gets_one_at_a_time_in_order_but_a_stop_goes_first() {
+    fn a_chat_gets_one_at_a_time_and_a_stop_calls_off_what_came_before() {
         let (_dir, companion) = here();
-        for (id, chat, stops) in [("10", "301", false), ("9", "301", false), ("11", "302", false), ("12", "301", true)] {
-            put(&companion, id, &json!({"chat": chat, "text": "x", "stops": stops}));
-        }
-        let all = companion.next().unwrap();
-        assert_eq!(all.iter().map(|given| given.id.as_str()).collect::<Vec<_>>(), ["9", "11", "12"]);
-        drop(all);
-        assert_eq!(companion.next().unwrap()[0].id, "10");
+        let put = |id: &str, chat: &str, stops: bool| put(&companion, id, &json!({"chat": chat, "text": "x", "stops": stops}));
+        put("10", "301", false);
+        put("9", "301", false);
+        put("11", "302", false);
+        let first = companion.next().unwrap();
+        assert_eq!(ids(&first), ["9", "11"]);
+        put("12", "301", true);
+        put("13", "301", false);
+        let stop = companion.next().unwrap();
+        assert_eq!(ids(&stop), ["12"]);
+        let ends = said(&companion, "ends");
+        assert_eq!((ends.len(), &ends[0]["from"][0], &ends[0]["ends"]), (1, &json!("10"), &json!("stopped")));
+        let off = companion.state().off["301"];
+        assert!(first[0].came < off && off <= stop[0].came);
+        drop((first, stop));
+        assert_eq!(ids(&companion.next().unwrap()), ["13"]);
+    }
+
+    #[test]
+    fn what_cant_be_said_is_kept_and_said_later() {
+        let (_dir, companion) = here();
+        put(&companion, "7", &json!({"chat": "301", "text": "x"}));
+        let mut batch = message("", companion.next().unwrap().pop(), None);
+        let turn = companion.begins("301", None, &mut batch);
+        let turns = companion.folder.join("turns");
+        std::fs::remove_dir_all(&turns).unwrap();
+        turn.over(&Ok(true));
+        assert_eq!(files(&companion, "inbox"), ["7.taken"]);
+        std::fs::create_dir(&turns).unwrap();
+        assert!(companion.next().unwrap().is_empty(), "it isn't done again");
+        assert_eq!(said(&companion, "ends")[0]["ends"], "done");
+        assert!(files(&companion, "inbox").is_empty());
+    }
+
+    #[test]
+    fn what_went_on_without_a_restart_counts_too() {
+        let (_dir, companion) = here();
+        put(&companion, "7", &json!({"chat": "301", "text": "x"}));
+        let mut batch = message("", companion.next().unwrap().pop(), None);
+        let mut turn = companion.begins("301", None, &mut batch);
+        assert!(!turn.is_again());
+        turn.again();
+        assert!(turn.is_again());
+        let kept: Asked = serde_json::from_slice(&std::fs::read(companion.folder.join("inbox/7.taken")).unwrap()).unwrap();
+        assert_eq!(kept.times, 2);
     }
 
     #[cfg(feature = "discord")]
