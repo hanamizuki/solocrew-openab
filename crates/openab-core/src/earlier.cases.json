@@ -1,0 +1,6 @@
+[
+	{"name": "short ones are told whole", "said": [["a", 40], ["b", 900]], "left_out": 0, "cut": []},
+	{"name": "a long one is cut, and what comes before it is still told", "said": [["a", 40], ["b", 3000], ["c", 40]], "left_out": 0, "cut": [1]},
+	{"name": "the newest are told, as many as there is room for", "said": [["a", 1500], ["a", 1500], ["a", 1500], ["a", 1500], ["a", 1500], ["a", 1500], ["a", 1500], ["a", 1500], ["a", 1500], ["a", 1500], ["a", 1500], ["a", 1500]], "left_out": 5, "cut": [5, 6, 7, 8, 9, 10, 11]},
+	{"name": "a character counts once, however many bytes it has", "said": [["好", 900], ["好", 900], ["好", 900], ["好", 900], ["好", 900], ["好", 900], ["好", 900], ["好", 900], ["好", 900], ["好", 900], ["好", 900], ["好", 900]], "left_out": 4, "cut": []}
+]

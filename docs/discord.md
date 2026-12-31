@@ -243,16 +243,16 @@ Each thread gets its own agent session. Sessions are cleaned up after `session_t
 
 ### Thread history for new sessions
 
-A new session starts with only the message that triggered it, so a bot @mentioned in a thread or forum post it has no session for answers without the conversation it was pulled into. To give it that conversation:
+A new session starts with only the message that triggered it, so a bot @mentioned in a thread or forum post it has no session for answers without the conversation it was pulled into. So does one that begins anew in its home channel or a DM. To give it that conversation:
 
 ```toml
 [discord]
-thread_history_messages = 50   # 0 (default) = off, at most 100
+thread_history_messages = 20   # 0 (default) = off, at most 100
 ```
 
-OpenAB then reads up to that many messages posted before the triggering one and puts them, oldest first, in one text block in front of it, laid out like `/export-thread` (author, `[bot]` marker, author ID, timestamp, text, attachment links). Joins, renames, pins and other notices are left out. A forum post's opening message is included when it is within the limit. So is the channel message a thread was started from, but only when that channel is allowed too (`allow_all_channels`, or the parent channel in `allowed_channels`) or is an ambient channel. The block is cut to 32 KB, dropping the oldest messages first. Mentioning the bot on its own is then enough: the earlier messages are the turn's content.
+OpenAB then reads up to that many messages posted before the triggering one and puts them, oldest first, in one text block in front of it, laid out like `/export-thread` (author, `[bot]` marker, author ID, timestamp, text, attachment links). Joins, renames, pins and other notices are left out. A forum post's opening message is included when it is within the limit. So is the channel message a thread was started from, but only when that channel is allowed too (`allow_all_channels`, or the parent channel in `allowed_channels`) or is an ambient channel. Of a message’s text the first 1,000 characters are told, and of all messages the newest that fit in 8,000 characters. Mentioning the bot on its own is then enough: the earlier messages are the turn's content.
 
-- Only a new session gets the block. A thread that already has a session (active or resumable), a thread the bot creates for a message, and DMs get none. After `/reset` the thread has no session, so its next message gets the block again, after a [typed](#typed-commands) one with only what was said since.
+- Only a new session gets the block, where the bot answers in the place it was written to: a thread or forum post, a home channel with `home_reply = "channel"`, or a DM. A place that already has a session (active or resumable) and a thread the bot creates for a message get none. After `/reset` the place has no session, so its next message gets the block again, after a [typed](#typed-commands) one with only what was said since.
 - If reading fails, the message is sent without the block and a warning is logged. Without the **Read Message History** permission Discord returns no messages, so there is no block.
 - With `talkers` enabled, the opening note tells the agent to treat history as background and follow the current request. If the caller only mentions the bot, it refers to the latest earlier message from that same sender. Messages from anyone else remain background. Each line of message content starts with `> `, including blank lines and attachment descriptions. Only the header carries the author’s label. Thread starters use their original author.
 - Owner identifies a person in `allowed_users`. Allowed covers other users the bot listens to by name, role or open access, and the bot itself. With `owner_bots` on, another bot requires confirmation of the same owner and a positive requester check. With it off, `trusted_bot_ids` identifies trusted bots. Other covers everyone else, including unknown authors.
