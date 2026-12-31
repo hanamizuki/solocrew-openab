@@ -89,8 +89,8 @@ struct Listens {
     /// Those where whoever may talk to the bot needn't mention it.
     #[serde(default)]
     chats: HashSet<String>,
-    /// Those whose threads are the program's to open: the bot answers there in place, and asks it before it takes on
-    /// anything there. That doesn't end with `until`, as a thread opened by mistake stays.
+    /// Those whose threads are the program's to open: the bot answers there in place. That doesn't end with `until`, as a
+    /// thread opened by mistake stays.
     #[serde(default)]
     channels: HashSet<String>,
 }

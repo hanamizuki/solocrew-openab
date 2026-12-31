@@ -703,7 +703,7 @@ goes on as if it had none of this.
 
 | Request | Answer |
 |---|---|
-| `openab/takes` `{chat, message}` | `false` for a message with a mention in one of `channels` that the child sees to itself |
+| `openab/takes` `{chat, message}` | `false` for a message with a mention, in a thread or in one of `channels`, that the child sees to itself |
 | `openab/may_post` (the turn) | `false` when what the agent came to isn't wanted any more: nothing is posted |
 | `openab/thread` `{channel, name, schedule}` | The ID of the thread for a schedule's report in one of `channels`. Within a minute; without one, the report is tried again later |
 

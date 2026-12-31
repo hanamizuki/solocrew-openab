@@ -1725,10 +1725,11 @@ impl EventHandler for Handler {
         }
 
         let route = decided.unwrap_or_else(|| default_route(user_allowed, in_thread, is_dm));
-        // fork: threads there are that program's to open, and what the server says of them is for it to see to.
+        // fork: threads there are that program's to open, and what the server says of a thread may be for it to see to. It is
+        // asked in every thread: one of a channel that is new may be spoken of before the program has that among its own.
         let is_companions = crate::companion::has(&channel.to_string());
         let route = if is_companions && route == Route::NewThread { Route::InPlace } else { route };
-        if is_companions && route == Route::InPlace && is_mentioned && !crate::companion::takes(&chat, &msg.id.to_string()).await {
+        if (is_companions || in_thread) && route == Route::InPlace && is_mentioned && !crate::companion::takes(&chat, &msg.id.to_string()).await {
             return;
         }
         match route {
