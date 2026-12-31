@@ -712,6 +712,14 @@ It is told `openab/run` `{run, is_connected}` when it starts and whenever the bo
 `openab/event` `{t, d}` for new messages (IDs only), deleted ones, reactions, changed threads, and every event Serenity
 doesn't know. A tool call has the turn it is made in as `openab/turn` in its `_meta`; a schedule's run has none.
 
+Known limits:
+
+- Work whose answer was posted right as OpenAB was killed is given again. The agent is told that it may have done it.
+- What a person said that waits for a place (`[pool] max_sessions`) as `stops` calls it off is done after all if OpenAB
+  starts again before its turn.
+- An answer to a person is posted as it is written, so some may have read it by the time `openab/may_post` refuses it.
+- With a disk too full to note how often the agent had something, it may get it more than three times.
+
 **Migration.** The former built-in link reader moves to the host's tool program.
 Without configuration, in text-only mode, or when the child cannot start, conversations
 continue without these tools. A failed call is never automatically retried.
