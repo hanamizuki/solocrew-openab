@@ -1069,6 +1069,16 @@ async fn dispatch_batch(
         }
     };
 
+    // fork: before what it says of the conversation itself is done.
+    let came = batch[0].arrived_at;
+    let is_called_off = || crate::companion::is_called_off(&dispatch_channel.channel_id, came);
+    if is_called_off() {
+        if created_now {
+            target.discard_session(&session_key, workspace_override.is_some()).await;
+        }
+        return unsee(target, adapter, &batch).await;
+    }
+
     // fork: what a new conversation knows nothing of can't be gone on with. What was said there since is answered.
     if batch.iter().any(|msg| msg.stopped.is_some()) && (created_now || target.is_reset(&session_key).await) {
         let (gone, rest): (Vec<_>, Vec<_>) = batch.into_iter().partition(|msg| msg.stopped.is_some());
@@ -1146,11 +1156,9 @@ async fn dispatch_batch(
     .await;
     // fork: called off while the session was made ready. Asked once the turn is one to be stopped, so that neither misses it.
     let mut turn = crate::companion::begins(&dispatch_channel.channel_id, dispatch_channel.parent_id.as_deref(), &mut batch);
-    let came = batch[0].arrived_at;
-    let is_called_off = || crate::companion::is_called_off(&dispatch_channel.channel_id, came);
     if is_called_off() {
         if created_now {
-            target.discard_session(&session_key, false).await;
+            target.discard_session(&session_key, workspace_override.is_some()).await;
         }
         return unsee(target, adapter, &batch).await;
     }

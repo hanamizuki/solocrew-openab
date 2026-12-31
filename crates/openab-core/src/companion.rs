@@ -108,13 +108,29 @@ struct Under {
     said: Instant,
 }
 
+struct Has {
+    chat: String,
+    came: Instant,
+    /// It is in line for the agent, before all that is said there from then on.
+    is_in_line: bool,
+}
+
+/// What isn't over yet of what is to stop.
+#[derive(Debug, PartialEq)]
+#[cfg(any(feature = "discord", test))]
+enum Left {
+    AtWork,
+    InLine,
+    Elsewhere,
+}
+
 #[derive(Default)]
 struct State {
     last: u64,
     /// By chat, each of which has one turn at a time.
     going: HashMap<String, Under>,
-    /// Those of the inbox that it has, with the chat each is for and when it came.
-    has: HashMap<String, (String, Instant)>,
+    /// Those of the inbox that it has.
+    has: HashMap<String, Has>,
     /// Those that are over, which couldn't be written.
     unsaid: HashMap<String, (Asked, Value)>,
     /// By chat: what came to it before then is called off.
@@ -418,8 +434,9 @@ impl Companion {
         for ((is_new, len, id), asked) in found {
             let is_right = asked.chat.parse::<u64>().is_ok_and(|id| id > 0);
             let is_off = stops.get(&asked.chat).is_some_and(|last| (len, &id) < (last.0, &last.1));
-            let is_free = !held.contains(&asked.chat) && !self.state().has.values().any(|(chat, _)| *chat == asked.chat);
-            if is_right && !is_off && !asked.stops && !is_free {
+            let is_free = !self.state().has.values().any(|its| its.chat == asked.chat);
+            // Not even what stops something is done before all from before it is called off.
+            if held.contains(&asked.chat) || is_right && !is_off && !asked.stops && !is_free {
                 continue;
             }
             if is_new {
@@ -429,7 +446,7 @@ impl Companion {
                     continue;
                 }
             }
-            self.state().has.insert(id.clone(), (asked.chat.clone(), now));
+            self.state().has.insert(id.clone(), Has { chat: asked.chat.clone(), came: now, is_in_line: false });
             if let Some(end) = asked.over.clone() {
                 self.is_over(&id, &asked, end);
                 continue;
@@ -448,11 +465,16 @@ impl Companion {
         Ok(next)
     }
 
-    /// Whether something that came there before then isn't over.
+    /// What came there before then and isn't over.
     #[cfg(any(feature = "discord", test))]
-    fn is_at_work(&self, chat: &str, then: Instant) -> bool {
+    fn left(&self, chat: &str, then: Instant) -> Option<Left> {
         let state = self.state();
-        state.going.get(chat).is_some_and(|its| its.came < then) || state.has.values().any(|(its, came)| its == chat && *came < then)
+        if state.going.get(chat).is_some_and(|its| its.came < then) {
+            return Some(Left::AtWork);
+        }
+        let mut old = state.has.values().filter(|its| its.chat == chat && its.came < then).peekable();
+        old.peek()?;
+        Some(if old.any(|its| its.is_in_line) { Left::InLine } else { Left::Elsewhere })
     }
 }
 
@@ -631,6 +653,9 @@ mod at_server {
             if asked.text.trim().is_empty() {
                 return given.over("done", None);
             }
+            if is_called_off(&asked.chat, given.came) {
+                return given.over("stopped", None);
+            }
             let (me, name) = {
                 let me = self.cache.current_user();
                 (me.id.to_string(), me.name.clone())
@@ -669,6 +694,9 @@ mod at_server {
             msg.asked_by = asked.asked_by;
             msg.work = crate::busy::begin(None);
             msg.arrived_at = given.came;
+            if let Some(its) = given.companion.state().has.get_mut(&given.id) {
+                its.is_in_line = true;
+            }
             msg.given = Some(given);
             let key = self.dispatcher.key("discord", &asked.chat, &me);
             if let Err(e) = self.dispatcher.submit(key, channel, self.adapter.clone(), msg).await {
@@ -684,12 +712,12 @@ mod at_server {
                 self.lines.call_off(channel, timestamp_ms_to_snowflake(now_ms() - then.elapsed().as_millis() as u64));
             }
             let key = format!("discord:{chat}");
-            while COMPANION.get().is_some_and(|its| its.is_at_work(chat, then)) {
-                // One that hasn't begun is before all that came since.
-                if facts(chat).is_some() {
-                    let _ = self.pool.cancel_session(&key).await;
-                } else {
-                    self.pool.places().call_off(&key);
+            // Another that came since stops this one, too.
+            while let Some(left) = COMPANION.get().and_then(|its| its.left(chat, then)).filter(|_| !is_called_off(chat, then)) {
+                match left {
+                    Left::AtWork => drop(self.pool.cancel_session(&key).await),
+                    Left::InLine => drop(self.pool.places().call_off(&key)),
+                    Left::Elsewhere => {}
                 }
                 sleep(Duration::from_millis(500)).await;
             }
@@ -914,9 +942,9 @@ mod tests {
         assert_eq!((ends.len(), &ends[0]["from"][0], &ends[0]["ends"]), (1, &json!("10"), &json!("stopped")));
         let off = companion.state().off["301"];
         assert!(first[0].came < off && off <= stop[0].came);
-        assert!(companion.is_at_work("301", stop[0].came), "9 isn't over");
+        assert_eq!(companion.left("301", stop[0].came), Some(Left::Elsewhere), "9 isn't over");
         drop(first);
-        assert!(!companion.is_at_work("301", stop[0].came));
+        assert_eq!(companion.left("301", stop[0].came), None);
         drop(stop);
         assert_eq!(ids(&companion.next().unwrap()), ["13"]);
     }
@@ -932,7 +960,7 @@ mod tests {
         turn.over(&Ok(true));
         assert_eq!(files(&companion, "inbox"), ["7.taken"]);
         std::fs::remove_file(companion.folder.join("inbox/7.taken")).unwrap();
-        assert!(companion.is_at_work("301", Instant::now()), "nor forgotten");
+        assert_eq!(companion.left("301", Instant::now()), Some(Left::Elsewhere), "nor forgotten");
         std::fs::create_dir(&turns).unwrap();
         assert!(companion.next().unwrap().is_empty(), "it isn't done again");
         assert_eq!(said(&companion, "ends")[0]["ends"], "done");
