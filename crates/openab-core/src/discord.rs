@@ -1326,10 +1326,8 @@ impl EventHandler for Handler {
         // so a DM or a failed lookup without a guild cannot become a home channel.
         let mut msg = msg;
         msg.guild_id = guild;
-        // fork: there the program says who is heard without a mention: a task that went to another bot is that one's.
         let is_companions = crate::companion::has(&structural_parent_id.unwrap_or(channel_id).to_string());
         let in_home = msg.guild_id.is_some()
-            && !is_companions
             && in_home_channel(channel_id, structural_parent_id, &self.home_channels);
 
         // fork: with `owner_bots`, what a person says to another bot there is that one's to answer. One that speaks of another
@@ -1650,25 +1648,29 @@ impl EventHandler for Handler {
         // `listed_thread_route` needs it.
         // fork: where the program beside OpenAB has the bot listen, it is as in a home channel.
         let heard = is_heard.then(|| home_route(true, msg.kind, false, false, user_allowed, in_thread, HomeReply::Channel)).flatten();
-        let decided = home_or_listed(
-            heard.or(home),
-            listed_thread_route(
-                msg.kind,
-                msg.author.bot,
-                is_mentioned,
-                user_allowed,
-                opens_new_thread(
-                    msg.id.get(),
-                    channel_id,
-                    structural_parent_id,
-                    &self.new_thread_channels,
+        let decided = if is_companions {
+            heard
+        } else {
+            home_or_listed(
+                heard.or(home),
+                listed_thread_route(
+                    msg.kind,
+                    msg.author.bot,
+                    is_mentioned,
+                    user_allowed,
+                    opens_new_thread(
+                        msg.id.get(),
+                        channel_id,
+                        structural_parent_id,
+                        &self.new_thread_channels,
+                    ),
+                    structural_parent_id.is_some_and(|p| self.member_thread_channels.contains(&p)),
+                    self.thread_membership
+                        .is_member(&ctx.http, msg.channel_id, bot_id),
                 ),
-                structural_parent_id.is_some_and(|p| self.member_thread_channels.contains(&p)),
-                self.thread_membership
-                    .is_member(&ctx.http, msg.channel_id, bot_id),
-            ),
-        )
-        .await;
+            )
+            .await
+        };
 
         // User message gating (mirrors Slack's AllowUsers logic).
         // Mentions: always require @mention, even in bot's own threads.
@@ -1850,6 +1852,7 @@ impl EventHandler for Handler {
                 && !msg.content.is_empty()
                 && thread_history.is_some()
                 && !self.router.pool().is_at_work(&format!("discord:{}", msg.channel_id))
+                && !self.dispatcher.has_waiting("discord", &msg.channel_id.to_string())
                 && !self.lines.has_before(msg.channel_id, msg.id))
         {
             return;
@@ -3298,6 +3301,7 @@ impl Handler {
 
     fn call_off(&self, channel_id: &str, before: MessageId) -> usize {
         channel_id.parse().map_or(0, |channel| self.lines.call_off(ChannelId::new(channel), before))
+            + crate::companion::call_off(channel_id)
     }
 
     /// Clear every lane's buffer in a thread or DM and tear down the shared ACP
@@ -5068,8 +5072,9 @@ pub(crate) fn in_home_channel(
     thread_parent_id: Option<u64>,
     home_channels: &HashSet<u64>,
 ) -> bool {
-    home_channels.contains(&channel_id)
-        || thread_parent_id.is_some_and(|p| home_channels.contains(&p))
+    // fork: in the program's the program says who is heard without a mention: a task that went to another bot is that one's.
+    !crate::companion::has(&thread_parent_id.unwrap_or(channel_id).to_string())
+        && (home_channels.contains(&channel_id) || thread_parent_id.is_some_and(|p| home_channels.contains(&p)))
 }
 
 /// What `EventHandler::message` does with a message that passed the channel

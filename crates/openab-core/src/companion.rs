@@ -204,6 +204,14 @@ pub fn is_called_off(chat: &str, came: Instant) -> bool {
     COMPANION.get().is_some_and(|companion| companion.state().off.get(chat).is_some_and(|off| came < *off))
 }
 
+/// What the program gave for that chat and isn't in line yet is called off. How much that is.
+pub fn call_off(chat: &str) -> usize {
+    let Some(companion) = COMPANION.get() else { return 0 };
+    let mut state = companion.state();
+    state.off.insert(chat.into(), Instant::now());
+    state.has.values().filter(|its| its.chat == chat && !its.is_in_line).count()
+}
+
 /// What a tool may know of the turn it is called in.
 pub fn facts(chat: &str) -> Option<Value> {
     COMPANION.get()?.state().going.get(chat).map(|its| its.facts.clone())
@@ -423,16 +431,16 @@ impl Companion {
         let takes = |id: &str| std::fs::rename(self.folder.join(format!("inbox/{id}.json")), self.folder.join(format!("inbox/{id}.taken")));
         let mut stops = HashMap::new();
         for ((is_new, len, id), asked, _) in &mut found {
-            // One whose words the agent had stopped what there was by then, and not what came since.
-            if asked.stops && asked.times == 0 && asked.over.is_none() {
+            if asked.stops && asked.over.is_none() {
+                // One from before a restart did so then: what there was is over, and what was said since stays.
                 if std::mem::take(is_new) {
                     takes(id)?;
+                    self.state().off.insert(asked.chat.clone(), now);
                 }
                 let last = stops.entry(asked.chat.clone()).or_insert_with(|| (*len, id.clone()));
                 *last = last.clone().max((*len, id.clone()));
             }
         }
-        self.state().off.extend(stops.keys().map(|chat| (chat.clone(), now)));
         let mut next = Vec::new();
         let mut held = HashSet::new();
         for ((is_new, len, id), asked, is_left) in found {
@@ -650,7 +658,7 @@ mod at_server {
     impl Reach {
         async fn hand_over(self: Arc<Self>, given: Given) {
             let asked = given.asked.clone();
-            let has_stopped = !asked.stops || asked.times > 0 || tokio::time::timeout(STOPPING, self.stop(&asked.chat, given.came)).await.is_ok();
+            let has_stopped = !asked.stops || given.is_left || tokio::time::timeout(STOPPING, self.stop(&asked.chat, given.came)).await.is_ok();
             if !has_stopped {
                 return given.failed("The agent didn't stop in time");
             }
@@ -662,9 +670,10 @@ mod at_server {
             let is_off = || is_called_off(&asked.chat, given.came);
             let is_wanted = async {
                 while given.is_left && !is_off() {
+                    // Anything but that word is none, as where the program made a mistake.
                     match ask("openab/may_post", json!({"chat": asked.chat}), QUESTION).await {
-                        Some(answer) => return answer != json!(false),
-                        None => sleep(LOOK).await,
+                        Some(Value::Bool(is_wanted)) => return is_wanted,
+                        _ => sleep(LOOK).await,
                     }
                 }
                 true
@@ -965,6 +974,20 @@ mod tests {
         assert_eq!(companion.left("301", stop[0].came), None);
         drop(stop);
         assert_eq!(ids(&companion.next().unwrap()), ["13"]);
+    }
+
+    #[test]
+    fn a_stop_from_before_a_restart_leaves_what_was_said_since() {
+        let (_dir, companion) = here();
+        put(&companion, "9", &json!({"chat": "301", "text": "x"}));
+        put(&companion, "12", &json!({"chat": "301", "text": "x", "stops": true}));
+        for id in ["9", "12"] {
+            std::fs::rename(companion.folder.join(format!("inbox/{id}.json")), companion.folder.join(format!("inbox/{id}.taken"))).unwrap();
+        }
+        let next = companion.next().unwrap();
+        assert_eq!((ids(&next), next[0].is_left), (vec!["12".into()], true));
+        assert_eq!(said(&companion, "ends")[0]["ends"], "stopped", "what was given before it is over");
+        assert!(companion.state().off.is_empty());
     }
 
     #[test]

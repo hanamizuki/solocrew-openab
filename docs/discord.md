@@ -704,7 +704,7 @@ goes on as if it had none of this.
 | Request | Answer |
 |---|---|
 | `openab/takes` `{chat, message}` | `false` for a message with a mention, in a thread or in one of `channels`, that the child sees to itself |
-| `openab/may_post` (the turn) | `false` when what the agent came to isn't wanted any more: nothing is posted. Also asked, with the `chat` alone, before what OpenAB had before a restart is given to the agent: that waits for an answer |
+| `openab/may_post` (the turn) | `false` when what the agent came to isn't wanted any more: nothing is posted. Also asked, with the `chat` alone, before what OpenAB had before a restart is given to the agent: that waits for `true` or `false`, and takes nothing else for either |
 | `openab/thread` `{channel, name, schedule}` | The ID of the thread for a schedule's report in one of `channels`. Within a minute; without one, the report is tried again later |
 
 It is told `openab/run` `{run, is_connected}` when it starts and whenever the bot's connection changes: with another
@@ -715,8 +715,6 @@ doesn't know. A tool call has the turn it is made in as `openab/turn` in its `_m
 Known limits:
 
 - Work whose answer was posted right as OpenAB was killed is given again. The agent is told that it may have done it.
-- What a person said that waits for a place (`[pool] max_sessions`) as `stops` calls it off is done after all if OpenAB
-  starts again before its turn.
 - A `/cancel` right as the agent is given a message stops it only once the agent has that. One that is handled after a later message came in takes that along.
 - An answer to a person is posted as it is written, so some may have read it by the time `openab/may_post` refuses it.
 - With a disk too full to note how often the agent had something, it may get it more than three times.

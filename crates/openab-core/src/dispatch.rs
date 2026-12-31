@@ -731,6 +731,13 @@ impl Dispatcher {
         dropped + usize::from(is_starting)
     }
 
+    /// fork: whether something waits there that no turn has begun with.
+    pub fn has_waiting(&self, platform: &str, thread_id: &str) -> bool {
+        let target = format!("{platform}:{thread_id}");
+        let is_waiting = |its: &ThreadHandle| its.pending_count() > 0 || its.starting.lock().unwrap().is_some();
+        self.per_thread.lock().unwrap().values().any(|its| its.session_key == target && is_waiting(its))
+    }
+
     /// fork: `/cancel`: the turn the agent is at stops, and what waits behind it stays. While the agent has none of it, as all
     /// of it waits for a place or a file, all that was said before is off, with what `on_its_way` calls off of what hasn't got
     /// here yet. Whether there was anything to stop.
@@ -2326,6 +2333,7 @@ mod tests {
             dispatcher.submit("mock:T".into(), make_channel("T"), eyes.clone(), make_msg("hi", 1)).await.unwrap();
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert_eq!(eyes.on.lock().unwrap().len(), 1);
+            assert!(dispatcher.has_waiting("mock", "T") && !dispatcher.has_waiting("mock", "U"));
             assert_eq!(dispatcher.cancel_buffered_thread("mock", "T"), 1, "{is_slow}");
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(eyes.on.lock().unwrap().is_empty() && mock.calls().is_empty());
