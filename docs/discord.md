@@ -716,6 +716,7 @@ Known limits:
 
 - Work whose answer was posted right as OpenAB was killed is given again. The agent is told that it may have done it.
 - A `/cancel` right as the agent is given a message stops it only once the agent has that. One that is handled after a later message came in takes that along.
+- A `/cancel` of what waits for the program's word after a restart is forgotten if OpenAB starts again within seconds.
 - An answer to a person is posted as it is written, so some may have read it by the time `openab/may_post` refuses it.
 - With a disk too full to note how often the agent had something, it may get it more than three times.
 

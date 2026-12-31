@@ -1789,7 +1789,7 @@ impl EventHandler for Handler {
         // fork: a command typed to the bot is answered where it was sent.
         let typed = |msg: &Message| {
             takes_typed_commands(&ctx.http)
-                .then(|| self.typed_text(msg, bot_id, is_dm || in_home, by_list))
+                .then(|| self.typed_text(msg, bot_id, is_dm || in_home || is_heard, by_list))
                 .flatten()
         };
         if let Some(text) = typed(&msg) {
