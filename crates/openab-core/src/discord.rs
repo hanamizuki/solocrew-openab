@@ -1792,7 +1792,8 @@ impl EventHandler for Handler {
             // fork: what came before a typed `/reset` is forgotten. The answer to it
             // stands in for one that was edited or deleted since.
             |earlier| {
-                typed(earlier).as_deref() == Some("/reset")
+                // `/clear` is what the same bot had it forget with while it was Claude Code.
+                matches!(typed(earlier).as_deref(), Some("/reset" | "/clear"))
                     || (takes_typed_commands(&ctx.http) && is_reset_answer(earlier, bot_id))
             },
             route == Route::InPlace,
