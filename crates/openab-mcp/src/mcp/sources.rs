@@ -190,14 +190,18 @@ pub fn session_ctx_from_extensions(
     extensions: &rmcp::model::Extensions,
     tokens: &SessionTokens,
 ) -> Option<SessionCtx> {
+    tokens.resolve(bearer(extensions)?)
+}
+
+/// fork: the token itself.
+pub(super) fn bearer(extensions: &rmcp::model::Extensions) -> Option<&str> {
     let parts = extensions.get::<axum::http::request::Parts>()?;
-    let bearer = parts
+    parts
         .headers
         .get(axum::http::header::AUTHORIZATION)?
         .to_str()
         .ok()?
-        .strip_prefix("Bearer ")?;
-    tokens.resolve(bearer)
+        .strip_prefix("Bearer ")
 }
 
 #[cfg(test)]

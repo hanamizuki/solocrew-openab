@@ -1174,6 +1174,7 @@ impl AdapterRouter {
                             break;
                         }
                         has_failed = crate::acp::protocol::has_failed(&notification).unwrap_or(has_failed); // fork
+                        crate::companion::goes_on(&thread_channel.channel_id); // fork
 
                         if let (Some(_), Some(sid)) = (relay, parent_sid.as_deref()) {
                             // Workflow step sessions share this agent process; their
@@ -1442,12 +1443,22 @@ impl AdapterRouter {
                     // Codex's turn ends like any other then, and Antigravity's with that in its last line.
                     let last = text_buf.trim().rsplit('\n').next().unwrap_or_default();
                     let gave_up = response_error.is_some() || has_failed || last.starts_with("⚠ ");
+                    let why = gave_up.then(|| response_error.as_deref().unwrap_or(last.trim_start_matches("⚠ ")));
+                    crate::companion::ended(&thread_channel.channel_id, turn_result.stop_reason.as_deref(), why);
                     if adapter.reach(&thread_channel).await && gave_up {
                         if let Some(msg) = placeholder_slot.and_then(|slot| slot.lock().unwrap().take()) {
                             let _ = adapter.delete_message(&msg).await;
                         }
                         let why = response_error.unwrap_or_else(|| last.trim_start_matches("⚠ ").into());
                         return Err(GaveUp(why).into());
+                    }
+                    // fork: the work may be another's by now.
+                    if !crate::companion::may_post(&thread_channel.channel_id).await {
+                        if let Some(msg) = placeholder_slot.and_then(|slot| slot.lock().unwrap().take()) {
+                            let _ = adapter.delete_message(&msg).await;
+                        }
+                        answers.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return Ok(());
                     }
                     let _posting = crate::busy::posting().await; // fork
                     let adapter = adapter.patient().unwrap_or(adapter); // fork

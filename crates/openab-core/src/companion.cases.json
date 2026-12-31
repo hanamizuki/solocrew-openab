@@ -1,0 +1,66 @@
+{
+	"about": "The files of [conversation_tools] folder, as OpenAB (crates/openab-core/src/companion.rs) and SoloCrew's app write and read them. Both have this file and are tested by it: change it in both.",
+	"asked": [
+		{
+			"what": "work in a task's thread, for the bot's owner",
+			"file": {"chat": "301", "parent": "202", "text": "Read the entire task", "asked_by": ["500"], "stops": false, "private": true},
+			"read": {"chat": "301", "parent": "202", "text": "Read the entire task", "asked_by": ["500"], "stops": false, "private": true, "times": 0}
+		},
+		{
+			"what": "the least there is, which nobody can tell for whom, and which counts as private",
+			"file": {"chat": "201", "text": "The work is done"},
+			"read": {"chat": "201", "text": "The work is done", "stops": false, "private": true, "times": 0}
+		},
+		{
+			"what": "only to stop",
+			"file": {"chat": "301", "stops": true},
+			"read": {"chat": "301", "text": "", "stops": true, "private": true, "times": 0}
+		}
+	],
+	"listens": {
+		"file": {"until": 1000, "chats": ["202", "301"], "channels": ["202"]},
+		"cases": [
+			{"chat": "202", "now": 999, "hears": true},
+			{"chat": "301", "now": 999, "hears": true},
+			{"chat": "302", "now": 999, "hears": false},
+			{"chat": "202", "now": 1000, "hears": false}
+		]
+	},
+	"turns": [
+		{
+			"what": "a person's message, answered",
+			"from": {"message": "11", "asked_by": ["500"]},
+			"ended": {"ok": true, "answer": "12"},
+			"begins": {"chat": "301", "parent": "202", "from": ["11"], "by": ["500"]},
+			"ends": {"chat": "301", "parent": "202", "from": ["11"], "by": ["500"], "ends": "done", "problem": null, "why": null, "answer": "12"}
+		},
+		{
+			"what": "the inbox's, which needed no answer",
+			"from": {"inbox": "7", "asked_by": null},
+			"ended": {"ok": true},
+			"begins": {"chat": "301", "parent": "202", "from": ["7"], "by": null},
+			"ends": {"chat": "301", "parent": "202", "from": ["7"], "by": null, "ends": "done", "problem": null, "why": null, "answer": null}
+		},
+		{
+			"what": "stopped by /cancel, with what it had said by then",
+			"from": {"message": "11", "asked_by": ["500"]},
+			"ended": {"ok": true, "stop_reason": "cancelled", "answer": "12"},
+			"begins": {"chat": "301", "parent": "202", "from": ["11"], "by": ["500"]},
+			"ends": {"chat": "301", "parent": "202", "from": ["11"], "by": ["500"], "ends": "stopped", "problem": null, "why": null, "answer": "12"}
+		},
+		{
+			"what": "an account that is used up, which Codex ends like any other turn",
+			"from": {"inbox": "7", "asked_by": ["500"]},
+			"ended": {"ok": true, "why": "You've hit your usage limit.", "answer": "12"},
+			"begins": {"chat": "301", "parent": "202", "from": ["7"], "by": ["500"]},
+			"ends": {"chat": "301", "parent": "202", "from": ["7"], "by": ["500"], "ends": "failed", "problem": "limit", "why": "You've hit your usage limit.", "answer": "12"}
+		},
+		{
+			"what": "one that is signed out",
+			"from": {"message": "11", "asked_by": ["500"]},
+			"ended": {"ok": false, "why": "Authentication required"},
+			"begins": {"chat": "301", "parent": "202", "from": ["11"], "by": ["500"]},
+			"ends": {"chat": "301", "parent": "202", "from": ["11"], "by": ["500"], "ends": "failed", "problem": "signed-out", "why": "Authentication required", "answer": null}
+		}
+	]
+}

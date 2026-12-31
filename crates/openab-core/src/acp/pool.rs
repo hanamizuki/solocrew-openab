@@ -1057,6 +1057,12 @@ impl SessionPool {
         self.places.is_pending(thread_id) || self.places.has(thread_id)
     }
 
+    /// fork: the conversation whose agent has that key to its tools.
+    pub async fn conversation_with(&self, key: &str) -> Option<String> {
+        let state = self.state.read().await;
+        state.tools_keys.iter().find(|(_, its)| its.key == key).map(|(id, _)| id.clone())
+    }
+
     /// fork: how many conversations have a turn under way or waiting, but for those of schedules' runs.
     pub fn at_work(&self) -> usize {
         self.places.count(|key| !key.starts_with(WAKE_KEY))

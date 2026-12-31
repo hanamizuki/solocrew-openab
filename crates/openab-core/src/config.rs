@@ -241,6 +241,10 @@ pub struct ConversationTools {
     pub args: Vec<String>,
     #[serde(default)]
     pub inherit_env: Vec<String>,
+    /// fork: the folder it shares with OpenAB, by which it has the agent do work of its own and hears of every turn
+    /// (`crate::companion`). Default: none, and it has tools alone.
+    #[serde(default)]
+    pub folder: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2125,6 +2129,13 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
             "discord.talkers requires ambient.enabled = false: ambient mode passes on what anyone says"
         );
     }
+    if config.conversation_tools.as_ref().is_some_and(|tools| tools.folder.is_some()) {
+        // What it has the agent do may not go in one turn with what somebody says.
+        anyhow::ensure!(
+            config.discord.as_ref().is_some_and(|d| d.message_processing_mode == MessageProcessingMode::Message),
+            "conversation_tools.folder requires [discord] with message_processing_mode = \"per-message\""
+        );
+    }
     if let Some(ref s) = config.slack {
         anyhow::ensure!(
             s.max_buffered_messages > 0,
@@ -3428,6 +3439,17 @@ command = "echo"
         assert!(refused("talkers = true").contains("talkers requires the bot's owner in allowed_users"));
         assert!(refused(&format!("{set}\nallow_all_users = true")).contains("talkers requires the bot's owner in allowed_users"));
         assert!(refused(&format!("{set}\n[ambient]\nenabled = true")).contains("talkers requires ambient.enabled = false"));
+    }
+
+    #[test]
+    fn a_companion_needs_a_turn_for_each_message() {
+        let with = |more: &str| {
+            let toml = format!("[discord]\nbot_token = \"x\"\n{more}\n[agent]\ncommand = \"x\"\n[conversation_tools]\nname = \"solocrew\"\ncommand = \"bun\"\nfolder = \"/state/companion\"");
+            parse_config(&toml, "test").map(|config| config.conversation_tools.unwrap().folder)
+        };
+        assert_eq!(with("").unwrap(), Some("/state/companion".into()));
+        let refused = with("message_processing_mode = \"per-thread\"").unwrap_err().to_string();
+        assert!(refused.contains("conversation_tools.folder requires"), "{refused}");
     }
 
     #[test]

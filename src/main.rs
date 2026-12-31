@@ -301,6 +301,36 @@ impl openab_core::acp::SessionTokenRegistrar for Registrar {
     }
 }
 
+/// fork: what the conversations' tools come from, as `openab_core::companion` has it.
+#[cfg(feature = "discord")]
+struct Program(openab_mcp::mcp::tools::Child);
+
+#[cfg(feature = "discord")]
+#[async_trait::async_trait]
+impl openab_core::companion::Program for Program {
+    async fn ask(&self, method: &str, params: serde_json::Value) -> Option<serde_json::Value> {
+        self.0.ask(method, params).await
+    }
+    async fn tell(&self, method: &str, params: serde_json::Value) {
+        self.0.tell(method, params).await
+    }
+    fn starts(&self) -> u64 {
+        self.0.starts()
+    }
+}
+
+/// fork: the turn that is under way in the conversation with that key to its tools. A schedule's run has none to tell of.
+#[cfg(feature = "discord")]
+fn turn_facts(pool: Arc<std::sync::OnceLock<Arc<acp::SessionPool>>>) -> openab_mcp::mcp::tools::Facts {
+    Arc::new(move |key| {
+        let pool = pool.get().cloned();
+        Box::pin(async move {
+            let conversation = pool?.conversation_with(&key).await?;
+            openab_core::companion::facts(conversation.strip_prefix("discord:")?)
+        })
+    })
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -563,27 +593,36 @@ async fn main() -> anyhow::Result<()> {
         }),
     );
     #[cfg(feature = "discord")]
+    let pool_for_facts = Arc::new(std::sync::OnceLock::new());
+    #[cfg(feature = "discord")]
     let pool_inner = if let Some(server) = cfg
         .conversation_tools
         .as_ref()
         .filter(|_| !cli.text_only && cfg.discord.is_some())
     {
         let keys = openab_mcp::mcp::sources::SessionTokens::new();
+        if let Some(folder) = &server.folder {
+            openab_core::companion::start(folder)?;
+        }
         let start = openab_mcp::mcp::tools::serve(
             &server.name,
             &server.command,
             &server.args,
             &server.inherit_env,
             keys.clone(),
+            turn_facts(pool_for_facts.clone()),
         );
-        match tokio::time::timeout(std::time::Duration::from_secs(5), start).await {
-            Ok(Ok(url)) => pool_inner.with_tools(Some(acp::Tools {
-                name: server.name.clone(),
-                url,
-                keys: Arc::new(Registrar(keys)),
-            })),
-            _ => {
-                tracing::warn!("Conversation tools unavailable, continuing without them");
+        match start.await {
+            Ok((url, child)) => {
+                openab_core::companion::has_program(Arc::new(Program(child)));
+                pool_inner.with_tools(Some(acp::Tools {
+                    name: server.name.clone(),
+                    url,
+                    keys: Arc::new(Registrar(keys)),
+                }))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Conversation tools unavailable, continuing without them");
                 pool_inner
             }
         }
@@ -591,6 +630,8 @@ async fn main() -> anyhow::Result<()> {
         pool_inner
     };
     let pool = Arc::new(pool_inner);
+    #[cfg(feature = "discord")]
+    let _ = pool_for_facts.set(pool.clone());
     let ttl_secs = cfg.pool.session_ttl_hours * 3600;
 
     // Resolve STT config (auto-detect GROQ_API_KEY from env)
@@ -1512,6 +1553,7 @@ async fn main() -> anyhow::Result<()> {
         let missed = discord_cfg.missed.clone();
         let is_looking = missed.is_some().then(openab_core::missed::Missed::default);
         let taken = Arc::new(missed.map_or_else(Default::default, openab_core::taken::Taken::kept_in));
+        let lines = openab_core::in_line::Lines::default();
         let handler = discord::Handler {
             text_only: cli.text_only,
             router,
@@ -1543,7 +1585,7 @@ async fn main() -> anyhow::Result<()> {
             owner_bots: discord_cfg.owner_bots.then(|| {
                 openab_core::owner_bots::OwnerBots::new(owners, others, chinese, taken.clone())
             }),
-            lines: Default::default(),
+            lines: lines.clone(),
             taken,
             missed: is_looking,
             talkers: discord_cfg.talkers.then(Default::default),
@@ -1554,7 +1596,7 @@ async fn main() -> anyhow::Result<()> {
             )),
             allow_dm: discord_cfg.allow_dm,
             reply_context: discord_cfg.reply_context,
-            dispatcher: discord_dispatcher,
+            dispatcher: discord_dispatcher.clone(),
             ambient: ambient_dispatcher,
             reminder_store: reminder_store.clone(),
             scheduled_ids: tokio::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1573,6 +1615,17 @@ async fn main() -> anyhow::Result<()> {
         let wakes = wakes.map(|setup| openab_core::wakes::Wakes::new(setup, pool.clone(), &client));
         if let Some(wakes) = wakes.clone() {
             tokio::spawn(wakes.watch());
+        }
+
+        if openab_core::companion::is_on() {
+            tokio::spawn(openab_core::companion::watch(openab_core::companion::Reach {
+                lines,
+                dispatcher: discord_dispatcher,
+                pool: pool.clone(),
+                adapter: Arc::new(discord::DiscordAdapter::for_companion(client.http.clone())),
+                cache: client.cache.clone(),
+                shards: client.shard_manager.clone(),
+            }));
         }
 
         let shard_manager = client.shard_manager.clone();

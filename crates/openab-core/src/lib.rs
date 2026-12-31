@@ -6,6 +6,7 @@ pub mod acp_mcp;
 pub mod redact;
 pub mod bot_turns;
 pub mod busy;
+pub mod companion; // fork
 pub mod config;
 pub mod cron;
 pub mod directives;

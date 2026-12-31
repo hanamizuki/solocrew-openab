@@ -76,6 +76,8 @@ pub struct BufferedMessage {
     /// fork: the agent was cut off in the middle of this. It goes on in the same conversation, and where that is gone this
     /// is said instead.
     pub stopped: Option<&'static str>,
+    /// fork: it isn't a message, but what the program beside OpenAB wants the agent to have.
+    pub given: Option<crate::companion::Given>,
 }
 
 impl BufferedMessage {
@@ -107,6 +109,7 @@ impl BufferedMessage {
             work: None,
             once: Vec::new(),
             stopped: None,
+            given: None,
         }
     }
 }
@@ -806,6 +809,11 @@ async fn consumer_loop(
             },
         };
 
+        // fork
+        if crate::companion::is_called_off(&thread_channel.channel_id, first.arrived_at) {
+            continue;
+        }
+
         // A task owns one turn. Await it before reading this lane again.
         // Its stripped body must never run through session-init parsing.
         if first.task_options.is_some() {
@@ -1054,6 +1062,7 @@ async fn dispatch_batch(
                 .send_message(&dispatch_channel, &format!("{to}⚠️ {user_msg}"))
                 .await;
             error!("pool error in dispatch_batch: {e}");
+            batch.iter_mut().filter_map(|msg| msg.given.take()).for_each(|given| given.failed(&e.to_string()));
             batch.into_iter().flat_map(|msg| msg.once).for_each(crate::taken::Once::free);
             return;
         }
@@ -1063,6 +1072,7 @@ async fn dispatch_batch(
     if batch.iter().any(|msg| msg.stopped.is_some()) && (created_now || target.is_reset(&session_key).await) {
         let (gone, rest): (Vec<_>, Vec<_>) = batch.into_iter().partition(|msg| msg.stopped.is_some());
         batch = rest;
+        gone.iter().for_each(|msg| crate::companion::cut_off(&dispatch_channel.channel_id, &msg.trigger_msg.message_id));
         // Another bot isn't waiting for it: its owner sees what became of that one.
         for msg in gone.iter().filter(|msg| msg.recipient.is_none()) {
             let notice = posting_for(adapter, std::slice::from_ref(msg));
@@ -1134,6 +1144,7 @@ async fn dispatch_batch(
     )
     .await;
     let goes_on = batch.iter().any(|msg| msg.stopped.is_some()); // fork
+    let turn = crate::companion::begins(&dispatch_channel.channel_id, dispatch_channel.parent_id.as_deref(), &mut batch); // fork
     for msg in &mut batch {
         let mut event_blocks = AdapterRouter::pack_arrival_event(
             &msg.sender_json,
@@ -1196,6 +1207,10 @@ async fn dispatch_batch(
             .await;
     }
 
+    // fork
+    if let Some(turn) = turn {
+        turn.over(&result);
+    }
     finish_turn(
         adapter.as_ref(),
         &dispatch_channel,

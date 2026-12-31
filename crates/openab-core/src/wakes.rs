@@ -15,6 +15,7 @@ use crate::acp::connection::AcpConnection;
 use crate::acp::pool::WAKE_KEY;
 use crate::acp::protocol::{has_failed, JsonRpcError, JsonRpcMessage};
 use crate::acp::{classify_notification, AcpEvent, ContentBlock, SessionPool};
+use crate::error_display::account_problem;
 use crate::adapter::{parse_output_directives, ChannelRef, ChatAdapter, NO_REPLY};
 use crate::discord::{works_in, DiscordAdapter};
 use crate::forum_guidelines;
@@ -98,6 +99,9 @@ struct Wake {
     text: String,
     /// Where it reports, by ID.
     channel: String,
+    /// The schedule's ID, which its reports in one thread go by where threads are another's to open.
+    #[serde(default)]
+    schedule_id: Option<String>,
     /// The time it is for, in seconds; none when the owner asked for it right now.
     due: Option<i64>,
     /// Whether it comes more than once a day, so that its threads need the time in their names.
@@ -221,10 +225,7 @@ impl Wakes {
 
     /// Asked of what keeps the connections: of one that is lost and begun anew no handler is told until it is there again.
     async fn is_connected(&self) -> bool {
-        let runners = self.shards.runners.lock().await;
-        runners
-            .values()
-            .any(|runner| runner.stage == ConnectionStage::Connected)
+        is_connected(&self.shards).await
     }
 
     async fn look(self: &Arc<Self>) -> io::Result<()> {
@@ -435,7 +436,10 @@ impl Wakes {
         let place = self
             .surely(REQUEST, TRIES, || self.place(&wake.channel))
             .await?;
-        let place = place.ok_or_else(|| anyhow!(Shut))?;
+        let mut place = place.ok_or_else(|| anyhow!(Shut))?;
+        let is_companions = crate::companion::has(&wake.channel);
+        // All of the report goes in a thread that is there.
+        place.is_board &= !is_companions;
         if wake.messages.is_empty() {
             wake.messages = self
                 .messages(wake, &convert_tables(&text, self.setup.tables))
@@ -446,9 +450,12 @@ impl Wakes {
             }
         }
         if wake.thread.is_none() {
-            let thread = self
-                .surely(REQUEST, TRIES, || self.open(&place, wake, tag))
-                .await?;
+            let thread = if is_companions {
+                let its = crate::companion::thread(&wake.channel, &wake.name, wake.schedule_id.as_deref()).await;
+                its.and_then(|id| id.parse().ok()).ok_or(NO_ANSWER)?
+            } else {
+                self.surely(REQUEST, TRIES, || self.open(&place, wake, tag)).await?
+            };
             wake.thread = Some(thread);
             wake.sent = usize::from(place.is_board);
             self.keep(id, wake)?;
@@ -718,6 +725,13 @@ impl Wakes {
     }
 }
 
+pub(crate) async fn is_connected(shards: &ShardManager) -> bool {
+    let runners = shards.runners.lock().await;
+    runners
+        .values()
+        .any(|runner| runner.stage == ConnectionStage::Connected)
+}
+
 /// The bot may not report where a schedule wants it to.
 #[derive(Debug)]
 struct Shut;
@@ -860,31 +874,6 @@ fn in_its_words(e: &JsonRpcError) -> String {
         Some(more) if e.message == "Internal error" => more.into(),
         Some(more) => format!("{}: {more}", e.message),
         None => e.message.clone(),
-    }
-}
-
-/// What keeps the agent's account from working, going by how the CLIs say it: Codex, Grok and Antigravity alike
-/// "Authentication required" while they are signed out.
-fn account_problem(why: &str) -> Option<&'static str> {
-    let why = why.to_lowercase();
-    let says = |words: &[&str]| words.iter().any(|word| why.contains(word));
-    if says(&[
-        "authentication required",
-        "unauthorized",
-        "sign in again",
-        "not logged in",
-    ]) {
-        Some("signed-out")
-    } else if says(&[
-        "usage limit",
-        "usage_limit",
-        "rate limited",
-        "resource_exhausted",
-        "quota reached",
-    ]) {
-        Some("limit")
-    } else {
-        None
     }
 }
 

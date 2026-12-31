@@ -69,6 +69,7 @@ pub async fn end() -> JoinSet<()> {
     if let Some(busy) = BUSY.get() {
         busy.end();
     }
+    crate::companion::end();
     rest
 }
 

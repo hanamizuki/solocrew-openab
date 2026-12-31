@@ -91,6 +91,31 @@ pub fn format_coded_error(code: i64, message: &str, data_message: Option<&str>) 
     out
 }
 
+/// fork: what keeps the agent's account from working, going by how the CLIs say it: Codex, Grok and Antigravity alike
+/// "Authentication required" while they are signed out.
+pub(crate) fn account_problem(why: &str) -> Option<&'static str> {
+    let why = why.to_lowercase();
+    let says = |words: &[&str]| words.iter().any(|word| why.contains(word));
+    if says(&[
+        "authentication required",
+        "unauthorized",
+        "sign in again",
+        "not logged in",
+    ]) {
+        Some("signed-out")
+    } else if says(&[
+        "usage limit",
+        "usage_limit",
+        "rate limited",
+        "resource_exhausted",
+        "quota reached",
+    ]) {
+        Some("limit")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

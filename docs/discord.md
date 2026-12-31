@@ -680,6 +680,36 @@ when a channel, thread or direct message starts or resumes. The broker replaces 
 The latter identifies one live registration and cannot authorize a request. Tools should
 use these fields for routing and ignore any source supplied in the arguments.
 
+The child is started again whenever it ends. Until then there are no tools, and a call fails.
+A call may take 150 seconds.
+
+#### The child beside OpenAB
+
+With `folder` set, that program can also have the agent do work nobody typed, and hears of every turn. OpenAB has no
+rules about that work. It needs `[discord]` with `message_processing_mode = "per-message"`, the default. The folder is
+OpenAB's and the child's alone: whoever can write there speaks to the agent.
+
+| File | By | What |
+|---|---|---|
+| `inbox/<digits>.json` | the child | `chat` and `text`; optionally `parent`, `asked_by` (user IDs), `stops`, `private`. The agent gets it as the bot's own message, never as a person's. With `stops`, what the agent is at in that chat and what waits there is called off first. Lower numbers go first, one at a time in each chat. One that was cut off is given again, three times in all |
+| `turns/<turn>.begins.json`, `.goes-on.json`, `.ends.json` | OpenAB | Every turn in a chat: what it is `from` (IDs of messages, or of the inbox), `by` whom (null when unknown), and in the end `ends` (`done`, `stopped`, `failed`), `why`, `problem` (`limit`, `signed-out`) and `answer`, the last message it posted. The child deletes what it has read |
+| `listens.json` | the child | `until` (milliseconds) and `chats`: where those who may talk to the bot needn't mention it until then. `channels`: where the bot never opens a thread itself |
+
+Write each file whole, under another name first. `companion.cases.json` in `crates/openab-core/src` has examples.
+
+Over its pipe the child is asked the following, and answers `{"answer": …}`. Without an answer in ten seconds, OpenAB
+goes on as if it had none of this.
+
+| Request | Answer |
+|---|---|
+| `openab/takes` `{chat, message}` | `false` for a message with a mention in one of `channels` that the child sees to itself |
+| `openab/may_post` (the turn) | `false` when what the agent came to isn't wanted any more: nothing is posted |
+| `openab/thread` `{channel, name, schedule}` | The ID of the thread for a schedule's report in one of `channels`. Within a minute; without one, the report is tried again later |
+
+It is told `openab/run` `{run, is_connected}` when it starts and whenever the bot's connection changes, and
+`openab/event` `{t, d}` for new messages (IDs only), deleted ones, reactions, changed threads, and every event Serenity
+doesn't know. A tool call has the turn it is made in as `openab/turn` in its `_meta`; a schedule's run has none.
+
 **Migration.** The former built-in link reader moves to the host's tool program.
 Without configuration, in text-only mode, or when the child cannot start, conversations
 continue without these tools. A failed call is never automatically retried.

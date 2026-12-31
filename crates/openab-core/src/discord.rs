@@ -164,9 +164,12 @@ pub async fn build_client<H: EventHandler + 'static>(
         }
         None => None,
     };
-    let client = ClientBuilder::new_with_http(http, intents)
-        .event_handler(handler)
-        .await?;
+    let mut builder = ClientBuilder::new_with_http(http, intents).event_handler(handler);
+    // fork
+    if crate::companion::is_on() {
+        builder = builder.raw_event_handler(crate::companion::Raw);
+    }
+    let client = builder.await?;
     if let Some((server, gateway)) = expected {
         let ws_url = client.ws_url.lock().await.clone();
         // Compared as the URLs Serenity opens: `wss://host` and `wss://host/` are
@@ -336,6 +339,11 @@ impl DiscordAdapter {
         }
     }
 
+    /// fork: as the handler's own, on a SoloCrew server, for what no message is behind.
+    pub fn for_companion(http: Arc<Http>) -> Self {
+        Self { owner_bots: true, waits: http.proxy.is_some(), ..Self::new(http) }
+    }
+
     /// fork: the same for these users. More than the server takes go for nobody it can tell.
     pub(crate) fn posting_for(&self, users: Option<Vec<String>>) -> Self {
         let users = users.map(|users| {
@@ -477,6 +485,7 @@ impl ChatAdapter for DiscordAdapter {
         let msg = self
             .surely(channel, || self.http.send_message(ChannelId::new(ch_id), Vec::new(), &builder))
             .await?;
+        crate::companion::posted(Self::resolve_channel(channel), &msg.id.to_string()); // fork
         Ok(MessageRef {
             channel: channel.clone(),
             message_id: msg.id.to_string(),
@@ -503,10 +512,13 @@ impl ChatAdapter for DiscordAdapter {
             .surely(channel, || self.http.send_message(ChannelId::new(ch_id), Vec::new(), &builder))
             .await
         {
-            Ok(msg) => Ok(MessageRef {
-                channel: channel.clone(),
-                message_id: msg.id.to_string(),
-            }),
+            Ok(msg) => {
+                crate::companion::posted(Self::resolve_channel(channel), &msg.id.to_string()); // fork
+                Ok(MessageRef {
+                    channel: channel.clone(),
+                    message_id: msg.id.to_string(),
+                })
+            }
             Err(e) => {
                 // Fallback to plain send if reply fails (e.g. unknown message, cross-channel)
                 tracing::warn!(error = ?e, reply_to = reply_to_message_id, "reply_to failed, falling back to plain send");
@@ -557,6 +569,7 @@ impl ChatAdapter for DiscordAdapter {
             return Err(anyhow::Error::from(e).context(format!("{status}: {why}")));
         }
         let sent: serde_json::Value = answer.json().await?;
+        crate::companion::posted(&ch_id.to_string(), sent["id"].as_str().unwrap_or_default()); // fork
         Ok(MessageRef {
             channel: channel.clone(),
             message_id: sent["id"].as_str().unwrap_or_default().to_string(),
@@ -569,6 +582,7 @@ impl ChatAdapter for DiscordAdapter {
         self.http
             .delete_message(ChannelId::new(ch_id), MessageId::new(msg_id), None)
             .await?;
+        crate::companion::took_back(&ch_id.to_string(), &msg.message_id); // fork
         Ok(())
     }
 
@@ -580,6 +594,7 @@ impl ChatAdapter for DiscordAdapter {
             self.http.edit_message(ChannelId::new(ch_id), MessageId::new(msg_id), &edit, Vec::new())
         })
         .await?;
+        crate::companion::posted(&ch_id.to_string(), &msg.message_id); // fork
         Ok(())
     }
 
@@ -1316,7 +1331,9 @@ impl EventHandler for Handler {
 
         // fork: with `owner_bots`, what a person says to another bot there is that one's to answer. One that speaks of another
         // further on may still be for this one: it comes with a note (`also_mentions`, below).
-        let unmentioned = in_home && !is_mentioned && self.owner_bots.is_some() && !msg.author.bot;
+        let chat = msg.channel_id.to_string();
+        let is_heard = !is_mentioned && !msg.author.bot && msg.guild_id.is_some() && crate::companion::listens(&chat);
+        let unmentioned = (in_home && !is_mentioned && self.owner_bots.is_some() && !msg.author.bot) || is_heard;
         if unmentioned && crate::owner_bots::is_for_another(&msg, bot_id) {
             tracing::debug!(channel_id = %msg.channel_id, "home channel message said to another bot, ignoring");
             return;
@@ -1628,8 +1645,10 @@ impl EventHandler for Handler {
         // usual rules (see `home_or_listed`). `structural_parent_id` is set only
         // for threads and forum posts; the membership lookup only runs when
         // `listed_thread_route` needs it.
+        // fork: where the program beside OpenAB has the bot listen, it is as in a home channel.
+        let heard = is_heard.then(|| home_route(true, msg.kind, false, false, user_allowed, in_thread, HomeReply::Channel)).flatten();
         let decided = home_or_listed(
-            home,
+            heard.or(home),
             listed_thread_route(
                 msg.kind,
                 msg.author.bot,
@@ -1706,6 +1725,12 @@ impl EventHandler for Handler {
         }
 
         let route = decided.unwrap_or_else(|| default_route(user_allowed, in_thread, is_dm));
+        // fork: threads there are that program's to open, and what the server says of them is for it to see to.
+        let is_companions = crate::companion::has(&channel.to_string());
+        let route = if is_companions && route == Route::NewThread { Route::InPlace } else { route };
+        if is_companions && route == Route::InPlace && is_mentioned && !crate::companion::takes(&chat, &msg.id.to_string()).await {
+            return;
+        }
         match route {
             Route::Ignore => {
                 tracing::debug!(user_id = %msg.author.id, kind = ?msg.kind, "home channel, member thread or new thread message not addressed to the bot, ignoring");
@@ -3142,6 +3167,7 @@ impl Handler {
             match found {
                 Ok(Some(msg)) if is_over(&msg) => {}
                 Ok(Some(msg)) if on.is_again => {
+                    crate::companion::cut_off(&place.to_string(), &on.message);
                     // Another bot isn't waiting for it: its owner sees what became of that one.
                     if !msg.author.bot {
                         let adapter = self
