@@ -70,8 +70,9 @@ pub struct BufferedMessage {
     pub opened_as: Option<String>,
     /// fork: says that the bot is at work on it until this is dropped. `submit` puts one here where there is none.
     pub work: Option<crate::busy::Work>,
-    /// fork: keeps it from being taken on again, which it may be only once this is freed: it couldn't be answered.
-    pub once: Option<crate::taken::Once>,
+    /// fork: keeps it, and those it stands for, from being taken on again, which they may be only once this is freed: it
+    /// couldn't be answered.
+    pub once: Vec<crate::taken::Once>,
     /// fork: the agent was cut off in the middle of this. It goes on in the same conversation, and where that is gone this
     /// is said instead.
     pub stopped: Option<&'static str>,
@@ -104,7 +105,7 @@ impl BufferedMessage {
             asked_by: None,
             opened_as: None,
             work: None,
-            once: None,
+            once: Vec::new(),
             stopped: None,
         }
     }
@@ -509,9 +510,7 @@ impl Dispatcher {
             Some(work) => work.goes_on_in(&thread_channel.channel_id),
             None => msg.work = crate::busy::begin(Some((&thread_channel.channel_id, &msg.trigger_msg.message_id))),
         }
-        if let Some(once) = &mut msg.once {
-            once.is_on_its_way();
-        }
+        msg.once.iter_mut().for_each(crate::taken::Once::is_on_its_way);
         let cap = self.max_buffered_messages;
         let target = Arc::clone(&self.target);
         let max_tokens = self.max_batch_tokens;
@@ -614,7 +613,7 @@ impl Dispatcher {
                     Self::try_evict_locked(&mut map, &thread_key, retry_gen);
                 }
                 let mut failed_msg = e2.0;
-                failed_msg.once.take().into_iter().for_each(crate::taken::Once::free);
+                failed_msg.once.drain(..).for_each(crate::taken::Once::free);
                 let _ = adapter
                     .add_reaction(
                         &failed_msg.trigger_msg,
@@ -874,8 +873,11 @@ async fn finish_turn(
     result: &Result<bool>,
 ) {
     // fork: one the agent couldn't answer may be sent again. Whatever else becomes of it, the agent may have done it.
-    if !result.as_ref().map_or_else(|e| e.is::<crate::adapter::Undelivered>(), |is_answered| *is_answered) {
-        for once in batch.iter_mut().filter_map(|msg| msg.once.take()) {
+    let is_done = result.as_ref().map_or_else(|e| e.is::<crate::adapter::Undelivered>(), |is_answered| *is_answered);
+    for once in batch.iter_mut().flat_map(|msg| msg.once.drain(..)) {
+        if is_done {
+            once.done();
+        } else {
             once.free();
         }
     }
@@ -999,7 +1001,7 @@ async fn dispatch_batch(
                 .send_message(&dispatch_channel, &format!("{to}⚠️ {user_msg}"))
                 .await;
             error!("pool error in dispatch_batch: {e}");
-            batch.into_iter().filter_map(|msg| msg.once).for_each(crate::taken::Once::free);
+            batch.into_iter().flat_map(|msg| msg.once).for_each(crate::taken::Once::free);
             return;
         }
     };
@@ -1019,7 +1021,7 @@ async fn dispatch_batch(
             )
             .await;
         }
-        gone.into_iter().filter_map(|msg| msg.once).for_each(crate::taken::Once::free);
+        gone.into_iter().flat_map(|msg| msg.once).for_each(crate::taken::Once::free);
         if batch.is_empty() {
             target.discard_session(&session_key).await;
             return;
@@ -2061,7 +2063,7 @@ mod tests {
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             let mut once = taken.take(message).unwrap();
             once.is_on_its_way();
-            tx.send(BufferedMessage { once: Some(once), ..make_msg("hi", 1) }).await.unwrap();
+            tx.send(BufferedMessage { once: vec![once], ..make_msg("hi", 1) }).await.unwrap();
             drop(tx);
             let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("mock"));
             consumer_loop("mock:T".into(), make_channel("T"), rx, mock, adapter, 1, 100, Duration::from_secs(60)).await;
@@ -2077,7 +2079,7 @@ mod tests {
         let dispatcher = Dispatcher::with_idle_timeout(mock.clone(), 10, 100, BatchGrouping::Thread, Duration::from_secs(60));
         let taken = Arc::new(crate::taken::Taken::default());
         for message in [1, 2] {
-            let msg = BufferedMessage { once: taken.take(message), ..make_msg("hi", 1) };
+            let msg = BufferedMessage { once: taken.take(message).into_iter().collect(), ..make_msg("hi", 1) };
             dispatcher.submit("mock:T".into(), make_channel("T"), Arc::new(MockChatAdapter("mock")), msg).await.unwrap();
         }
         dispatcher.cancel_buffered_thread("mock", "T");

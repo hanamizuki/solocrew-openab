@@ -448,15 +448,10 @@ pub(crate) async fn handle_config_command(
     answer_config_command(trimmed, router, thread_key, None).await
 }
 
-/// fork: the same in Chinese (`[discord] locale`), where `chinese` is the bot's own name.
-pub(crate) async fn answer_config_command(
-    trimmed: &str,
-    router: &AdapterRouter,
-    thread_key: &str,
-    chinese: Option<&str>,
-) -> Option<String> {
+/// fork: such a command's category, what that is called, its action and its argument; `None` for any other text.
+pub(crate) fn config_command(trimmed: &str) -> Option<(&'static str, &'static str, &str, &str)> {
     // Parse command: /model <action> <arg> or /models (alias)
-    let (category, label, action, arg) = if trimmed == "/models" {
+    Some(if trimmed == "/models" {
         ("model", "model", "list", "")
     } else if trimmed == "/agents" {
         ("agent", "agent", "list", "")
@@ -474,7 +469,17 @@ pub(crate) async fn answer_config_command(
         ("agent", "agent", "list", "")
     } else {
         return None;
-    };
+    })
+}
+
+/// fork: the same in Chinese (`[discord] locale`), where `chinese` is the bot's own name.
+pub(crate) async fn answer_config_command(
+    trimmed: &str,
+    router: &AdapterRouter,
+    thread_key: &str,
+    chinese: Option<&str>,
+) -> Option<String> {
+    let (category, label, action, arg) = config_command(trimmed)?;
 
     let say = |english: String, in_chinese: String| match chinese {
         Some(_) => in_chinese,
