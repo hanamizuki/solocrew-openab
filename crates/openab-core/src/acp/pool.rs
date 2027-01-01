@@ -1677,6 +1677,7 @@ mod tests {
             suspended: HashMap::new(),
             persisted: HashMap::new(),
             creating: HashMap::new(),
+            restarts: Default::default(),
             session_workdirs: HashMap::new(),
         }
     }

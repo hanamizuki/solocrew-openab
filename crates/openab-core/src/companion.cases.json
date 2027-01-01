@@ -33,6 +33,13 @@
 	},
 	"turns": [
 		{
+			"what": "what another bot asks for a person",
+			"from": {"message": "11", "asked_by": ["500"], "is_request": true},
+			"ended": {"ok": true, "answer": "12"},
+			"begins": {"chat": "301", "parent": "202", "from": ["11"], "by": ["500"], "is_request": true},
+			"ends": {"chat": "301", "parent": "202", "from": ["11"], "by": ["500"], "is_request": true, "ends": "done", "problem": null, "why": null, "answer": "12"}
+		},
+		{
 			"what": "a person's message, answered",
 			"from": {"message": "11", "asked_by": ["500"]},
 			"ended": {"ok": true, "answer": "12"},

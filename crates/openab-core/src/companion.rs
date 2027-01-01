@@ -360,7 +360,10 @@ impl Companion {
         };
         let by: Option<Vec<_>> = batch.iter().map(|msg| msg.asked_by.clone()).collect();
         let turn = self.number();
-        let facts = json!({"turn": turn, "chat": chat, "parent": parent, "from": from, "by": by.map(|by| by.concat())});
+        let mut facts = json!({"turn": turn, "chat": chat, "parent": parent, "from": from, "by": by.map(|by| by.concat())});
+        if given.is_none() && batch.iter().any(|msg| msg.is_request) {
+            facts["is_request"] = json!(true);
+        }
         self.write(&format!("turns/{turn}.begins.json"), &facts);
         let under = Under { facts, came, task: tokio::task::try_id(), answer: None, is_stopped: false, why: None, said: Instant::now() };
         self.state().going.insert(chat.into(), under);
@@ -870,6 +873,7 @@ mod tests {
                 companion.next().unwrap().remove(0)
             });
             let mut batch = message(case["from"]["message"].as_str().unwrap_or_default(), given, by);
+            batch[0].is_request = case["from"]["is_request"] == true;
             let turn = companion.begins("301", Some("202"), &mut batch);
             assert_eq!(said(&companion, "begins"), [case["begins"].clone()], "{}", case["what"]);
             let how = &case["ended"];
