@@ -3,7 +3,7 @@ use crate::acp::connection::{verify_config_option_applied, AcpConnection, Sessio
 use crate::acp::protocol::ConfigOption;
 use crate::config::AgentConfig;
 use anyhow::{anyhow, Result};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
@@ -105,6 +105,8 @@ struct PoolState {
     /// Serializes create/resume work per thread so rapid same-thread requests
     /// cannot race each other into duplicate `session/load` attempts.
     creating: HashMap<String, Arc<Mutex<()>>>,
+    /// fork: whose agent is started again before its next turn ([`SessionPool::restarts`]).
+    restarts: HashSet<String>,
     /// Per-thread `[[ws:...]]` workspace: thread_key → canonical workspace path.
     /// It belongs to the thread, not to one ACP session: it survives suspend/resume and hung or
     /// idle eviction (ADR control-directives §3.1), and outranks a new `[[ws:...]]` in
@@ -453,6 +455,7 @@ impl SessionPool {
                 persisted: suspended.clone(),
                 suspended,
                 creating: HashMap::new(),
+                restarts: HashSet::new(),
                 session_workdirs,
             }),
             config,
@@ -576,6 +579,30 @@ impl SessionPool {
         Ok(())
     }
 
+    /// fork: has the agent of that conversation started again before its next turn, which goes on with the same session: it
+    /// reads what tools it has only as it starts.
+    pub async fn restarts(&self, thread_id: &str) {
+        self.state.write().await.restarts.insert(thread_id.to_string());
+    }
+
+    /// Lets go of a connection. Its session is resumed by the next message, where it can be.
+    fn suspend(&self, state: &mut PoolState, key: String, session_id: Option<String>) {
+        state.active.remove(&key);
+        state.cancel_handles.remove(&key);
+        state.activity.remove(&key);
+        state.pgids.remove(&key);
+        state.tools_keys.remove(&key);
+        #[cfg(feature = "acp-mcp")]
+        revoke_facade_token_for_key(state, &key, self.session_registrar.as_ref());
+        if let Some(session_id) = session_id {
+            state.persisted.insert(key.clone(), session_id.clone());
+            state.suspended.insert(key, session_id);
+        } else {
+            // Not resumable, but the workspace stays with the thread.
+            state.persisted.remove(&key);
+        }
+    }
+
     pub async fn get_or_create(
         &self,
         thread_id: &str,
@@ -597,17 +624,18 @@ impl SessionPool {
         };
         let _create_guard = create_gate.lock().await;
 
-        let (existing, saved_session_id) = {
+        let (existing, saved_session_id, restarts) = {
             let state = self.state.read().await;
             (
                 state.active.get(thread_id).cloned(),
                 state.suspended.get(thread_id).cloned(),
+                state.restarts.contains(thread_id),
             )
         };
 
         let had_existing = existing.is_some();
         let mut saved_session_id = saved_session_id;
-        if let Some(conn) = existing.clone() {
+        if let Some(conn) = existing {
             // Never await the existing connection's mutex here: we hold the
             // per-thread creating gate, so blocking on a hung connection would
             // permanently jam ALL future messages for this thread_id (F1).
@@ -617,13 +645,20 @@ impl SessionPool {
                 return Ok(false);
             };
             self.check_task_fence(thread_id)?;
-            if conn.alive() {
+            // fork: one that can't be resumed stays, as all that was said would be lost.
+            let restarts = restarts && conn.supports_load_session && conn.acp_session_id.is_some();
+            if conn.alive() && !restarts {
                 return Ok(false);
             }
             if saved_session_id.is_none() {
                 saved_session_id = conn.acp_session_id.clone();
             }
+            if restarts {
+                self.suspend(&mut *self.state.write().await, thread_id.to_string(), conn.acp_session_id.clone());
+            }
         }
+        // Not once it has started: what changes meanwhile counts for the turn after this.
+        self.state.write().await.restarts.remove(thread_id);
 
         self.check_task_fence(thread_id)?;
 
@@ -856,20 +891,8 @@ impl SessionPool {
                 }
             }
             if let Some((key, _, sid)) = eviction_candidate {
-                state.active.remove(&key);
-                state.cancel_handles.remove(&key);
-                state.activity.remove(&key);
-                state.pgids.remove(&key);
-                state.tools_keys.remove(&key);
-                #[cfg(feature = "acp-mcp")]
-                revoke_facade_token_for_key(&mut state, &key, self.session_registrar.as_ref());
                 info!(evicted = %crate::redact::redact_session_ids(&key), "pool full, suspending oldest idle session");
-                if let Some(sid) = sid {
-                    state.persisted.insert(key.clone(), sid.clone());
-                    state.suspended.insert(key, sid);
-                } else {
-                    state.persisted.remove(&key);
-                }
+                self.suspend(&mut state, key, sid);
             } else if skipped_locked_candidates > 0 {
                 warn!(
                     max_sessions = self.max_sessions,
@@ -1349,19 +1372,7 @@ impl SessionPool {
         for (key, expected_conn, sid) in stale {
             if remove_if_same_handle(&mut state.active, &key, &expected_conn).is_some() {
                 info!(thread_id = %crate::redact::redact_session_ids(&key), "cleaning up idle session");
-                state.cancel_handles.remove(&key);
-                state.activity.remove(&key);
-                state.pgids.remove(&key);
-                state.tools_keys.remove(&key);
-                #[cfg(feature = "acp-mcp")]
-                revoke_facade_token_for_key(&mut state, &key, self.session_registrar.as_ref());
-                if let Some(sid) = sid {
-                    state.persisted.insert(key.clone(), sid.clone());
-                    state.suspended.insert(key, sid);
-                } else {
-                    // Not resumable, but the workspace stays with the thread.
-                    state.persisted.remove(&key);
-                }
+                self.suspend(&mut state, key, sid);
             }
         }
         for (key, expected_conn) in hung {
@@ -1945,6 +1956,7 @@ mod tests {
                 ("hung".to_string(), "session-hung".to_string()),
                 ("other".to_string(), "session-other".to_string()),
             ]),
+            restarts: Default::default(),
             creating: HashMap::from([("hung".to_string(), Arc::new(Mutex::new(())))]),
             session_workdirs: HashMap::from([("hung".to_string(), "/tmp/ws".to_string())]),
         };
@@ -2483,6 +2495,31 @@ done"#;
         let own = options_pool(dir.path(), &[("model", "Own")]);
         assert!(!own.get_or_create("t", None).await.unwrap());
         assert_eq!(asked(dir.path()), ["load s-1"]);
+    }
+
+    #[tokio::test]
+    async fn an_agent_is_started_again_before_the_next_turn_and_goes_on_with_its_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = options_pool(dir.path(), &[]);
+        assert!(pool.get_or_create("t", None).await.unwrap());
+        assert_eq!(asked(dir.path()), ["new"]);
+        pool.restarts("t").await;
+        // Not under a turn.
+        let conn = pool.state.read().await.active["t"].clone();
+        let turn = conn.lock().await;
+        assert!(!pool.get_or_create("t", None).await.unwrap());
+        drop(turn);
+        assert!(asked(dir.path()).is_empty());
+        assert!(!pool.get_or_create("t", None).await.unwrap());
+        assert_eq!(asked(dir.path()), ["load s-1"]);
+        // Once.
+        assert!(!pool.get_or_create("t", None).await.unwrap());
+        assert!(asked(dir.path()).is_empty());
+        // One that couldn't go on with it stays as it is.
+        pool.state.read().await.active["t"].lock().await.supports_load_session = false;
+        pool.restarts("t").await;
+        assert!(!pool.get_or_create("t", None).await.unwrap());
+        assert!(asked(dir.path()).is_empty());
     }
 
     #[tokio::test]

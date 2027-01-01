@@ -57,7 +57,7 @@ pub struct Asked {
     /// The channel that chat is a thread in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
-    /// Nothing where it only `stops`.
+    /// Nothing where it only `stops` or `restarts`.
     #[serde(default)]
     pub text: String,
     /// Whom it is for in the end, by ID. Without it nobody can tell.
@@ -66,6 +66,9 @@ pub struct Asked {
     /// What the agent is at in that chat, and what waits there, is called off first.
     #[serde(default)]
     pub stops: bool,
+    /// The agent is started again before that chat's next turn, and goes on with the same conversation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restarts: bool,
     /// Whether only some of the team read that chat.
     #[serde(default = "yes")]
     pub private: bool,
@@ -661,6 +664,9 @@ mod at_server {
             let has_stopped = !asked.stops || given.is_left || tokio::time::timeout(STOPPING, self.stop(&asked.chat, given.came)).await.is_ok();
             if !has_stopped {
                 return given.failed("The agent didn't stop in time");
+            }
+            if asked.restarts {
+                self.pool.restarts(&format!("discord:{}", asked.chat)).await;
             }
             if asked.text.trim().is_empty() {
                 return given.over("done", None);

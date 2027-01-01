@@ -15,6 +15,11 @@
 			"what": "only to stop",
 			"file": {"chat": "301", "stops": true},
 			"read": {"chat": "301", "text": "", "stops": true, "private": true, "times": 0}
+		},
+		{
+			"what": "only to have the agent read its tools again",
+			"file": {"chat": "201", "restarts": true},
+			"read": {"chat": "201", "text": "", "stops": false, "restarts": true, "private": true, "times": 0}
 		}
 	],
 	"listens": {
