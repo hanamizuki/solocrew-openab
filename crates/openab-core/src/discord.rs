@@ -969,6 +969,8 @@ pub struct Handler {
     pub taken: Arc<crate::taken::Taken>,
     /// fork: what was said while it had no connection, when it looks for that (`[discord] missed`).
     pub missed: Option<crate::missed::Missed>,
+    /// fork: the skills a message can call by name (`[discord] skills`).
+    pub skills: Option<crate::skills::Skills>,
     /// fork: whom the bot's owner lets talk to it, when it goes by the server's list (`[discord] talkers`).
     pub talkers: Option<crate::talkers::Talkers>,
     /// fork: whether it answers commands in Chinese (`[discord] locale`).
@@ -2145,6 +2147,8 @@ impl EventHandler for Handler {
         }
 
         let trigger_msg = discord_msg_ref(&msg);
+        // fork
+        let skill = self.skills.as_ref().and_then(|skills| skills.called(&msg, bot_id)).map(|(name, path)| crate::skills::block(&name, &path));
 
         // Per-thread streaming: check if another bot is present in this
         // thread, or co-mentioned on this turn in multibot-mentions mode
@@ -2234,6 +2238,7 @@ impl EventHandler for Handler {
             buf_msg.work = work;
             buf_msg.once = once;
             buf_msg.stopped = stopped;
+            buf_msg.skill = skill;
             // fork
             if let Some(in_line) = &in_line {
                 if !in_line.first().await {
@@ -5592,6 +5597,7 @@ done"#;
                 lines: Default::default(),
                 taken: Default::default(),
                 missed: None,
+                skills: None,
                 talkers: None,
                 chinese: false,
                 max_bot_turns: 1,

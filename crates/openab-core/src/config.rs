@@ -634,6 +634,10 @@ pub struct DiscordConfig {
     /// while it had no connection (`missed`). `allowed_users` names the owner. Default: none, and it doesn't look.
     #[serde(default)]
     pub missed: Option<std::path::PathBuf>,
+    /// fork: the file with the skills a person's message can call by how it begins, `/deploy`, and where each is, as a JSON
+    /// object (`skills`). Default: none, and such a message is words like any other.
+    #[serde(default)]
+    pub skills: Option<std::path::PathBuf>,
     /// fork: the language of what the bot says by itself, such as `zh-TW`; English for any but Chinese.
     #[serde(default)]
     pub locale: String,

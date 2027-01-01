@@ -1598,6 +1598,7 @@ async fn main() -> anyhow::Result<()> {
             lines: lines.clone(),
             taken,
             missed: is_looking,
+            skills: discord_cfg.skills.clone().map(openab_core::skills::Skills),
             talkers: discord_cfg.talkers.then(Default::default),
             chinese,
             max_bot_turns: discord_cfg.max_bot_turns,

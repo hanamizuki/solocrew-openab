@@ -57,6 +57,9 @@ fn id_at(ms: u64) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Is {
     Words,
+    /// It calls a skill, which it does by how it begins: it goes by itself. The app's plugin has no such case: there the
+    /// model runs the skill a message names, wherever in the turn.
+    Skill,
     /// They call off what was said before, and `/reset` is still to be carried out.
     Cancel,
     Reset,
@@ -131,10 +134,10 @@ pub fn plan(chats: &[Chat], now_ms: u64) -> Vec<Plan> {
         let mut by = None;
         for its in &said {
             match plan.turns.last_mut() {
-                Some(turn) if by == Some(its.by) && !its.is_bot && !chats[chat].is_apart => turn.push(its.id),
+                Some(turn) if by == Some(its.by) && !its.is_bot && its.is != Is::Skill && !chats[chat].is_apart => turn.push(its.id),
                 _ => plan.turns.push(vec![its.id]),
             }
-            by = Some(its.by);
+            by = (its.is != Is::Skill).then_some(its.by);
         }
         if plan != (Plan { chat, ..Plan::default() }) {
             plans.push(plan);
@@ -570,6 +573,7 @@ impl Handler {
             Some("/reset") if !is_apart => Is::Reset,
             Some("/cancel" | "/reset") => Is::Command,
             Some(text) if crate::gateway::config_command(text).is_some() => Is::Command,
+            _ if self.skills.as_ref().is_some_and(|skills| skills.called(&msg, me).is_some()) => Is::Skill,
             _ => Is::Words,
         };
         // What it had, or came by the connection, still calls off what was before it.
@@ -665,6 +669,15 @@ mod tests {
                 .collect();
             assert_eq!(gives, case.gives, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn one_that_calls_a_skill_goes_by_itself() {
+        let now = 1_800_000_000_000;
+        let said = |at: u64, is| Said { id: id_at(now - 60_000) + at, by: 5, is_bot: false, is_named: false, is };
+        let said = [Is::Words, Is::Words, Is::Skill, Is::Skill, Is::Words, Is::Words].into_iter().zip(0..).map(|(is, at)| said(at, is)).collect();
+        let turns = &plan(&[Chat { said, ..Chat::default() }], now)[0].turns;
+        assert_eq!(turns.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1, 1, 2]);
     }
 
     #[test]

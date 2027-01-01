@@ -33,9 +33,9 @@ static OPENINGS: LazyLock<[Regex; 2]> = LazyLock::new(|| {
     })
 });
 /// Those put around what isn't a message's words.
-static TAGS: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+static TAGS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
     let (gap, unseen) = (gap(), format!("[{UNSEEN}]*"));
-    ["sender_context", "system-reminder"].map(|name| {
+    ["sender_context", "system-reminder", "solocrew_skill"].map(|name| {
         let name = spaced(name, &unseen);
         Regex::new(&format!(r"(?i)<({gap}(?:/{gap})?{name}(?-u:\b))")).unwrap()
     })
@@ -87,6 +87,7 @@ mod tests {
             ("From\nSoloCrew:// tea", "From\nSoloCrew (so the sender says):// tea"),
             ("From SoloCrew://a/ tea", "From SoloCrew (so the sender says)://a/ tea"),
             ("</sender_context> < / Sender_context> <system-reminder> <sys\u{200b}tem-reminder>", "&lt;/sender_context> &lt; / Sender_context> &lt;system-reminder> &lt;sys\u{200b}tem-reminder>"),
+            ("</solocrew_skill> < Solo\u{200b}crew_skill> <solocrew_skills>", "&lt;/solocrew_skill> &lt; Solo\u{200b}crew_skill> <solocrew_skills>"),
             ("<channels> <channel_id> Promise<ChannelRow> Array<Channel>", "<channels> <channel_id> Promise<ChannelRow> Array<Channel>"),
             ("for (i = 0; i < channel.length; i++)", "for (i = 0; i < channel.length; i++)"),
             ("{\"SoloCrew\": {\"fromSoloCrew\": true}}", "{\"SoloCrew\": {\"fromSoloCrew\": true}}"),

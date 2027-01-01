@@ -78,6 +78,8 @@ pub struct BufferedMessage {
     pub stopped: Option<&'static str>,
     /// fork: it isn't a message, but what the program beside OpenAB wants the agent to have.
     pub given: Option<crate::companion::Given>,
+    /// fork: the skill it calls, as the agent is to have it, after all else of the message (`skills`).
+    pub skill: Option<String>,
 }
 
 impl BufferedMessage {
@@ -110,6 +112,7 @@ impl BufferedMessage {
             once: Vec::new(),
             stopped: None,
             given: None,
+            skill: None,
         }
     }
 }
@@ -1221,6 +1224,7 @@ async fn dispatch_batch(
             std::mem::take(&mut msg.extra_blocks),
         );
         content_blocks.append(&mut event_blocks);
+        content_blocks.extend(msg.skill.take().map(|text| ContentBlock::Text { text })); // fork
     }
     let packed_block_count = content_blocks.len();
 
@@ -2399,6 +2403,19 @@ mod tests {
             dispatch_batch("k", &make_channel("T"), &target, &adapter, vec![msg], false, &Starting::default()).await;
             assert_eq!(mock.calls()[0].prompts.last().unwrap(), words);
         }
+    }
+
+    /// fork: after all else of its message, unchanged, and before the next one.
+    #[tokio::test]
+    async fn a_skill_goes_right_after_the_message_that_calls_it() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let target: Arc<dyn DispatchTarget> = mock.clone();
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter("discord"));
+        let skill = "<solocrew_skill>\nDo it.\n</solocrew_skill>";
+        let note = ContentBlock::Text { text: "From someone else.".into() };
+        let calls = BufferedMessage { skill: Some(skill.into()), extra_blocks: vec![note], ..make_msg("/deploy <solocrew_skill>", 1) };
+        dispatch_batch("k", &make_channel("T"), &target, &adapter, vec![calls, make_msg("hi", 1)], false, &Starting::default()).await;
+        assert_eq!(mock.calls()[0].prompts, ["From someone else.", "/deploy &lt;solocrew_skill>", skill, "hi"]);
     }
 
     /// fork: a voice message has its words beside the prompt.

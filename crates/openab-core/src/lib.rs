@@ -47,6 +47,8 @@ pub mod missed;
 #[cfg(feature = "discord")]
 pub mod owner_bots;
 #[cfg(feature = "discord")]
+pub mod skills; // fork
+#[cfg(feature = "discord")]
 pub mod talkers;
 #[cfg(feature = "discord")]
 pub mod wakes;

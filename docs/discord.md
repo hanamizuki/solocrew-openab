@@ -663,10 +663,26 @@ missed = "/Users/you/.my-bot/openab-missed.json"    # default: none
 - **What:** what it would have answered, by the same settings, in the channels, open threads and direct messages it can read. The first start with it only notes where it is: nothing from before counts.
 - **How much:** of the last 24 hours, and of the last hour what another bot said without a mention; the last 20 messages of a chat and 50 in all. Where that isn't all, the bot says so in the chat.
 - **In which order:** the chat last written in first, and one after the other, so that they don't fill `[pool] max_sessions`. In a chat in the order they were sent, before what comes there meanwhile, which waits ten seconds at most, and then its turn (see [Order](#order)).
-- What one person said in a row goes to the agent as one message, a JSON object a line, but not where each message gets a thread of its own. It is told when that was, and to see first what was said and done since.
+- What one person said in a row goes to the agent as one message, a JSON object a line, but not where each message gets a thread of its own, nor a message that calls a [skill](#skills-by-name). It is told when that was, and to see first what was said and done since.
 - `/cancel` and `/reset` call off what was said before them, and `/reset` is carried out. Another command isn't, as it could undo what was done since: the bot says so.
 - None is answered twice, also when the server sends it itself, or OpenAB starts once more. What the agent was in the middle of it goes on with, as ever.
 - When the server can't be asked, OpenAB tries again four times within five minutes, and else at its next connection.
+
+### Skills by name
+
+Codex, Grok and Antigravity run a skill by name only where their own sign for it begins the prompt or stands in it, which a chat message, sent with who sent it, doesn't. With this a message that begins with a slash and a skill's name, after a mention of the bot if it has one, has the skill's text go with it:
+
+```toml
+[discord]
+skills = "/Users/you/.my-bot/openab-skills.json"    # default: none
+```
+
+The file is a JSON object of names and the files they stand for, `{"deploy": "/Users/you/.agents/skills/deploy/SKILL.md"}`. It is read for each such message, so it may change while the bot runs.
+
+- **Who:** anyone the bot answers, but no bot. What the agent is told of the sender, and of what to ask the owner first, holds all the same, and the skill's text is said to allow nothing.
+- **What:** the whole file, of up to 100 KB, in a block after the message, with where it is. What a skill sets for its CLI, as a model or the tools it may use, has no effect.
+- A name that isn't in the file is words like any other, and so is every name while the file can't be read. When the skill itself can't be read, the agent is told to say so.
+- The bot's own commands (`/model`, `/cancel`, `/reset`) go first: leave their names out of the file.
 
 ### Optional conversation tools
 
