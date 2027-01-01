@@ -251,10 +251,13 @@ A new session starts with only the message that triggered it, so a bot @mentione
 
 ```toml
 [discord]
-thread_history_messages = 20   # 0 (default) = off, at most 100
+thread_history_messages = 20          # 0 (default) = off, at most 100
+thread_history_message_chars = 1000   # the default: of each message
+thread_history_chars = 8000           # the default: of all of them
+thread_history_more = "Read them with your tool: channel {channel}, before message {before}."   # default: nothing
 ```
 
-OpenAB then reads up to that many messages posted before the triggering one and puts them, oldest first, in one text block in front of it, laid out like `/export-thread` (author, `[bot]` marker, author ID, timestamp, text, attachment links). Joins, renames, pins and other notices are left out. A forum post's opening message is included when it is within the limit. So is the channel message a thread was started from, but only when that channel is allowed too (`allow_all_channels`, or the parent channel in `allowed_channels`) or is an ambient channel. Of a message’s text the first 1,000 characters are told, and of all messages the newest that fit in 8,000 characters. Mentioning the bot on its own is then enough: the earlier messages are the turn's content.
+OpenAB then reads up to that many messages posted before the triggering one and puts them, oldest first, in one text block in front of it, laid out like `/export-thread` (author, `[bot]` marker, author ID, timestamp, text, attachment links). Joins, renames, pins and other notices are left out. A forum post's opening message is included when it is within the limit. So is the channel message a thread was started from, but only when that channel is allowed too (`allow_all_channels`, or the parent channel in `allowed_channels`) or is an ambient channel. Of a message’s text the first `thread_history_message_chars` characters are told, and of all messages the newest that fit in `thread_history_chars`. A note says how many older ones were left out (of the last 100 messages: `at least` when there may be more), followed by `thread_history_more`, with `{guild}` (`@me` in a DM), `{channel}` and `{before}` (the ID of the oldest message told) filled in. Mentioning the bot on its own is then enough: the earlier messages are the turn's content.
 
 - Only a new session gets the block, where the bot answers in the place it was written to: a thread or forum post, a home channel with `home_reply = "channel"`, or a DM. A place that already has a session (active or resumable) and a thread the bot creates for a message get none. After `/reset` the place has no session, so its next message gets the block again, after a [typed](#typed-commands) one with only what was said since (or since a `/clear`, which a SoloCrew bot takes while it runs on Claude Code).
 - If reading fails, the message is sent without the block and a warning is logged. Without the **Read Message History** permission Discord returns no messages, so there is no block.
@@ -381,24 +384,20 @@ Supported types (checked in order):
 | Audio | MIME `audio/*` | Transcribed text via STT (if enabled) |
 | Text files | Extension list (`.txt`, `.md`, `.json`, etc.) | File content inlined (up to 5 files, 1 MB total) |
 | Images | MIME `image/*` or image extensions | Base64-encoded image block |
-| Video | MIME `video/*` or extensions (`.mp4`, `.mov`, `.webm`, `.mkv`, `.m4v`, `.avi`) | Text block with filename, content type, size, and Discord CDN URL |
+| Anything else, or what the rows above don't take | PDF, ZIP, Word, video; audio without STT, images over 10 MB, text over 512 KB, a sixth text file | One line with the path of the file on disk (or a URL, with a [filestore](filestore.md)) |
 
-Unsupported attachment types are silently ignored.
+### Files on disk
 
-### Video attachments
-
-Video files are not downloaded or transcoded. The agent receives metadata and the
-Discord CDN URL so it can fetch or inspect the file using tools like `ffprobe`.
+What doesn't fit in the prompt is saved in `~/.openab/files/` and the agent gets one line:
 
 ```
-[Video attachment]
-filename: demo.mp4
-content_type: video/mp4
-size_bytes: 8421376
-url: https://cdn.discordapp.com/attachments/.../demo.mp4
+[File: demo.mp4] video/mp4, 8421376 bytes, saved at /home/agent/.openab/files/1234567890-demo.mp4
 ```
 
-No configuration is needed — video forwarding is always enabled.
+- Only messages the bot takes have their files saved, for the user OpenAB runs as alone (`0600`).
+- The name is the attachment's ID and the end of its own name, with anything but letters, digits, `.`, `_` and `-` replaced, so it can't leave the folder.
+- A file over 25 MB, or one that can't be downloaded, isn't saved: the line then says why and gives the URL.
+- OpenAB doesn't delete them.
 
 ---
 

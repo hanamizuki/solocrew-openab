@@ -20,7 +20,7 @@ User sends media (photo/voice/file)
 
 | Platform | Images | Audio/Voice | Text Files | Video | Binary Files |
 |----------|--------|-------------|------------|-------|--------------|
-| **Discord** | ✅ | ✅ (STT) | ✅ | metadata only | skipped |
+| **Discord** | ✅ | ✅ (STT) | ✅ | [on disk](discord.md#files-on-disk) | [on disk](discord.md#files-on-disk) |
 | **Telegram** | ✅ | ✅ (STT) | ✅ (whitelist) | skipped | skipped |
 | **LINE** | ✅ (LINE-hosted only) | ✅ (STT, 1:1 only, LINE-hosted only) | — | — | — |
 | **LINE WORKS** | ✅ | ✅ (STT) | ✅ (whitelist) | skipped | skipped |

@@ -197,10 +197,10 @@ after 24 hours (no configuration needed).
 | Text ≤ 512 KB | any | Inlined into prompt (unchanged) |
 | Text > 512 KB | ✅ yes | Uploaded → presigned URL returned |
 | PDF, ZIP, DOCX, binary (Discord/Slack only) | ✅ yes | Uploaded → presigned URL returned |
-| Video (`video/*` MIME or `.mp4/.mov/.m4v/.webm/.mkv/.avi`) | any | **Never uploaded** — agent receives a `[Video attachment]` metadata block (filename, type, size, platform URL) |
-| Text > 512 KB | ❌ no | Silently dropped (legacy behavior) |
-| PDF, ZIP, DOCX, binary | ❌ no | Silently dropped (legacy behavior) |
-| > max_file_size_mb (default 250 MB, max 500 MB) | ✅ yes | Dropped on Discord/Slack; degraded hint on gateway (see Error Handling) |
+| Video (`video/*` MIME or `.mp4/.mov/.m4v/.webm/.mkv/.avi`) | any | **Never uploaded** — Discord: saved on disk, see [Files on disk](discord.md#files-on-disk); Slack: a `[Video attachment]` metadata block (filename, type, size, platform URL) |
+| Text > 512 KB | ❌ no | Discord: saved on disk; elsewhere silently dropped (legacy behavior) |
+| PDF, ZIP, DOCX, binary | ❌ no | Discord: saved on disk; elsewhere silently dropped (legacy behavior) |
+| > max_file_size_mb (default 250 MB, max 500 MB) | ✅ yes | Discord: the agent is told; dropped on Slack; degraded hint on gateway (see Error Handling) |
 
 ## What the Agent Sees
 

@@ -597,10 +597,21 @@ pub struct DiscordConfig {
     pub allow_dm: bool,
     /// How many earlier messages a new session gets when the bot is pulled into a
     /// thread or forum post it has no session for: they go, oldest first and cut to
-    /// 32 KB, in front of the triggering message. Default: 0 (off); at most 100.
+    /// `thread_history_chars`, in front of the triggering message. Default: 0 (off); at most 100.
     /// Per-message mode only.
     #[serde(default)]
     pub thread_history_messages: u8,
+    /// The most characters told of one of them. Default: 1000.
+    #[serde(default = "default_thread_history_message_chars")]
+    pub thread_history_message_chars: usize,
+    /// The most characters told of all of them, the oldest left out first. Default: 8000.
+    #[serde(default = "default_thread_history_chars")]
+    pub thread_history_chars: usize,
+    /// Follows the note that says how many older messages were left out, such as how to read
+    /// them. `{guild}` (`@me` in a DM), `{channel}` and `{before}` (the ID of the oldest
+    /// message told) are filled in. Default: nothing.
+    #[serde(default)]
+    pub thread_history_more: Option<String>,
     /// Give the agent the post guidelines of the forum it answers in (the forum's
     /// topic): with the first message of each post's session, and again once they
     /// changed. Default: false.
@@ -1573,6 +1584,14 @@ pub struct ReactionTiming {
 }
 
 // --- defaults ---
+
+fn default_thread_history_message_chars() -> usize {
+    1000
+}
+
+fn default_thread_history_chars() -> usize {
+    8000
+}
 
 fn default_working_dir() -> String {
     std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())

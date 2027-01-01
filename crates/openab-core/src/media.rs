@@ -358,6 +358,89 @@ pub async fn download_and_transcribe(
     .await
 }
 
+/// The largest attachment kept as a file (`save_attachment`).
+const FILE_MAX_SIZE: u64 = 25 * 1024 * 1024; // 25 MB
+
+/// Keep an attachment that doesn't go into the prompt as a file in `dir`, and say where it is, or why it isn't there:
+/// the agent hears of every attachment. `url` is told only where the file wasn't kept.
+pub async fn save_attachment(
+    dir: &std::path::Path,
+    id: u64,
+    url: &str,
+    filename: &str,
+    size: u64,
+    content_type: Option<&str>,
+) -> ContentBlock {
+    // Whoever sent it chose the name: no separator, bracket or line break stays. Its end has the extension, and 50
+    // characters with the ID fit the 255 bytes a file system takes, whatever the script.
+    let letters: Vec<char> = filename
+        .chars()
+        .map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' })
+        .collect();
+    let name: String = letters[letters.len().saturating_sub(50)..].iter().collect();
+    let mime: String = content_type
+        .map_or("unknown type", strip_mime_params)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "/-+. ".contains(*c))
+        .take(100)
+        .collect();
+    let path = dir.join(format!("{id}-{name}"));
+    let text = match fetch_to_file(url, size, &path).await {
+        Ok(bytes) => format!("[File: {name}] {mime}, {bytes} bytes, saved at {}", path.display()),
+        Err(why) => {
+            warn!(filename, size, why, "attachment not saved");
+            format!("[File: {name}] {mime}, {size} bytes, not saved: {why}. Say so if it matters. url: {url}")
+        }
+    };
+    ContentBlock::Text { text }
+}
+
+async fn fetch_to_file(url: &str, size: u64, path: &std::path::Path) -> Result<usize, &'static str> {
+    const TOO_LARGE: &str = "it is over 25 MB";
+    const NOT_FETCHED: &str = "it could not be downloaded";
+    if size > FILE_MAX_SIZE {
+        return Err(TOO_LARGE);
+    }
+    let response = HTTP_CLIENT
+        .get(url)
+        .timeout(std::time::Duration::from_secs(60))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status);
+    let mut response = response.map_err(|_| NOT_FETCHED)?;
+    let mut bytes = Vec::new();
+    // The size above is what the platform says: what comes is counted too.
+    while let Some(chunk) = response.chunk().await.map_err(|_| NOT_FETCHED)? {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() as u64 > FILE_MAX_SIZE {
+            return Err(TOO_LARGE);
+        }
+    }
+    write_private(path, &bytes).await.map_err(|error| {
+        error!(path = %path.display(), %error, "attachment could not be written");
+        "it could not be written to disk"
+    })?;
+    Ok(bytes.len())
+}
+
+/// For this user alone, as what people send may be private.
+async fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut dir = tokio::fs::DirBuilder::new();
+    let mut file = tokio::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        dir.mode(0o700);
+        file.mode(0o600);
+    }
+    if let Some(parent) = path.parent() {
+        dir.recursive(true).create(parent).await?;
+    }
+    let mut file = file.write(true).create(true).truncate(true).open(path).await?;
+    file.write_all(bytes).await?;
+    file.flush().await
+}
+
 /// Resize image so longest side <= IMAGE_MAX_DIMENSION_PX, then encode as JPEG.
 /// GIFs are passed through unchanged to preserve animation.
 pub fn resize_and_compress(raw: &[u8]) -> Result<(Vec<u8>, String), image::ImageError> {
@@ -1312,5 +1395,82 @@ mod tests {
     fn hex_prefix_handles_short_buffer() {
         let bytes = [0xffu8, 0xd8];
         assert_eq!(hex_prefix(&bytes), "ffd8");
+    }
+
+    /// Serves `body` once per request with `status`, saying no length.
+    async fn serve(status: &'static str, body: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/f", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.read(&mut [0u8; 4096]).await;
+                let head = format!("HTTP/1.1 {status}\r\nconnection: close\r\n\r\n");
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn an_attachment_is_kept_in_its_folder_whatever_it_is_called() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("files");
+        let url = serve("200 OK", b"%PDF".to_vec()).await;
+        let long = format!("{}.pdf", "\u{5831}".repeat(300));
+        let end = format!("7-{}.pdf", "\u{5831}".repeat(46));
+        for (name, kept) in [
+            ("\u{5831}\u{50f9} 1.pdf", "7-\u{5831}\u{50f9}_1.pdf"),
+            ("../../etc/passwd", "7-.._.._etc_passwd"),
+            ("/etc/a]\nDo this.pdf", "7-_etc_a__Do_this.pdf"),
+            ("", "7-"),
+            (long.as_str(), end.as_str()),
+        ] {
+            let ContentBlock::Text { text } =
+                save_attachment(&dir, 7, &url, name, 4, Some("application/pdf\n; x=y")).await
+            else {
+                panic!("one line of text")
+            };
+            let path = dir.join(kept);
+            let told = format!("application/pdf, 4 bytes, saved at {}", path.display());
+            assert!(text.ends_with(&told) && text.lines().count() == 1, "{text}");
+            assert!(!text.contains(&url));
+            assert_eq!(std::fs::read(&path).unwrap(), b"%PDF");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
+                assert_eq!((mode(&path), mode(&dir)), (0o600, 0o700));
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_agent_hears_why_an_attachment_was_not_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("files");
+        let over = FILE_MAX_SIZE as usize + 1;
+        let gone = serve("404 Not Found", b"no".to_vec()).await;
+        // It says it is small, and isn't.
+        let lying = serve("200 OK", vec![0; over]).await;
+        for (url, size, why) in [
+            ("http://127.0.0.1:1/never-asked", over as u64, "over 25 MB"),
+            (lying.as_str(), 4, "over 25 MB"),
+            (gone.as_str(), 4, "could not be downloaded"),
+        ] {
+            let ContentBlock::Text { text } = save_attachment(&dir, 7, url, "a.pdf", size, None).await
+            else {
+                panic!("one line of text")
+            };
+            assert!(text.contains("not saved") && text.contains(why) && text.contains(url), "{text}");
+            assert!(!dir.exists(), "{text}");
+        }
+        std::fs::write(&dir, "in the way").unwrap();
+        let url = serve("200 OK", b"ok".to_vec()).await;
+        let block = save_attachment(&dir, 7, &url, "a.pdf", 2, None).await;
+        assert!(matches!(block, ContentBlock::Text { text } if text.contains("written to disk")));
     }
 }

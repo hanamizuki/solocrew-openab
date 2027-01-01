@@ -1571,6 +1571,9 @@ async fn main() -> anyhow::Result<()> {
             thread_membership: Default::default(),
             stt_config: cfg.stt.clone(),
             adapter: std::sync::OnceLock::new(),
+            files_dir: std::env::var("HOME")
+                .map_or_else(|_| std::env::temp_dir(), std::path::PathBuf::from)
+                .join(".openab/files"),
             #[cfg(feature = "filestore")]
             filestore: filestore.clone(),
             allow_bot_messages: discord_cfg.allow_bot_messages,
@@ -1583,6 +1586,11 @@ async fn main() -> anyhow::Result<()> {
             multibot_cache,
             session_ttl: std::time::Duration::from_secs(ttl_secs),
             thread_history_messages: discord_cfg.thread_history_messages,
+            thread_history: discord::EarlierLimits {
+                each: discord_cfg.thread_history_message_chars,
+                all: discord_cfg.thread_history_chars,
+                more: discord_cfg.thread_history_more.take(),
+            },
             forum_guidelines: discord_cfg.forum_guidelines.then(Default::default),
             owner_bots: discord_cfg.owner_bots.then(|| {
                 openab_core::owner_bots::OwnerBots::new(owners, others, chinese, taken.clone())
