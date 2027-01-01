@@ -72,8 +72,10 @@ pub(crate) enum Request {
     Unsupported,
 }
 
-pub(crate) async fn asked(http: &Http, msg: &Message) -> Option<Request> {
-    let path = format!("channels/{}/messages/{}/solocrew/asked?pauses=1", msg.channel_id, msg.id);
+/// `counts` where the message is about to be taken: the server counts it then, and may have the bots pause instead.
+pub(crate) async fn asked(http: &Http, msg: &Message, counts: bool) -> Option<Request> {
+    let query = if counts { "?pauses=1" } else { "" };
+    let path = format!("channels/{}/messages/{}/solocrew/asked{query}", msg.channel_id, msg.id);
     match ask::<Asked>(http, &path).await? {
         Ok(Asked { takes: true, asked_by, .. }) => Some(Request::Accepted(asked_by)),
         Ok(Asked { notice: Some(notice), .. }) => {
@@ -256,11 +258,12 @@ impl OwnerBots {
             let mut listening: Vec<UserId> = others.chain(place.in_home.then_some(me)).collect();
             listening.sort();
             let at = reached(&msg, &bots, me, &listening).iter().position(|id| *id == me)?;
-            let asked_by = match asked(http, &msg).await? {
+            let (turns, begun) = self.earlier(http, &msg, &bots, me, &listening, false).await?;
+            // Where the chat itself is paused nothing is taken, which isn't to use up what the team's others may take.
+            let asked_by = match asked(http, &msg, turns < TURNS).await? {
                 Request::Accepted(users) => users,
                 Request::Unsupported => None, // Keep accepting live messages on older servers.
             };
-            let (turns, begun) = self.earlier(http, &msg, &bots, me, &listening, false).await?;
             // Waiting its turn and reading take a while: it may have been taken back or changed since.
             let now = http.get_message(msg.channel_id, msg.id).await.ok()?;
             if now.content != msg.content || now.edited_timestamp != msg.edited_timestamp {
@@ -276,9 +279,10 @@ impl OwnerBots {
                     // The history last: a notice after the owner's word would pause them again.
                     let now = self.earlier(http, &msg, &bots, me, &listening, true).await;
                     if now.is_some_and(|(turns, _)| turns > TURNS && turns != TOLD) {
-                        let owners: String = self.owners.iter().map(|id| format!("<@{id}>\n")).collect();
+                        // Of several it can't tell whose this is, and a mention lets them into a private thread.
+                        let owner = self.owners.iter().next().filter(|_| self.owners.len() == 1).map_or(String::new(), |id| format!("<@{id}>\n"));
                         let words = if self.chinese { PAUSE_ZH } else { PAUSE_EN };
-                        let _ = msg.channel_id.say(http, format!("{owners}{words}")).await;
+                        let _ = msg.channel_id.say(http, format!("{owner}{words}")).await;
                         self.paused.lock().unwrap().insert(msg.channel_id);
                     }
                     self.telling.lock().unwrap().remove(&msg.channel_id);
@@ -437,7 +441,8 @@ pub fn draft(text: &str) -> String {
 
 /// With the owner's mention before it, or as it was before, without.
 fn is_pause(text: &str) -> bool {
-    text.ends_with(PAUSE_ZH) || text.ends_with(PAUSE_EN)
+    let words = text.strip_prefix("<@").and_then(|rest| rest.split_once(">\n")).filter(|(id, _)| id.parse::<u64>().is_ok());
+    [PAUSE_ZH, PAUSE_EN].contains(&words.map_or(text, |(_, words)| words))
 }
 
 /// Whether it is something said, not a notice such as that a thread was renamed, whose content is the new name.
@@ -652,6 +657,7 @@ mod tests {
     #[tokio::test]
     async fn the_owners_bots_get_through_and_no_other() {
         let to_me = format!("<@{ME}> a draft, please");
+        let quoted = format!("They said: {PAUSE_EN}");
         // (who, what, where) → heard
         let cases = [
             (LEAD, to_me.as_str(), ELSEWHERE, true),
@@ -663,6 +669,7 @@ mod tests {
             (905, "shorter", ELSEWHERE, false),
             (LEAD, PAUSE_EN, AT_HOME, false),
             (LEAD, "", AT_HOME, false),
+            (LEAD, quoted.as_str(), AT_HOME, true),
         ];
         join_all(cases.map(|(who, what, place, heard)| async move {
             let (taken, _) = takes(Some(listed()), vec![post(1, who, what)], place).await;

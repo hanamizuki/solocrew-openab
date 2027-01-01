@@ -4532,7 +4532,7 @@ impl ThreadHistory<'_> {
             if let Some(bots) = self.bot.owner_bots.as_ref().filter(|_| msg.author.bot) {
                 bots.includes(self.http, self.channel, author).await
                     && matches!(
-                        crate::owner_bots::asked(self.http, msg).await,
+                        crate::owner_bots::asked(self.http, msg, false).await,
                         Some(crate::owner_bots::Request::Accepted(_))
                     )
             } else {
@@ -5713,7 +5713,7 @@ done"#;
                     let n = sock.read(&mut buf).await.unwrap();
                     let request = String::from_utf8_lossy(&buf[..n]);
                     let path = request.split_whitespace().nth(1).unwrap();
-                    if path.ends_with("/messages/10/solocrew/asked?pauses=1") {
+                    if path.ends_with("/messages/10/solocrew/asked") {
                         sock.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await.unwrap();
                         continue;
                     }
@@ -5730,14 +5730,14 @@ done"#;
                             {"user":{"id":"1005"}, "owner":{"id":"1001"}, "profile":{}},
                             {"user":{"id":"1006"}, "owner":{"id":"1003"}, "profile":{}}
                         ]),
-                        p if p.ends_with("/messages/5/solocrew/asked?pauses=1") => {
+                        p if p.ends_with("/messages/5/solocrew/asked") => {
                             asks += 1;
                             json!({"takes": asks == 1, "asked_by": ["1001"]})
                         }
-                        p if p.ends_with("/messages/11/solocrew/asked?pauses=1") => {
+                        p if p.ends_with("/messages/11/solocrew/asked") => {
                             json!({"takes": true, "asked_by": null})
                         }
-                        p if p.ends_with("/messages/9/solocrew/asked?pauses=1") => {
+                        p if p.ends_with("/messages/9/solocrew/asked") => {
                             json!({"takes": false, "asked_by": ["1003"]})
                         }
                         "/api/v10/guilds/1/members/1002" => json!(null),
