@@ -1895,9 +1895,13 @@ impl EventHandler for Handler {
         const TEXT_TOTAL_CAP: u64 = 1024 * 1024; // 1 MB total for all text file attachments
         const TEXT_FILE_COUNT_CAP: u32 = 5;
 
+        let mut kept = Vec::new();
+        if !msg.attachments.is_empty() {
+            in_line.has_files();
+        }
+
         for attachment in &msg.attachments {
             let mime = attachment.content_type.as_deref().unwrap_or("");
-            let mut is_given = false;
             if media::is_audio_mime(mime) {
                 if self.stt_config.enabled {
                     let mime_clean = mime.split(';').next().unwrap_or(mime).trim();
@@ -1912,7 +1916,6 @@ impl EventHandler for Handler {
                     .await
                     {
                         Some(transcript) => {
-                            is_given = true;
                             debug!(filename = %attachment.filename, chars = transcript.len(), "voice transcript injected");
                             extra_blocks.insert(
                                 0,
@@ -1921,6 +1924,7 @@ impl EventHandler for Handler {
                                 },
                             );
                             echo_entries.push(crate::stt::EchoEntry::Success(transcript));
+                            continue;
                         }
                         None => {
                             warn!(filename = %attachment.filename, "STT failed for voice attachment");
@@ -1959,11 +1963,11 @@ impl EventHandler for Handler {
                     None
                 };
                 if let Some((block, actual_bytes)) = text_file_result {
-                    is_given = true;
                     text_file_bytes += actual_bytes;
                     text_file_count += 1;
                     debug!(filename = %attachment.filename, "adding text file attachment");
                     extra_blocks.push(block);
+                    continue;
                 }
             } else {
                 match media::download_and_encode_image(
@@ -1976,18 +1980,18 @@ impl EventHandler for Handler {
                 .await
                 {
                     Ok(block) => {
-                        is_given = true;
                         debug!(url = %attachment.url, filename = %attachment.filename, "adding image attachment");
                         extra_blocks.push(block);
                         extra_blocks.push(ContentBlock::Text {
                             text: format!(
                                 "[Image attachment]\nfilename: {}\ncontent_type: {}\nsize_bytes: {}\nurl: {} (expires ~24h)",
-                                attachment.filename,
+                                media::file_label(&attachment.filename),
                                 attachment.content_type.as_deref().unwrap_or("unknown"),
                                 attachment.size,
                                 attachment.url,
                             ),
                         });
+                        continue;
                     }
                     Err(media::MediaFetchError::NotAnImage) => {
                         // PDF, ZIP, binary, etc.: upload to filestore if available so the
@@ -2006,8 +2010,8 @@ impl EventHandler for Handler {
                             )
                             .await
                             {
-                                is_given = true;
                                 extra_blocks.push(block);
+                                continue;
                             }
                         }
                     }
@@ -2021,20 +2025,16 @@ impl EventHandler for Handler {
                     }
                 }
             }
-            if !is_given {
-                extra_blocks.push(
-                    media::save_attachment(
-                        &self.files_dir,
-                        attachment.id.get(),
-                        &attachment.url,
-                        &attachment.filename,
-                        u64::from(attachment.size),
-                        attachment.content_type.as_deref(),
-                    )
-                    .await,
-                );
-            }
+            kept.push(media::save_attachment(
+                &self.files_dir,
+                attachment.id.get(),
+                &attachment.url,
+                &attachment.filename,
+                u64::from(attachment.size),
+                attachment.content_type.as_deref(),
+            ));
         }
+        extra_blocks.extend(futures_util::future::join_all(kept).await);
 
         // fork: right before its words and what is attached: that it had them before.
         if stopped.is_some() {
@@ -4437,7 +4437,7 @@ fn format_export_message(msg: &Message) -> String {
         let mime = attachment.content_type.as_deref().unwrap_or("unknown");
         out.push_str(&format!(
             "[attachment] {} ({} bytes, {}): {}\n",
-            attachment.filename, attachment.size, mime, attachment.url
+            media::file_label(&attachment.filename), attachment.size, mime, attachment.url
         ));
     }
 

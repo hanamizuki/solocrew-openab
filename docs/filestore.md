@@ -357,12 +357,12 @@ mc ilm rule add myminio/oab-uploads \
 |---------|----------|
 | S3 upload fails | Agent receives degraded hint: "file could not be uploaded to temporary storage" |
 | S3 upload times out (>10 min) | Same as upload failure — degraded hint returned |
-| Download from platform fails | File is dropped (warn log), agent not notified |
-| Download times out (>10 min) | Same as download failure — file dropped |
-| File exceeds max_file_size_mb (Discord/Slack) | File is dropped (warn log), agent not notified |
+| Download from platform fails | Discord: agent is told. Slack: file is dropped (warn log) |
+| Download times out (>10 min) | Same as download failure |
+| File exceeds max_file_size_mb (Discord/Slack) | Discord: agent is told. Slack: file is dropped (warn log) |
 | File exceeds max_file_size_mb (gateway) | Agent receives degraded hint: "exceeds the configured upload limit and could not be stored" |
 | Presigned URL generation fails | Agent receives degraded hint |
-| Filestore not configured | Legacy behavior (>512KB files silently dropped) |
+| Filestore not configured | Discord: [saved on disk](discord.md#files-on-disk). Elsewhere: >512KB files silently dropped |
 
 When filestore is configured but upload fails, the agent always receives a
 hint indicating the file exists but content is unavailable. This ensures

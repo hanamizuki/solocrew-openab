@@ -58,7 +58,7 @@ echo_transcript = true                      # default: false (opt-in)
 
 | Field | Required | Default | Description |
 |---|---|---|---|
-| `enabled` | no | `false` | Enable/disable STT. When disabled, audio attachments are silently skipped. |
+| `enabled` | no | `false` | Enable/disable STT. When disabled, audio attachments are skipped; on Discord the agent gets them [as files](discord.md#files-on-disk). |
 | `api_key` | no* | — | API key for the STT provider. *Auto-detected from `GROQ_API_KEY` env var if not set. For local servers, use any non-empty string (e.g. `"not-needed"`). |
 | `model` | no | `whisper-large-v3-turbo` | Whisper model name. Varies by provider. |
 | `base_url` | no | `https://api.groq.com/openai/v1` | OpenAI-compatible API base URL. |
@@ -168,7 +168,7 @@ Omit the `[stt]` section entirely, or set:
 enabled = false
 ```
 
-When disabled, audio attachments are silently skipped with no impact on existing functionality.
+When disabled, audio attachments are skipped with no impact on existing functionality. On Discord the agent gets them [as files](discord.md#files-on-disk).
 
 ## Technical Notes
 

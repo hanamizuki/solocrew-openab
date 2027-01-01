@@ -14,6 +14,8 @@ use tokio::time::{timeout_at, Instant};
 
 /// How long one holds up the next at most, from when it is the first in line and the next could go: a bot's may still be written, a file may be slow.
 const ORDER: Duration = Duration::from_secs(10);
+/// As long where it has files, which what is said next is often about: a little more than `media::save_attachment` takes.
+const WITH_FILES: Duration = Duration::from_secs(70);
 
 /// A chat, and there which bot: each has a line of its own, as its messages take until it has finished them. People share one.
 type Key = (ChannelId, Option<UserId>);
@@ -30,6 +32,7 @@ struct Waits {
     /// It is for the agent, in that chat.
     is_for_agent: bool,
     is_called_off: bool,
+    has_files: bool,
     /// Since when the next one waits for it as the first.
     first_since: Option<Instant>,
     /// It held up the next one long enough, and comes after it now.
@@ -111,6 +114,13 @@ impl InLine {
         }
     }
 
+    /// What is attached to it is fetched first.
+    pub(crate) fn has_files(&self) {
+        if let Some(its) = self.lines.0.waiting.lock().unwrap().get_mut(&self.key).and_then(|line| line.get_mut(&self.id)) {
+            its.has_files = true;
+        }
+    }
+
     /// Waits for those said before it. `false` where it was called off by then.
     pub(crate) async fn first(&self) -> bool {
         // All may have waited for what was missed until now: those before it get their time from here on.
@@ -126,7 +136,7 @@ impl InLine {
                     return !its.is_called_off;
                 }
                 let Some((_, first)) = line.range_mut(..self.id).find(|(_, its)| !its.is_passed) else { return true };
-                let until = (*first.first_since.get_or_insert_with(Instant::now)).max(asked) + ORDER;
+                let until = (*first.first_since.get_or_insert_with(Instant::now)).max(asked) + if first.has_files { WITH_FILES } else { ORDER };
                 if Instant::now() >= until {
                     first.is_passed = true;
                     self.lines.0.moved.notify_waiters();
@@ -235,6 +245,26 @@ mod tests {
         assert_eq!(lines.place(&said(1, false)).first().now_or_never(), Some(true));
         lines.call_off(ChannelId::new(1), MessageId::new(4));
         assert_eq!(slow.first().now_or_never(), Some(false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_with_files_is_waited_for_until_they_are_there() {
+        for (takes, in_order) in [(60, true), (80, false)] {
+            let lines = Lines::default();
+            let (file, about_it) = (lines.place(&said(1, false)), lines.place(&said(2, false)));
+            file.has_files();
+            let fetched = async {
+                tokio::time::sleep(Duration::from_secs(takes)).await;
+                drop(file);
+                Instant::now()
+            };
+            let next = async {
+                assert!(about_it.first().await);
+                Instant::now()
+            };
+            let (fetched, next) = tokio::join!(fetched, next);
+            assert_eq!(next >= fetched, in_order, "{takes} s");
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -243,7 +243,7 @@ Each thread gets its own agent session. Sessions are cleaned up after `session_t
 
 ### Order
 
-With messages handled one by one (`message_processing_mode = "per-message"`, the default), what people say in one channel, thread or DM reaches the agent in the order they said it, also when several messages come at once or an earlier one has a file to fetch. Each waits ten seconds at most for the one before it. Another bot's messages go in order among themselves, and messages that each get a thread of their own don't wait for each other. When all of `[pool] max_sessions` are at work, a message in another thread or DM waits until one is done. `/reset` drops what was said before it and still waits, and so does `/cancel` while the agent has none of it.
+With messages handled one by one (`message_processing_mode = "per-message"`, the default), what people say in one channel, thread or DM reaches the agent in the order they said it, also when several messages come at once or an earlier one has a file to fetch. Each waits ten seconds at most for the one before it, or 70 where that one has files. Another bot's messages go in order among themselves, and messages that each get a thread of their own don't wait for each other. When all of `[pool] max_sessions` are at work, a message in another thread or DM waits until one is done. `/reset` drops what was said before it and still waits, and so does `/cancel` while the agent has none of it.
 
 ### Thread history for new sessions
 
@@ -257,7 +257,7 @@ thread_history_chars = 8000           # the default: of all of them
 thread_history_more = "Read them with your tool: channel {channel}, before message {before}."   # default: nothing
 ```
 
-OpenAB then reads up to that many messages posted before the triggering one and puts them, oldest first, in one text block in front of it, laid out like `/export-thread` (author, `[bot]` marker, author ID, timestamp, text, attachment links). Joins, renames, pins and other notices are left out. A forum post's opening message is included when it is within the limit. So is the channel message a thread was started from, but only when that channel is allowed too (`allow_all_channels`, or the parent channel in `allowed_channels`) or is an ambient channel. Of a message’s text the first `thread_history_message_chars` characters are told, and of all messages the newest that fit in `thread_history_chars`. A note says how many older ones were left out (of the last 100 messages: `at least` when there may be more), followed by `thread_history_more`, with `{guild}` (`@me` in a DM), `{channel}` and `{before}` (the ID of the oldest message told) filled in. Mentioning the bot on its own is then enough: the earlier messages are the turn's content.
+OpenAB then reads the last 100 messages posted before the triggering one and puts up to that many, oldest first, in one text block in front of it, laid out like `/export-thread` (author, `[bot]` marker, author ID, timestamp, text, attachment links). Joins, renames, pins and other notices are left out. A forum post's opening message is included when it is within the limit. So is the channel message a thread was started from, but only when that channel is allowed too (`allow_all_channels`, or the parent channel in `allowed_channels`) or is an ambient channel. Of a message’s text the first `thread_history_message_chars` characters are told, and of all messages the newest that fit in `thread_history_chars`. A note says how many older ones were left out (of the last 100 messages: `at least` when there may be more), followed by `thread_history_more`, with `{guild}` (`@me` in a DM), `{channel}` and `{before}` (the ID of the oldest message told, or of the triggering one when none fits) filled in. Mentioning the bot on its own is then enough: the earlier messages are the turn's content.
 
 - Only a new session gets the block, where the bot answers in the place it was written to: a thread or forum post, a home channel with `home_reply = "channel"`, or a DM. A place that already has a session (active or resumable) and a thread the bot creates for a message get none. After `/reset` the place has no session, so its next message gets the block again, after a [typed](#typed-commands) one with only what was said since (or since a `/clear`, which a SoloCrew bot takes while it runs on Claude Code).
 - If reading fails, the message is sent without the block and a warning is logged. Without the **Read Message History** permission Discord returns no messages, so there is no block.
@@ -396,7 +396,9 @@ What doesn't fit in the prompt is saved in `~/.openab/files/` and the agent gets
 
 - Only messages the bot takes have their files saved, for the user OpenAB runs as alone (`0600`).
 - The name is the attachment's ID and the end of its own name, with anything but letters, digits, `.`, `_` and `-` replaced, so it can't leave the folder.
-- A file over 25 MB, or one that can't be downloaded, isn't saved: the line then says why and gives the URL.
+- A file over 25 MB, or one that can't be downloaded within a minute, isn't saved: the line then says why and gives the URL. With a [filestore](filestore.md), PDF, ZIP and the like go there first, by its own limit.
+- What the same people say next in that chat waits for the files, 70 seconds at most.
+- [Ambient](ambient.md) messages still go without their attachments.
 - OpenAB doesn't delete them.
 
 ---

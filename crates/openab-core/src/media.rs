@@ -361,6 +361,17 @@ pub async fn download_and_transcribe(
 /// The largest attachment kept as a file (`save_attachment`).
 const FILE_MAX_SIZE: u64 = 25 * 1024 * 1024; // 25 MB
 
+/// A file's name as the agent may be told it, and as it may be on disk. Whoever sent it chose the name: no separator,
+/// bracket or line break stays. Its end has the extension, and 50 characters with an ID in front fit the 255 bytes a file
+/// system takes, whatever the script.
+pub fn file_label(filename: &str) -> String {
+    let letters: Vec<char> = filename
+        .chars()
+        .map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' })
+        .collect();
+    letters[letters.len().saturating_sub(50)..].iter().collect()
+}
+
 /// Keep an attachment that doesn't go into the prompt as a file in `dir`, and say where it is, or why it isn't there:
 /// the agent hears of every attachment. `url` is told only where the file wasn't kept.
 pub async fn save_attachment(
@@ -371,13 +382,7 @@ pub async fn save_attachment(
     size: u64,
     content_type: Option<&str>,
 ) -> ContentBlock {
-    // Whoever sent it chose the name: no separator, bracket or line break stays. Its end has the extension, and 50
-    // characters with the ID fit the 255 bytes a file system takes, whatever the script.
-    let letters: Vec<char> = filename
-        .chars()
-        .map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' })
-        .collect();
-    let name: String = letters[letters.len().saturating_sub(50)..].iter().collect();
+    let name = file_label(filename);
     let mime: String = content_type
         .map_or("unknown type", strip_mime_params)
         .chars()
