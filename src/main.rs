@@ -331,6 +331,12 @@ fn turn_facts(pool: Arc<std::sync::OnceLock<Arc<acp::SessionPool>>>) -> openab_m
     })
 }
 
+/// fork: `[discord] locale`.
+#[cfg(feature = "discord")]
+fn is_chinese(locale: &str) -> bool {
+    locale.to_ascii_lowercase().starts_with("zh")
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -907,7 +913,8 @@ async fn main() -> anyhow::Result<()> {
     let shared_discord_adapter: Option<Arc<dyn adapter::ChatAdapter>> =
         cfg.discord.as_ref().map(|dc| {
             let http = Arc::new(discord::build_http(dc));
-            Arc::new(discord::DiscordAdapter::new(http)) as Arc<dyn adapter::ChatAdapter>
+            let chinese = is_chinese(&dc.locale);
+            Arc::new(discord::DiscordAdapter::new(http).in_chinese(chinese)) as Arc<dyn adapter::ChatAdapter>
         });
     #[cfg(not(feature = "discord"))]
     let shared_discord_adapter: Option<Arc<dyn adapter::ChatAdapter>> = None;
@@ -1542,7 +1549,7 @@ async fn main() -> anyhow::Result<()> {
         };
 
         let (owners, others) = (allowed_users.clone(), trusted_bot_ids.clone());
-        let chinese = discord_cfg.locale.to_ascii_lowercase().starts_with("zh");
+        let chinese = is_chinese(&discord_cfg.locale);
         let wakes = discord_cfg.wakes.clone().map(|folder| openab_core::wakes::Setup {
             folder,
             owners: allowed_users.clone(),
@@ -1633,7 +1640,7 @@ async fn main() -> anyhow::Result<()> {
                 lines,
                 dispatcher: discord_dispatcher,
                 pool: pool.clone(),
-                adapter: Arc::new(discord::DiscordAdapter::for_companion(client.http.clone())),
+                adapter: Arc::new(discord::DiscordAdapter::for_companion(client.http.clone()).in_chinese(chinese)),
                 cache: client.cache.clone(),
                 shards: client.shard_manager.clone(),
             }));

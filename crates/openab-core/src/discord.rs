@@ -317,6 +317,8 @@ pub struct DiscordAdapter {
     is_patient: bool,
     /// fork: whom it posts for, where that is known.
     asked_by: Option<Vec<String>>,
+    /// fork: what it says by itself is in Chinese (`[discord] locale`).
+    chinese: bool,
 }
 
 /// fork: a message as Serenity builds it, with whom it is for, which the owner's other bots go by (`crate::owner_bots`).
@@ -336,12 +338,18 @@ impl DiscordAdapter {
             asked_by: None,
             waits: false,
             is_patient: false,
+            chinese: false,
         }
     }
 
     /// fork: as the handler's own, on a SoloCrew server, for what no message is behind.
     pub fn for_companion(http: Arc<Http>) -> Self {
         Self { owner_bots: true, waits: http.proxy.is_some(), ..Self::new(http) }
+    }
+
+    /// fork: the same, but that what it says by itself is in Chinese or not.
+    pub fn in_chinese(self, chinese: bool) -> Self {
+        Self { chinese, ..self }
     }
 
     /// fork: the same for these users. More than the server takes go for nobody it can tell.
@@ -411,6 +419,10 @@ impl ChatAdapter for DiscordAdapter {
 
     fn asked_by(&self, users: Option<Vec<String>>) -> Option<Arc<dyn ChatAdapter>> {
         Some(Arc::new(self.posting_for(users)))
+    }
+
+    fn in_its_language(&self, english: &'static str, chinese: &'static str) -> &'static str {
+        if self.chinese { chinese } else { english }
     }
 
     fn message_limit(&self) -> usize {
@@ -3103,7 +3115,7 @@ impl Handler {
 
     /// fork: by which it answers.
     fn adapter(&self, http: &Arc<Http>) -> DiscordAdapter {
-        DiscordAdapter { owner_bots: self.owner_bots.is_some(), waits: http.proxy.is_some(), ..DiscordAdapter::new(http.clone()) }
+        DiscordAdapter { chinese: self.chinese, owner_bots: self.owner_bots.is_some(), waits: http.proxy.is_some(), ..DiscordAdapter::new(http.clone()) }
     }
 
     /// fork: gives the agent once more, now that the bot is connected, what OpenAB was cut off from as it last ended.

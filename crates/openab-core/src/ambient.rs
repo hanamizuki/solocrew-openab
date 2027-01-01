@@ -230,6 +230,10 @@ impl ChatAdapter for AmbientCaptureAdapter {
         self.inner.delivery_limit(content).await
     }
 
+    fn in_its_language(&self, english: &'static str, chinese: &'static str) -> &'static str {
+        self.inner.in_its_language(english, chinese)
+    }
+
     fn use_streaming(&self, _other_bot_present: bool) -> bool {
         false // Force non-streaming so text is collected before send
     }

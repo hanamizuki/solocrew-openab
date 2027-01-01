@@ -480,6 +480,11 @@ pub trait ChatAdapter: Send + Sync + 'static {
         None
     }
 
+    /// fork: what the bot says by itself, in the language of its settings (`[discord] locale`).
+    fn in_its_language(&self, english: &'static str, _chinese: &'static str) -> &'static str {
+        english
+    }
+
     /// Maximum message length (chars) for this platform; the router splits longer
     /// replies into multiple messages at this bound. Platform-specific (e.g. 2000
     /// for Discord; Slack uses its Block Kit `markdown` block cap).
@@ -1009,6 +1014,7 @@ impl AdapterRouter {
                     // fork: until the turn is over. A `/cancel` that came before the prompt stopped nothing.
                     let asked = places.asked(&key);
                     if asked.is_stopped {
+                        conn.activity.call_off();
                         conn.session_cancel().await;
                     }
                     // This prompt cancelled the previous turn's tail (see
@@ -1105,6 +1111,7 @@ impl AdapterRouter {
                     let mut response_error: Option<String> = None;
                     let mut turn_result = TurnResult::default();
                     let mut has_failed = false; // fork
+                    let (mut has_begun, mut did_nothing) = (false, false); // fork
                     let prompt_start = tokio::time::Instant::now();
                     loop {
                         // A stream of notifications must not restart the task deadline.
@@ -1173,6 +1180,14 @@ impl AdapterRouter {
                             }
                             if let Some(ref result) = notification.result {
                                 turn_result = parse_turn_result(result);
+                                // fork: no CLI says in the same way that a hook of its user's stopped the turn, and Antigravity
+                                // not at all. What they have in common is that the turn ends before anything came of it.
+                                did_nothing = !has_begun
+                                    && turn_result.output_tokens.unwrap_or(0) == 0
+                                    && !conn.activity.is_called_off();
+                                if did_nothing {
+                                    warn!(%result, "the agent ended its turn before it did anything");
+                                }
                             }
                             *terminal = crate::acp::task::Completion::response(
                                 notification.error.is_some(),
@@ -1198,6 +1213,7 @@ impl AdapterRouter {
 
                         let between = messages.between(&text_buf, &notification); // fork
                         if let Some(event) = classify_notification(&notification) {
+                            has_begun |= !matches!(event, AcpEvent::ConfigUpdate { .. }); // fork
                             match event {
                                 AcpEvent::Text(t) => {
                                     // fork: a new message begins in a paragraph of its own, which an answer that starts here leaves out.
@@ -1457,13 +1473,18 @@ impl AdapterRouter {
                     let last = text_buf.trim().rsplit('\n').next().unwrap_or_default();
                     let gave_up = response_error.is_some() || has_failed || last.starts_with("⚠ ");
                     let why = gave_up.then(|| response_error.as_deref().unwrap_or(last.trim_start_matches("⚠ ")));
-                    crate::companion::ended(&thread_channel.channel_id, turn_result.stop_reason.as_deref(), why);
+                    // Grok calls a turn that a hook stopped cancelled, which nobody did.
+                    let stop_reason = turn_result.stop_reason.as_deref().filter(|_| !did_nothing);
+                    crate::companion::ended(&thread_channel.channel_id, stop_reason, why);
                     if adapter.reach(&thread_channel).await && gave_up {
                         if let Some(msg) = placeholder_slot.and_then(|slot| slot.lock().unwrap().take()) {
                             let _ = adapter.delete_message(&msg).await;
                         }
                         let why = response_error.unwrap_or_else(|| last.trim_start_matches("⚠ ").into());
                         return Err(GaveUp(why).into());
+                    }
+                    if did_nothing {
+                        response_error = Some(adapter.in_its_language(DID_NOTHING, DID_NOTHING_ZH).into()); // fork
                     }
                     // fork: what a bot said may need no answer: then nothing is posted, nor what it took to see that. A
                     // person always gets one, but where the agent was told that their message may be for another bot.
@@ -2166,6 +2187,10 @@ fn render_group(title: &str, state: ToolState, count: usize) -> String {
 
 /// Message to show the consumer when a silent failure is detected.
 pub(crate) const SILENT_FAILURE_MSG: &str = "⚠️ The agent did not produce a response. This usually indicates a backend configuration issue — not an intentional empty reply. Please try again later.";
+
+/// fork: what the chat is told of a turn that ended before the agent did anything. Why is in the log, which may name files.
+const DID_NOTHING: &str = "The agent's turn ended before it did anything. A rule on its computer (a hook) may have stopped it, or its model service failed. The log there may say why.";
+const DID_NOTHING_ZH: &str = "這一輪還沒開始做就結束了，可能是被那台電腦的規則（hook）擋下，或模型服務出了問題。原因可能在那台電腦的記錄裡。";
 
 /// Classify what to display when the composed body is empty.
 /// Returns the final content string for the consumer.

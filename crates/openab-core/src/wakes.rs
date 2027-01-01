@@ -843,6 +843,7 @@ impl Heard {
         }
         let reason = result.and_then(|result| result.get("stopReason")?.as_str());
         if let Some(reason) = reason.filter(|reason| *reason != "end_turn") {
+            warn!(?result, "the agent's turn ended early");
             return Err(anyhow!("The agent's turn ended with {reason}"));
         }
         // A turn may end with a tool. One without a tool or a word didn't get to its model, whatever its CLI says of it.

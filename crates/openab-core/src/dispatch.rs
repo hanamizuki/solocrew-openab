@@ -1364,6 +1364,8 @@ pub fn estimate_tokens(prompt: &str, extra_blocks: &[ContentBlock]) -> usize {
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
+    mod nothing_done;
+    #[cfg(unix)]
     mod task_transaction;
 
     use super::*;
@@ -2078,6 +2080,8 @@ mod tests {
 
     tokio::task_local! {
         static NOTICES: std::cell::RefCell<Vec<(String, String)>>;
+        /// Done as a turn has begun, right before its agent is given the message.
+        static AS_IT_BEGINS: Box<dyn Fn() + Send>;
     }
 
     #[async_trait]
@@ -2121,6 +2125,10 @@ mod tests {
         }
         fn use_streaming(&self, _other_bot_present: bool) -> bool {
             false
+        }
+        fn start_typing(&self, _channel: &ChannelRef) -> Option<crate::adapter::TypingGuard> {
+            let _ = AS_IT_BEGINS.try_with(|its| its());
+            None
         }
     }
 

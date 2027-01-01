@@ -1183,24 +1183,38 @@ impl SessionPool {
     /// Uses pre-stored cancel handles to avoid locking the connection (which is held during streaming).
     pub async fn cancel_session(&self, thread_id: &str) -> Result<()> {
         let was_pending = self.places.call_off(thread_id); // fork
-        let handle = self.state.read().await.cancel_handles.get(thread_id).cloned();
-        let (stdin, session_id) = match handle {
-            Some(handle) => handle,
-            None if was_pending => return Ok(()),
-            None => return Err(anyhow!("no session for thread {}", crate::redact::redact_session_ids(thread_id))),
+        if !self.say_cancel(thread_id, "cancel").await? && !was_pending {
+            return Err(anyhow!("no session for thread {}", crate::redact::redact_session_ids(thread_id)));
+        }
+        Ok(())
+    }
+
+    /// `session/cancel` through the lock-free stdin handle, which works even while `with_connection()` holds the
+    /// connection mutex. `op` names the caller in the log. Whether the thread has an agent to tell.
+    async fn say_cancel(&self, thread_id: &str, op: &'static str) -> Result<bool> {
+        let (stdin, session_id) = {
+            let state = self.state.read().await;
+            // fork: before the agent hears of it, as it may end the turn at once.
+            if let Some(activity) = state.activity.get(thread_id) {
+                activity.call_off();
+            }
+            let Some(handle) = state.cancel_handles.get(thread_id).cloned() else {
+                return Ok(false);
+            };
+            handle
         };
         let data = serde_json::to_string(&serde_json::json!({
             "jsonrpc": "2.0",
             "method": "session/cancel",
             "params": {"sessionId": session_id}
         }))?;
-        tracing::info!(session_id = %crate::redact::redact_session_ids(&session_id), "sending session/cancel");
+        tracing::info!(session_id = %crate::redact::redact_session_ids(&session_id), "{op}: sending session/cancel");
         use tokio::io::AsyncWriteExt;
         let mut w = stdin.lock().await;
         w.write_all(data.as_bytes()).await?;
         w.write_all(b"\n").await?;
         w.flush().await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Reset a session: cancel any in-flight operation, remove the active connection,
@@ -1234,25 +1248,8 @@ impl SessionPool {
         op: &'static str,
         purge: fn(&mut PoolState, &str),
     ) -> Result<bool> {
-        // Send session/cancel via the lock-free stdin handle first.
-        // This stops in-flight streaming even while with_connection() holds the
-        // connection mutex, so the old process finishes promptly.
-        if let Some((stdin, session_id)) = {
-            let state = self.state.read().await;
-            state.cancel_handles.get(thread_id).cloned()
-        } {
-            let data = serde_json::to_string(&serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "session/cancel",
-                "params": {"sessionId": session_id}
-            }))?;
-            tracing::info!(session_id = %crate::redact::redact_session_ids(&session_id), "{op}: sending session/cancel");
-            use tokio::io::AsyncWriteExt;
-            let mut w = stdin.lock().await;
-            let _ = w.write_all(data.as_bytes()).await;
-            let _ = w.write_all(b"\n").await;
-            let _ = w.flush().await;
-        }
+        // First, so that the old process finishes promptly. One that is gone can't be told, and needn't be.
+        let _ = self.say_cancel(thread_id, op).await;
 
         let mut state = self.state.write().await;
         // Read before `purge`: a thread with no connection can still hold a resumable session id

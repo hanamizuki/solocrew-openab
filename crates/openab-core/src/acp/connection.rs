@@ -116,6 +116,8 @@ pub struct SessionActivity {
     last_active_ms: AtomicU64,
     /// True while a prompt turn is in flight (mutex likely held).
     prompt_in_flight: AtomicBool,
+    /// fork: someone called the turn off (`/cancel`).
+    is_called_off: AtomicBool,
 }
 
 impl Default for SessionActivity {
@@ -129,6 +131,7 @@ impl SessionActivity {
         Self {
             last_active_ms: AtomicU64::new(Self::now_ms()),
             prompt_in_flight: AtomicBool::new(false),
+            is_called_off: AtomicBool::new(false),
         }
     }
 
@@ -149,6 +152,17 @@ impl SessionActivity {
 
     pub fn set_in_flight(&self, in_flight: bool) {
         self.prompt_in_flight.store(in_flight, Ordering::Release);
+        if in_flight {
+            self.is_called_off.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn call_off(&self) {
+        self.is_called_off.store(true, Ordering::Release);
+    }
+
+    pub fn is_called_off(&self) -> bool {
+        self.is_called_off.load(Ordering::Acquire)
     }
 
     /// Milliseconds since process boot of the last observed activity.
@@ -426,7 +440,8 @@ pub(crate) async fn run_reader_loop<R, W>(
 
         // fork: for whoever looks after this machine, and nobody in the chat.
         if let Some(said) = notice(&msg) {
-            warn!(notice = %said, "the agent says");
+            let session = msg.params.as_ref().and_then(|params| params.get("sessionId")?.as_str()).unwrap_or_default();
+            warn!(session_id = %crate::redact::redact_session_ids(session), notice = %said, "the agent says");
         }
 
         // fork: kept apart from the turn's subscriber, which is gone when a title comes after the answer.
@@ -1795,8 +1810,8 @@ mod workflow_meta_tests {
         conn
     }
 
-    #[cfg(unix)]
     /// fork: as codex-acp does: a warning is part of the answer for whoever doesn't say that it takes notices.
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_agents_warnings_are_no_part_of_its_answer() {
         let script = r#"while IFS= read -r l; do
@@ -1825,6 +1840,7 @@ done"#;
         assert_eq!(said, "Hello.");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn session_new_with_meta_sends_underscore_meta() {
         let script = mock_agent::script(&mock_agent::mode_reply("vibe"), true);
