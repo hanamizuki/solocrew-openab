@@ -1,5 +1,5 @@
 use crate::acp::protocol::{
-    parse_config_options, parse_usage_report, session_title, ConfigOption, JsonRpcErrorResponse, JsonRpcId,
+    notice, parse_config_options, parse_usage_report, session_title, ConfigOption, JsonRpcErrorResponse, JsonRpcId,
     JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, UsageReport,
 };
 use crate::workflow_tail::{relay_channel, RelayReceiver, RelaySender};
@@ -383,7 +383,7 @@ pub(crate) async fn run_reader_loop<R, W>(
                 continue;
             }
 
-            // OpenAB advertises `clientCapabilities: {}`, so any other
+            // OpenAB advertises only that it takes notices, so any other
             // agent-to-client request is a capability we never offered.
             // Surface it at warn level rather than only in the debug frame dump.
             warn!(
@@ -422,6 +422,11 @@ pub(crate) async fn run_reader_loop<R, W>(
             // to subscriber forwarding; the adapter recv loop filters by
             // request_id so it can't leak into the next prompt.
             trace!(request_id = id, "stale id-bearing message after abandon");
+        }
+
+        // fork: for whoever looks after this machine, and nobody in the chat.
+        if let Some(said) = notice(&msg) {
+            warn!(notice = %said, "the agent says");
         }
 
         // fork: kept apart from the turn's subscriber, which is gone when a title comes after the answer.
@@ -695,7 +700,8 @@ impl AcpConnection {
                 "initialize",
                 Some(json!({
                     "protocolVersion": 1,
-                    "clientCapabilities": {},
+                    // fork: an agent that isn't told so puts its own warnings into its answer, with paths of this machine.
+                    "clientCapabilities": {"session": {"notices": {}}},
                     "clientInfo": {"name": "openab", "version": "0.1.0"},
                 })),
             )
@@ -1790,6 +1796,35 @@ mod workflow_meta_tests {
     }
 
     #[cfg(unix)]
+    /// fork: as codex-acp does: a warning is part of the answer for whoever doesn't say that it takes notices.
+    #[tokio::test]
+    async fn an_agents_warnings_are_no_part_of_its_answer() {
+        let script = r#"while IFS= read -r l; do
+case "$l" in
+*'"method":"initialize"'*) case "$l" in *'"notices":{}'*) told=1;; esac; echo '{"jsonrpc":"2.0","id":1,"result":{}}';;
+*'"method":"session/new"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1"}}';;
+*'"method":"session/prompt"'*)
+  if [ -n "$told" ]; then u='{"sessionUpdate":"notice","severity":"warning","title":"cannot write /Users/amy/x"}'; else u='{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Warning: cannot write /Users/amy/x"}}'; fi
+  echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":'"$u"'}}'
+  echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello."}}}}'
+  echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}';;
+esac
+done"#;
+        let mut conn = spawn_mock(script.to_string()).await;
+        conn.session_new("/tmp").await.expect("session/new");
+        let (mut rx, _) = conn.session_prompt(vec![ContentBlock::Text { text: "hi".into() }]).await.expect("prompt");
+        let mut said = String::new();
+        while let Some(msg) = rx.recv().await {
+            if msg.id.is_some() {
+                break;
+            }
+            if let Some(crate::acp::protocol::AcpEvent::Text(text)) = crate::acp::protocol::classify_notification(&msg) {
+                said.push_str(&text);
+            }
+        }
+        assert_eq!(said, "Hello.");
+    }
+
     #[tokio::test]
     async fn session_new_with_meta_sends_underscore_meta() {
         let script = mock_agent::script(&mock_agent::mode_reply("vibe"), true);

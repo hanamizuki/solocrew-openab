@@ -454,6 +454,16 @@ pub fn classify_workflow_signal(
     }
 }
 
+/// fork: what an agent says of itself rather than in its answer, such as a warning (`notice`).
+pub(crate) fn notice(msg: &JsonRpcMessage) -> Option<String> {
+    let update = msg.params.as_ref()?.get("update")?;
+    if update.get("sessionUpdate")?.as_str()? != "notice" {
+        return None;
+    }
+    let of = |key: &str| update.get(key).and_then(Value::as_str);
+    Some([of("severity"), of("title"), of("description")].into_iter().flatten().collect::<Vec<_>>().join(": "))
+}
+
 /// fork: the title an agent gave a session (`session_info_update`), and the session's ID.
 pub(crate) fn session_title(msg: &JsonRpcMessage) -> Option<(String, String)> {
     if msg.id.is_some() || msg.method.as_deref() != Some("session/update") {
@@ -618,6 +628,17 @@ mod tests {
             params["sessionId"] = json!(sid);
         }
         msg(json!({"jsonrpc": "2.0", "method": "session/update", "params": params}))
+    }
+
+    #[test]
+    fn a_notice_is_for_the_log_and_not_for_the_chat() {
+        let of = |update: Value| msg(json!({"method": "session/update", "params": {"sessionId": "p", "update": update}}));
+        let warning = of(json!({"sessionUpdate": "notice", "severity": "warning", "title": "No room", "description": "/Users/amy"}));
+        assert_eq!(notice(&warning).as_deref(), Some("warning: No room: /Users/amy"));
+        assert!(classify_notification(&warning).is_none());
+        let bare = of(json!({"sessionUpdate": "notice", "severity": "info", "title": "Compacted"}));
+        assert_eq!(notice(&bare).as_deref(), Some("info: Compacted"));
+        assert_eq!(notice(&chunk(Some("p"), "Warning: mine")), None);
     }
 
     #[test]
