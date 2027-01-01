@@ -65,15 +65,17 @@ impl Lines {
         shard.add_collector(CollectorCallback(Box::new(move |event| {
             let Some(all) = all.upgrade().filter(|all| all.connection.load(SeqCst) == now) else { return false };
             if let Event::MessageCreate(event) = event {
-                Lines(all).add(key(&event.message), event.message.id, 0);
+                Lines(all).add(&event.message, 0);
             }
             true
         })));
     }
 
-    fn add(&self, key: Key, id: MessageId, by: usize) {
+    fn add(&self, msg: &Message, by: usize) {
         let mut waiting = self.0.waiting.lock().unwrap();
-        waiting.entry(key).or_default().entry(id).or_default().by += by;
+        let its = waiting.entry(key(msg)).or_default().entry(msg.id).or_default();
+        its.by += by;
+        its.has_files |= !msg.attachments.is_empty();
     }
 
     /// What was said there before that one doesn't go to the agent. Gives how much of it was for the agent.
@@ -101,7 +103,7 @@ impl Lines {
 
     /// Its place in line, before anything is awaited: whoever has it is to let go of it.
     pub(crate) fn place(&self, msg: &Message) -> InLine {
-        self.add(key(msg), msg.id, 1);
+        self.add(msg, 1);
         InLine { lines: self.clone(), key: key(msg), id: msg.id }
     }
 }
@@ -111,13 +113,6 @@ impl InLine {
     pub(crate) fn is_for_agent(&self) {
         if let Some(its) = self.lines.0.waiting.lock().unwrap().get_mut(&self.key).and_then(|line| line.get_mut(&self.id)) {
             its.is_for_agent = true;
-        }
-    }
-
-    /// What is attached to it is fetched first.
-    pub(crate) fn has_files(&self) {
-        if let Some(its) = self.lines.0.waiting.lock().unwrap().get_mut(&self.key).and_then(|line| line.get_mut(&self.id)) {
-            its.has_files = true;
         }
     }
 
@@ -135,7 +130,7 @@ impl InLine {
                 if let Some(its) = line.get(&self.id).filter(|its| its.is_called_off || its.is_passed) {
                     return !its.is_called_off;
                 }
-                let Some((_, first)) = line.range_mut(..self.id).find(|(_, its)| !its.is_passed) else { return true };
+                let Some((_, first)) = line.range_mut(..self.id).find(|(_, its)| !its.is_passed && !its.is_called_off) else { return true };
                 let until = (*first.first_since.get_or_insert_with(Instant::now)).max(asked) + if first.has_files { WITH_FILES } else { ORDER };
                 if Instant::now() >= until {
                     first.is_passed = true;
@@ -183,12 +178,19 @@ mod tests {
         .unwrap()
     }
 
+    fn with_file(id: u64) -> Message {
+        let mut msg = said(id, false);
+        let file = serde_json::json!([{"id": "5", "filename": "a.pdf", "size": 1, "url": "https://a", "proxy_url": "https://a"}]);
+        msg.attachments = serde_json::from_value(file).unwrap();
+        msg
+    }
+
     #[tokio::test]
     async fn whoever_is_handled_first_the_one_said_first_goes_first() {
         let lines = Lines::default();
         let (one, two) = (said(1, false), said(2, false));
         // As the connection brings them.
-        [&one, &two].into_iter().for_each(|msg| lines.add(key(msg), msg.id, 0));
+        [&one, &two].into_iter().for_each(|msg| lines.add(msg, 0));
         let second = lines.place(&two);
         assert!(second.first().now_or_never().is_none());
         // A bot's take until it has finished them: people don't wait for those.
@@ -251,8 +253,7 @@ mod tests {
     async fn one_with_files_is_waited_for_until_they_are_there() {
         for (takes, in_order) in [(60, true), (80, false)] {
             let lines = Lines::default();
-            let (file, about_it) = (lines.place(&said(1, false)), lines.place(&said(2, false)));
-            file.has_files();
+            let (file, about_it) = (lines.place(&with_file(1)), lines.place(&said(2, false)));
             let fetched = async {
                 tokio::time::sleep(Duration::from_secs(takes)).await;
                 drop(file);
@@ -265,6 +266,15 @@ mod tests {
             let (fetched, next) = tokio::join!(fetched, next);
             assert_eq!(next >= fetched, in_order, "{takes} s");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_waits_for_one_that_was_called_off() {
+        let lines = Lines::default();
+        let (_file, after) = (lines.place(&with_file(1)), lines.place(&said(3, false)));
+        lines.call_off(ChannelId::new(1), MessageId::new(2));
+        let from = Instant::now();
+        assert!(after.first().await && from.elapsed().is_zero());
     }
 
     #[tokio::test(start_paused = true)]

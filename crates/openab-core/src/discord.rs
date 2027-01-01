@@ -1895,10 +1895,8 @@ impl EventHandler for Handler {
         const TEXT_TOTAL_CAP: u64 = 1024 * 1024; // 1 MB total for all text file attachments
         const TEXT_FILE_COUNT_CAP: u32 = 5;
 
-        let mut kept = Vec::new();
-        if !msg.attachments.is_empty() {
-            in_line.has_files();
-        }
+        // Those kept as files, and where among the blocks each belongs: the order they were attached in may matter.
+        let (mut kept, mut kept_at) = (Vec::new(), Vec::new());
 
         for attachment in &msg.attachments {
             let mime = attachment.content_type.as_deref().unwrap_or("");
@@ -1924,6 +1922,7 @@ impl EventHandler for Handler {
                                 },
                             );
                             echo_entries.push(crate::stt::EchoEntry::Success(transcript));
+                            kept_at.iter_mut().for_each(|at| *at += 1);
                             continue;
                         }
                         None => {
@@ -2025,6 +2024,7 @@ impl EventHandler for Handler {
                     }
                 }
             }
+            kept_at.push(extra_blocks.len());
             kept.push(media::save_attachment(
                 &self.files_dir,
                 attachment.id.get(),
@@ -2034,7 +2034,10 @@ impl EventHandler for Handler {
                 attachment.content_type.as_deref(),
             ));
         }
-        extra_blocks.extend(futures_util::future::join_all(kept).await);
+        let kept = futures_util::future::join_all(kept).await;
+        for (at, block) in kept_at.into_iter().zip(kept).rev() {
+            extra_blocks.insert(at, block);
+        }
 
         // fork: right before its words and what is attached: that it had them before.
         if stopped.is_some() {
