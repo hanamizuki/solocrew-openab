@@ -62,6 +62,8 @@ struct Listed {
 struct Asked {
     takes: bool,
     asked_by: Option<Vec<String>>,
+    /// All of the owner's bots in the team have paused: what this one is to post, if anything.
+    notice: Option<String>,
 }
 
 /// A positive answer may omit the requester. A legacy server gives no answer at all.
@@ -71,9 +73,16 @@ pub(crate) enum Request {
 }
 
 pub(crate) async fn asked(http: &Http, msg: &Message) -> Option<Request> {
-    let path = format!("channels/{}/messages/{}/solocrew/asked", msg.channel_id, msg.id);
+    let path = format!("channels/{}/messages/{}/solocrew/asked?pauses=1", msg.channel_id, msg.id);
     match ask::<Asked>(http, &path).await? {
-        Ok(Asked { takes: true, asked_by }) => Some(Request::Accepted(asked_by)),
+        Ok(Asked { takes: true, asked_by, .. }) => Some(Request::Accepted(asked_by)),
+        Ok(Asked { notice: Some(notice), .. }) => {
+            info!(bot = %msg.author.id, message = %msg.id, "the owner's bots have paused in all of the team, ignoring");
+            if !notice.is_empty() {
+                let _ = msg.channel_id.say(http, notice).await;
+            }
+            None
+        }
         Ok(_) => {
             info!(bot = %msg.author.id, message = %msg.id, "for somebody the owner doesn't let talk to this bot, ignoring");
             None
@@ -267,7 +276,9 @@ impl OwnerBots {
                     // The history last: a notice after the owner's word would pause them again.
                     let now = self.earlier(http, &msg, &bots, me, &listening, true).await;
                     if now.is_some_and(|(turns, _)| turns > TURNS && turns != TOLD) {
-                        let _ = msg.channel_id.say(http, if self.chinese { PAUSE_ZH } else { PAUSE_EN }).await;
+                        let owners: String = self.owners.iter().map(|id| format!("<@{id}>\n")).collect();
+                        let words = if self.chinese { PAUSE_ZH } else { PAUSE_EN };
+                        let _ = msg.channel_id.say(http, format!("{owners}{words}")).await;
                         self.paused.lock().unwrap().insert(msg.channel_id);
                     }
                     self.telling.lock().unwrap().remove(&msg.channel_id);
@@ -424,8 +435,9 @@ pub fn draft(text: &str) -> String {
     format!("{} {DRAFT}", ANYONE.replace_all(text, "").trim())
 }
 
+/// With the owner's mention before it, or as it was before, without.
 fn is_pause(text: &str) -> bool {
-    text == PAUSE_ZH || text == PAUSE_EN
+    text.ends_with(PAUSE_ZH) || text.ends_with(PAUSE_EN)
 }
 
 /// Whether it is something said, not a notice such as that a thread was renamed, whose content is the new name.
@@ -801,11 +813,22 @@ mod tests {
         assert!(taken && said.len() == 9);
         let (taken, said) = takes(Some(listed()), back_and_forth(11), AT_HOME).await;
         assert!(!taken);
-        assert_eq!(said[11..], [PAUSE_ZH]);
+        assert_eq!(said[11..], [format!("<@{OWNER}>\n{PAUSE_ZH}")]);
         let mut paused = back_and_forth(11);
         paused.extend([post(12, ME, PAUSE_ZH), post(13, LEAD, "again")]);
         let (taken, said) = takes(Some(listed()), paused, AT_HOME).await;
         assert!(!taken && said.len() == 13);
+    }
+
+    #[tokio::test]
+    async fn it_posts_what_the_server_has_it_say_as_all_of_the_owners_bots_pause() {
+        for (notice, told) in [("<@500>\nAll paused.", 1), ("", 0)] {
+            let mut ask = post(1, LEAD, &format!("<@{ME}> again"));
+            ask["asked"] = json!({"takes": false, "asked_by": [OWNER.to_string()], "notice": notice});
+            let (taken, said) = takes(Some(listed()), vec![ask], AT_HOME).await;
+            assert!(!taken);
+            assert_eq!(said[1..], vec![notice; told]);
+        }
     }
 
     #[tokio::test]
@@ -826,7 +849,7 @@ mod tests {
             };
             let (taken, ()) = join(hears(&own, &http, last, AT_HOME), speak).await;
             assert!(taken.is_none());
-            let by_me = kept.lock().unwrap().iter().filter(|p| p["author"]["id"] == ME.to_string() && p["content"] == PAUSE_ZH).count();
+            let by_me = kept.lock().unwrap().iter().filter(|p| p["author"]["id"] == ME.to_string() && is_pause(p["content"].as_str().unwrap())).count();
             assert_eq!(by_me, told, "{meanwhile:?}");
         }))
         .await;
