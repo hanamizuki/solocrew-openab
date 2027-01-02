@@ -4673,7 +4673,9 @@ async fn thread_history_block(
             // A thread started from a channel message opens with an empty stub; Discord
             // resolves the message it points at, so show that one if its channel is allowed.
             MessageType::ThreadStarterMessage => {
-                m.referenced_message.as_deref().filter(|_| starter_allowed).map(|its| (m.id, its))
+                // fork: nor one that couldn't be read, of which there is nothing to show.
+                let is_read = |its: &&Message| !matches!(its.kind, MessageType::Unknown(_));
+                m.referenced_message.as_deref().filter(|_| starter_allowed).filter(is_read).map(|its| (m.id, its))
             }
             // Joins, renames, pins and other notices carry no conversation.
             _ => None,
@@ -9432,6 +9434,72 @@ done"#;
                 let read = from_value::<Vec<Message>>(page.into());
                 assert_eq!(read.map(|page| page.len()).map_err(|e| e.to_string()), Ok(50), "{image}");
             }
+        }
+
+        /// An `Http` whose every request is answered with `body`.
+        async fn answering(body: Value) -> serenity::http::Http {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let (mut head, mut buf, body) = (Vec::new(), [0u8; 1024], body.to_string());
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                    let _ = sock.write_all((head + &body).as_bytes()).await;
+                }
+            });
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            serenity::http::HttpBuilder::new("fake-test-token").client(client).proxy(origin).ratelimiter_disabled(true).build()
+        }
+
+        /// A SoloCrew server has kinds of messages (1001) and of channels (998) past what Serenity has room for.
+        #[tokio::test]
+        async fn a_page_is_read_but_for_one_of_a_kind_unknown_which_keeps_its_place() {
+            let plain = |id: &str| {
+                let mut its = message(person("7", &Value::Null), person("8", &Value::Null));
+                its["id"] = id.into();
+                its
+            };
+            let (mut due, mut broken) = (plain("12"), plain("11"));
+            due["type"] = 1001.into();
+            broken["embeds"] = json!("none");
+            let http = answering(json!([plain("13"), due, broken, {"what": "no message at all"}, plain("10")])).await;
+            let page = serenity::model::id::ChannelId::new(500).messages(&http, super::GetMessages::new()).await.unwrap();
+            let its: Vec<_> = page.iter().map(|its| (its.id.get(), its.author.id.get(), its.content.is_empty())).collect();
+            assert_eq!(its, [(13, 7, false), (12, 7, true), (11, 7, true), (10, 7, false)]);
+            assert!(page[1..3].iter().all(|its| matches!(its.kind, super::MessageType::Unknown(_))));
+        }
+
+        #[test]
+        fn a_reply_to_one_of_a_kind_unknown_is_read_and_whom_it_answers_known() {
+            let mut data = message(person("7", &Value::Null), person("8", &Value::Null));
+            let mut due = message(person("9", &Value::Null), person("8", &Value::Null));
+            due["type"] = 1001.into();
+            data["type"] = 19.into();
+            data["referenced_message"] = due;
+            let answered = |its: Option<Box<Message>>| its.map(|its| (its.author.id.get(), its.content.is_empty()));
+            let Event::MessageCreate(event) = received("MESSAGE_CREATE", data.clone()) else { panic!("not a message") };
+            assert_eq!(event.message.content, "<@8> look");
+            assert_eq!(answered(event.message.referenced_message), Some((9, true)));
+            let Event::MessageUpdate(event) = received("MESSAGE_UPDATE", data) else { panic!("not an edit") };
+            assert_eq!(answered(event.referenced_message.flatten()), Some((9, true)));
+        }
+
+        #[tokio::test]
+        async fn a_list_of_channels_or_threads_is_read_but_for_one_of_a_kind_unknown() {
+            let of = |id: &str, kind: u16| json!({"id": id, "guild_id": "100", "type": kind, "name": "a", "position": 0, "permission_overwrites": []});
+            let guild = serenity::model::id::GuildId::new(100);
+            let channels = answering(json!([of("1", 0), of("2", 998), of("3", 15)])).await.get_channels(guild).await;
+            assert_eq!(channels.unwrap().iter().map(|its| its.id.get()).collect::<Vec<_>>(), [1, 3]);
+            let threads = json!({"threads": [of("4", 11), of("5", 998)], "members": [{"what": "no member"}], "has_more": false});
+            let threads = answering(threads).await.get_guild_active_threads(guild).await.unwrap().threads;
+            assert_eq!(threads.iter().map(|its| its.id.get()).collect::<Vec<_>>(), [4]);
         }
 
         #[test]

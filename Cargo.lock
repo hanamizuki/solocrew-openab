@@ -3696,7 +3696,7 @@ dependencies = [
 [[package]]
 name = "serenity"
 version = "0.12.5"
-source = "git+https://github.com/hanamizuki/solocrew-openab?tag=serenity-0.12.5-1#bcd4b2630569d4cecd08724ed5cc3b3bfed26564"
+source = "git+https://github.com/hanamizuki/solocrew-openab?tag=serenity-0.12.5-3#9d04f9e0e3d0a589e1171c85d9ff145c99df99da"
 dependencies = [
  "arrayvec",
  "async-trait",

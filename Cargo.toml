@@ -54,7 +54,8 @@ lineworks = ["dep:openab-gateway", "dep:axum", "openab-gateway/lineworks"]
 [dev-dependencies]
 tempfile = "3.27.0"
 
-# fork: Serenity 0.12.5 with one change, or a SoloCrew server's messages by whoever has an avatar are dropped unseen
+# fork: Serenity 0.12.5 with two changes, or a SoloCrew server's messages by whoever has an avatar are dropped unseen, and so
+# is a whole list with one message or channel of a kind Serenity doesn't know
 # ("The changed Serenity" in fork/README.md).
 [patch.crates-io]
-serenity = { git = "https://github.com/hanamizuki/solocrew-openab", tag = "serenity-0.12.5-1" }
+serenity = { git = "https://github.com/hanamizuki/solocrew-openab", tag = "serenity-0.12.5-3" }

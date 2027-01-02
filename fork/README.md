@@ -126,14 +126,18 @@ Each patch `dogfood` carries, apart from this folder:
 
 ### The changed Serenity
 
-The tag `serenity-0.12.5-1` of this repository is Serenity 0.12.5 and one commit
+The tag `serenity-0.12.5-3` of this repository is Serenity 0.12.5 and two commits
 of ours: the first commit has the files of Serenity's own tag `v0.12.5`, but for
-an example of a token in a comment, which GitHub refuses, and the second reads
-an image's name of any length (`ImageHash` in `src/model/misc.rs`).
+an example of a token in a comment, which GitHub refuses, the second reads an
+image's name of any length (`ImageHash` in `src/model/misc.rs`), and the third
+passes over what it can't read in a list of messages, channels or threads, where
+it gave up the whole list (`readable` in `src/model/utils.rs`). A message passed
+over keeps its place in its page, as one of an unknown kind without words, and so
+does one that another answers.
 `[patch.crates-io]` in the root `Cargo.toml` has every crate here use it.
 
 When an upstream release moves to another Serenity, Cargo passes over the patch
 with no more than a warning, and the tests in `discord.rs` (`names_of_images`)
-fail. Unless that one reads such names by itself, put the second commit on the
+fail. Unless that one does both by itself, put the second and third commit on the
 files of its tag, tag that `serenity-<version>-1`, and name it in `Cargo.toml`.
 Like a release's, these tags are never moved or reused.
