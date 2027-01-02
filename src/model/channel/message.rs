@@ -22,7 +22,14 @@ use crate::gateway::ShardMessenger;
 #[cfg(feature = "model")]
 use crate::http::{CacheHttp, Http};
 use crate::model::prelude::*;
-use crate::model::utils::{deserialize_components, discord_colours, StrOrInt};
+#[cfg(feature = "http")]
+use crate::json::{from_value, Value};
+use crate::model::utils::{
+    deserialize_components,
+    deserialize_readable_option,
+    discord_colours,
+    StrOrInt,
+};
 #[cfg(all(feature = "model", feature = "cache"))]
 use crate::utils;
 
@@ -105,6 +112,7 @@ pub struct Message {
     /// Bit flags describing extra features of the message.
     pub flags: Option<MessageFlags>,
     /// The message that was replied to using this message.
+    #[serde(default, deserialize_with = "deserialize_readable_option")]
     pub referenced_message: Option<Box<Message>>, // Boxed to avoid recursion
     /// An array of message snapshots, known as forwarded messages.
     #[serde(default, deserialize_with = "deserialize_snapshots")]
@@ -149,6 +157,28 @@ pub struct Message {
     ///
     /// Only present in [`MessageCreateEvent`].
     pub poll: Option<Box<Poll>>,
+}
+
+#[cfg(feature = "http")]
+impl Message {
+    /// fork: the message in `value`, or where it can't be read, one of an unknown kind in its place with what it is known by: who
+    /// reads page by page goes on from the last message of a page, and takes a shorter one for the end.
+    pub(crate) fn or_unread(value: Value) -> Option<Self> {
+        let of = |name: &str| value.get(name).cloned();
+        let (id, channel_id, author) = (of("id"), of("channel_id"), of("author"));
+        if let Some(message) = crate::model::utils::readable(value) {
+            return Some(message);
+        }
+        let id: MessageId = from_value(id?).ok()?;
+        Some(Self {
+            id,
+            channel_id: from_value(channel_id?).ok()?,
+            author: author.and_then(|author| from_value(author).ok()).unwrap_or_default(),
+            timestamp: Timestamp::from_discord_id(id.get()),
+            kind: MessageType::Unknown(u8::MAX),
+            ..Self::default()
+        })
+    }
 }
 
 #[cfg(feature = "model")]

@@ -26,7 +26,7 @@ pub use self::reaction::*;
 use crate::http::CacheHttp;
 use crate::json::*;
 use crate::model::prelude::*;
-use crate::model::utils::is_false;
+use crate::model::utils::{deserialize_readable, is_false};
 
 #[deprecated = "use CreateAttachment instead"]
 #[cfg(feature = "model")]
@@ -476,6 +476,7 @@ pub struct ThreadMetadata {
 #[non_exhaustive]
 pub struct ThreadsData {
     /// The threads channels.
+    #[serde(deserialize_with = "deserialize_readable")]
     pub threads: Vec<GuildChannel>,
     /// A thread member for each returned thread the current user has joined.
     pub members: Vec<ThreadMember>,
