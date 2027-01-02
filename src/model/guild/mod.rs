@@ -253,6 +253,7 @@ pub struct Guild {
     /// A thread is guaranteed (for errors, not for panics) to be cached if a `MESSAGE_CREATE`
     /// event is fired in said thread, however an `INTERACTION_CREATE` may not have a private
     /// thread in cache.
+    #[serde(deserialize_with = "deserialize_readable")]
     pub threads: Vec<GuildChannel>,
     /// A mapping of [`User`]s' Ids to their current presences.
     ///
@@ -260,9 +261,10 @@ pub struct Guild {
     #[serde(with = "presences")]
     pub presences: HashMap<UserId, Presence>,
     /// The stage instances in this guild.
+    #[serde(deserialize_with = "deserialize_readable")]
     pub stage_instances: Vec<StageInstance>,
     /// The stage instances in this guild.
-    #[serde(rename = "guild_scheduled_events")]
+    #[serde(rename = "guild_scheduled_events", deserialize_with = "deserialize_readable")]
     pub scheduled_events: Vec<ScheduledEvent>,
     /// The id of the channel where this guild will recieve safety alerts.
     pub safety_alerts_channel_id: Option<ChannelId>,

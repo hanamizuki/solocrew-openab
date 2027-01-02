@@ -33,6 +33,7 @@ use crate::constants;
 use crate::internal::prelude::*;
 use crate::json::*;
 use crate::model::prelude::*;
+use crate::model::utils::Readable;
 
 /// A builder for the underlying [`Http`] client that performs requests to Discord's HTTP API
 ///
@@ -3259,7 +3260,7 @@ impl Http {
 
     /// Gets all channels in a guild.
     pub async fn get_channels(&self, guild_id: GuildId) -> Result<Vec<GuildChannel>> {
-        self.fire(Request {
+        self.fire::<Readable<GuildChannel>>(Request {
             body: None,
             multipart: None,
             headers: None,
@@ -3270,6 +3271,7 @@ impl Http {
             params: None,
         })
         .await
+        .map(|all| all.0)
     }
 
     /// Gets a stage instance.
@@ -4342,7 +4344,7 @@ impl Http {
             }
         }
 
-        self.fire(Request {
+        self.fire::<Vec<Value>>(Request {
             body: None,
             multipart: None,
             headers: None,
@@ -4353,6 +4355,7 @@ impl Http {
             params: Some(params),
         })
         .await
+        .map(|all| all.into_iter().filter_map(Message::or_unread).collect())
     }
 
     /// Retrieves a specific [`StickerPack`] from it's [`StickerPackId`]
@@ -4544,7 +4547,7 @@ impl Http {
 
     /// Gets our DM channels.
     pub async fn get_user_dm_channels(&self) -> Result<Vec<PrivateChannel>> {
-        self.fire(Request {
+        self.fire::<Readable<PrivateChannel>>(Request {
             body: None,
             multipart: None,
             headers: None,
@@ -4553,6 +4556,7 @@ impl Http {
             params: None,
         })
         .await
+        .map(|all| all.0)
     }
 
     /// Gets all voice regions.

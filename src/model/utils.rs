@@ -70,6 +70,38 @@ where
     T::deserialize(val).map_err(serde::de::Error::custom)
 }
 
+/// fork: `value` as a `T`, or a line in the log of why it can't be read.
+pub(crate) fn readable<T: serde::de::DeserializeOwned>(value: Value) -> Option<T> {
+    T::deserialize(value)
+        .map_err(|e| tracing::warn!("passing over what can't be read as {}: {e}", std::any::type_name::<T>()))
+        .ok()
+}
+
+/// fork: a list without what in it can't be read, as a server may have a kind of something that Serenity has no room for, and
+/// one of those would take all others with it.
+pub fn deserialize_readable<'de, T, D>(deserializer: D) -> StdResult<Vec<T>, D::Error>
+where
+    T: serde::de::DeserializeOwned,
+    D: Deserializer<'de>,
+{
+    let all = Vec::<Value>::deserialize(deserializer)?;
+    Ok(all.into_iter().filter_map(readable).collect())
+}
+
+/// fork: the same of a whole answer of the server.
+#[cfg(feature = "http")]
+#[derive(serde::Deserialize)]
+#[serde(transparent, bound = "T: serde::de::DeserializeOwned")]
+pub(crate) struct Readable<T>(#[serde(deserialize_with = "deserialize_readable")] pub Vec<T>);
+
+/// fork: the message that another one answers, as `Message::or_unread` has it: what answers one that can't be read is read, and
+/// whom it answers is known.
+pub fn deserialize_original<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> StdResult<Option<Box<Message>>, D::Error> {
+    Ok(Option::<Value>::deserialize(deserializer)?.and_then(Message::or_unread).map(Box::new))
+}
+
 pub fn remove_from_map_opt<T, E>(map: &mut JsonMap, key: &str) -> StdResult<Option<T>, E>
 where
     T: serde::de::DeserializeOwned,
@@ -402,7 +434,7 @@ impl<F, V> SequenceToMapVisitor<F, V> {
 impl<'de, F, K, V> Visitor<'de> for SequenceToMapVisitor<F, V>
 where
     K: Eq + Hash,
-    V: Deserialize<'de>,
+    V: serde::de::DeserializeOwned,
     F: FnMut(&V) -> K,
 {
     type Value = HashMap<K, V>;
@@ -416,7 +448,9 @@ where
         A: serde::de::SeqAccess<'de>,
     {
         let mut map = seq.size_hint().map_or_else(HashMap::new, HashMap::with_capacity);
-        while let Some(elem) = seq.next_element()? {
+        // fork: as `deserialize_readable`.
+        while let Some(elem) = seq.next_element::<Value>()? {
+            let Some(elem) = readable::<V>(elem) else { continue };
             map.insert((self.key)(&elem), elem);
         }
 

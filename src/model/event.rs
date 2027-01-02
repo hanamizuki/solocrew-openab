@@ -12,6 +12,7 @@ use serde::Serialize;
 use crate::constants::Opcode;
 use crate::model::prelude::*;
 use crate::model::utils::{
+    deserialize_original,
     deserialize_val,
     emojis,
     members,
@@ -545,6 +546,13 @@ where
     Deserialize::deserialize(deserializer).map(Some)
 }
 
+/// fork: as `deserialize_original`.
+fn deserialize_some_original<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<Box<Message>>>, D::Error> {
+    deserialize_original(deserializer).map(Some)
+}
+
 /// Requires [`GatewayIntents::GUILD_MESSAGES`].
 ///
 /// Contains identical fields to [`Message`], except everything but `id` and `channel_id` are
@@ -585,7 +593,7 @@ pub struct MessageUpdateEvent {
     pub message_reference: Option<Option<MessageReference>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     pub flags: Option<Option<MessageFlags>>,
-    #[serde(default, deserialize_with = "deserialize_some")]
+    #[serde(default, deserialize_with = "deserialize_some_original")]
     pub referenced_message: Option<Option<Box<Message>>>,
     #[cfg_attr(not(ignore_serenity_deprecated), deprecated = "Use interaction_metadata")]
     #[serde(default, deserialize_with = "deserialize_some")]
